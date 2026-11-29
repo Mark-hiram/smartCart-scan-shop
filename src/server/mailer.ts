@@ -195,6 +195,17 @@ export function _resetEmailCountersForTest(): void {
   dailyCounter = { utcDay: getCurrentUtcDay(), count: 0 };
 }
 
+export function getEmailDailyStats(): { usedToday: number; dailyCap: number } {
+  const today = getCurrentUtcDay();
+  if (dailyCounter.utcDay !== today) {
+    dailyCounter = { utcDay: today, count: 0 };
+  }
+  return {
+    usedToday: dailyCounter.count,
+    dailyCap: getEmailDailyCap(),
+  };
+}
+
 function escapeHtml(text: string): string {
   return String(text)
     .replace(/&/g, '&amp;')

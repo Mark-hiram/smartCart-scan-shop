@@ -191,14 +191,14 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
 
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 {hasLimit
-                  ? `${currency} ${limit.toLocaleString()} cap${
+                  ? `${currency} ${limit.toLocaleString()} ${t.budgetCapSuffix}${
                       defaultBudget && defaultBudget > 0
                         ? ` · ${t.defaultBudgetSavedBadge}: ${currency} ${defaultBudget.toLocaleString()}`
                         : ''
                     }`
                   : defaultBudget && defaultBudget > 0
                   ? `${t.defaultBudgetSavedBadge}: ${currency} ${defaultBudget.toLocaleString()}`
-                  : 'Set an optional budget cap in KES while you shop'}
+                  : t.budgetEmptyHint}
               </p>
             </div>
           </div>
@@ -209,14 +209,15 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
               setIsEditing(!isEditing);
               setInputValue(hasLimit ? String(limit) : defaultBudget ? String(defaultBudget) : '');
             }}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 transition active:scale-95 ${
+            aria-label={hasLimit ? t.adjustLabel : t.setBudget}
+            className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 transition active:scale-95 ${
               isEditing
                 ? 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                 : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
             }`}
           >
             <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{hasLimit ? 'Adjust' : t.setBudget}</span>
+            <span>{hasLimit ? t.adjustLabel : t.setBudget}</span>
           </button>
         </div>
 
@@ -321,7 +322,7 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
                   type="button"
                   onClick={() => void handleSave()}
                   disabled={isSaving}
-                  className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs transition active:scale-95 shadow-sm"
+                  className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs transition active:scale-95 shadow-sm"
                 >
                   {t.save}
                 </button>
@@ -330,10 +331,10 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
                   <button
                     type="button"
                     onClick={handleClearBudget}
-                    className="h-10 px-3 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition"
+                    className="min-h-[44px] px-3 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition"
                     title={t.removeBudget}
                   >
-                    Clear
+                    {t.clearLabel}
                   </button>
                 )}
               </div>

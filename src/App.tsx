@@ -3,9 +3,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LanguageProvider, useTranslation } from './utils/i18n';
+import { AccessibilityProvider } from './utils/accessibility';
 import { Header } from './components/Header';
 import { StoreModal } from './components/StoreModal';
 import { AuthModal } from './components/AuthModal';
+import { AccessibilityModal } from './components/AccessibilityModal';
+import { FeedbackModal } from './components/FeedbackModal';
 import { LegalFooter } from './components/LegalFooter';
 import { ShopperView } from './views/ShopperView';
 import { CashierView } from './views/CashierView';
@@ -39,6 +42,8 @@ function AppContent() {
   });
   const [isStoreModalOpen, setIsStoreModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isAccessibilityModalOpen, setIsAccessibilityModalOpen] = useState(false);
+  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
 
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     try {
@@ -504,6 +509,8 @@ function AppContent() {
           }
         }}
         onLogoutRequest={handleHeaderLogout}
+        onOpenAccessibilityModal={() => setIsAccessibilityModalOpen(true)}
+        onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
         isDarkMode={isDarkMode}
         onToggleDarkMode={() => setIsDarkMode((prev) => !prev)}
       />
@@ -672,6 +679,18 @@ function AppContent() {
       {/* Forced Password Change for Shopper / Staff / Owner signing in with a temporary password */}
       <ForcePasswordChangeModal />
 
+      {/* Device Accessibility Modal (Text size + High contrast) */}
+      <AccessibilityModal
+        isOpen={isAccessibilityModalOpen}
+        onClose={() => setIsAccessibilityModalOpen(false)}
+      />
+
+      {/* User Feedback Modal */}
+      <FeedbackModal
+        isOpen={isFeedbackModalOpen}
+        onClose={() => setIsFeedbackModalOpen(false)}
+      />
+
       {/* Service Worker Update Prompt */}
       {waitingWorker && (
         <div
@@ -686,25 +705,23 @@ function AppContent() {
           <button
             type="button"
             onClick={handleApplySwUpdate}
-            className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold shrink-0 transition"
+            className="min-h-[44px] px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold shrink-0 transition"
           >
             {t.refreshNow}
           </button>
         </div>
       )}
 
-      {/* Real-Time Offline Mode Indicator Banner */}
-      {!isOnline && (
+      {/* Real-Time Offline Mode Indicator Banner (ShopperView shows its own richer sync banner) */}
+      {!isOnline && !showingShopperShell && (
         <div
-          className="fixed left-4 z-40 flex items-center gap-2 rounded-xl bg-amber-500 text-white px-3.5 py-2 text-xs font-semibold shadow-lg shadow-amber-500/20 border border-amber-400"
+          className="fixed left-4 z-40 flex items-center gap-2 rounded-xl bg-amber-500 text-slate-950 px-3.5 py-2 text-xs font-bold shadow-lg shadow-amber-500/20 border border-amber-400"
           style={{
-            bottom: showingShopperShell
-              ? 'calc(5.75rem + env(safe-area-inset-bottom, 0px))'
-              : 'calc(1rem + env(safe-area-inset-bottom, 0px))',
+            bottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))',
           }}
         >
-          <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-          <span>Offline Mode — Working from local branch cache</span>
+          <span className="w-2 h-2 rounded-full bg-slate-950 animate-pulse motion-reduce:animate-none" />
+          <span>{t.offlineModeShortBanner}</span>
         </div>
       )}
 
@@ -717,9 +734,11 @@ function AppContent() {
 export default function App() {
   return (
     <LanguageProvider>
-      <AuthProvider>
-        <AppContent />
-      </AuthProvider>
+      <AccessibilityProvider>
+        <AuthProvider>
+          <AppContent />
+        </AuthProvider>
+      </AccessibilityProvider>
     </LanguageProvider>
   );
 }

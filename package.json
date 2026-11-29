@@ -19,7 +19,10 @@
     "test:analytics": "tsx scripts/analytics-test.ts",
     "test:shopper-features": "tsx scripts/shopper-features-test.ts",
     "test:owner-analytics": "tsx scripts/owner-analytics-test.ts",
-    "test:terms-privacy": "tsx scripts/terms-privacy-test.ts"
+    "test:terms-privacy": "tsx scripts/terms-privacy-test.ts",
+    "test:shopper-improvements": "tsx scripts/shopper-improvements-test.ts",
+    "test:owner-cashier": "tsx scripts/owner-cashier-test.ts",
+    "test:admin-platform": "tsx scripts/admin-platform-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

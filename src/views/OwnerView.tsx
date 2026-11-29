@@ -13,6 +13,8 @@ import {
   StaffPreset,
   STAFF_PRESETS,
   Announcement,
+  ProductIssueAlert,
+  CsvImportPreviewResponse,
 } from '../types';
 import {
   Store,
@@ -39,6 +41,9 @@ import {
   X,
   KeyRound,
   Copy,
+  AlertOctagon,
+  FileWarning,
+  Eye,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { OwnerAnalyticsSection } from '../components/OwnerAnalyticsSection';
@@ -48,7 +53,7 @@ export const OwnerView: React.FC = () => {
   const { t } = useTranslation();
 
   const [activeTab, setActiveTab] = useState<
-    'branches' | 'staff' | 'catalogue' | 'promotions' | 'analytics' | 'reports' | 'audit'
+    'branches' | 'staff' | 'catalogue' | 'issues' | 'promotions' | 'analytics' | 'reports' | 'audit'
   >('branches');
 
   const [branches, setBranches] = useState<Branch[]>([]);
@@ -58,6 +63,36 @@ export const OwnerView: React.FC = () => {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [lowStockCount, setLowStockCount] = useState<number>(0);
+
+  // Product Issue Alerts ("Needs attention") state
+  const [productIssues, setProductIssues] = useState<ProductIssueAlert[]>([]);
+  const [issuesLoading, setIssuesLoading] = useState(false);
+  const [issueBranchFilter, setIssueBranchFilter] = useState('');
+  const [issueActionError, setIssueActionError] = useState<string | null>(null);
+  const [showAddProductModal, setShowAddProductModal] = useState(false);
+  const [productForm, setProductForm] = useState({
+    barcode: '',
+    name: '',
+    brand: '',
+    category: 'General',
+    basePrice: '',
+    branchId: '',
+    branchPrice: '',
+    stock: '50',
+    lowStockThreshold: '10',
+    aisle: '',
+    shelf: '',
+  });
+  const [productFormError, setProductFormError] = useState<string | null>(null);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
+
+  // Staff Activity Log filters
+  const [auditBranchFilter, setAuditBranchFilter] = useState('');
+  const [auditStartDate, setAuditStartDate] = useState('');
+  const [auditEndDate, setAuditEndDate] = useState('');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [ownerAuditLogs, setOwnerAuditLogs] = useState<Array<AuditLog & { branchName?: string }>>([]);
 
   // Reports state
   const [reportsData, setReportsData] = useState<any>(null);
@@ -90,7 +125,8 @@ export const OwnerView: React.FC = () => {
       Boolean(showEditPriceStockModal) ||
       Boolean(tempPasswordStaff) ||
       showCsvImportModal ||
-      showAddPromoModal
+      showAddPromoModal ||
+      showAddProductModal
   );
 
   // Form states
@@ -120,10 +156,13 @@ export const OwnerView: React.FC = () => {
     endDate: new Date(Date.now() + 86400000 * 30).toISOString().slice(0, 10),
   });
 
-  // CSV Import State
+  // CSV Import State (2-step preview + validate + import)
   const [csvContent, setCsvContent] = useState('');
   const [csvErrors, setCsvErrors] = useState<any[]>([]);
   const [csvSuccess, setCsvSuccess] = useState<string | null>(null);
+  const [csvPreview, setCsvPreview] = useState<CsvImportPreviewResponse | null>(null);
+  const [csvPreviewError, setCsvPreviewError] = useState<string | null>(null);
+  const [isCsvBusy, setIsCsvBusy] = useState(false);
 
   // Load announcements
   const loadAnnouncements = async () => {
@@ -147,6 +186,52 @@ export const OwnerView: React.FC = () => {
         loadAnnouncements();
       }
     } catch (e) {}
+  };
+
+  // Load Product Issue Alerts
+  const loadIssues = async (branchOverride?: string) => {
+    if (!token) return;
+    setIssuesLoading(true);
+    setIssueActionError(null);
+    try {
+      const br = branchOverride !== undefined ? branchOverride : issueBranchFilter;
+      const qs = br ? `?branchId=${encodeURIComponent(br)}` : '';
+      const res = await fetch(`/api/owner/issues${qs}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setProductIssues(Array.isArray(data?.issues) ? data.issues : []);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIssuesLoading(false);
+    }
+  };
+
+  // Load Owner Staff Activity Logs with filters
+  const loadOwnerAuditLogs = async () => {
+    if (!token) return;
+    setAuditLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (auditBranchFilter) params.set('branchId', auditBranchFilter);
+      if (auditStartDate) params.set('startDate', auditStartDate);
+      if (auditEndDate) params.set('endDate', auditEndDate);
+      if (auditSearch.trim()) params.set('search', auditSearch.trim());
+      const res = await fetch(`/api/owner/audit-logs?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setOwnerAuditLogs(Array.isArray(data?.logs) ? data.logs : []);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setAuditLoading(false);
+    }
   };
 
   // Fetch overview & data
@@ -175,6 +260,7 @@ export const OwnerView: React.FC = () => {
       }
 
       loadAnnouncements();
+      loadIssues();
     } catch (e) {
       console.error(e);
     }
@@ -234,6 +320,18 @@ export const OwnerView: React.FC = () => {
       loadCatalogue();
     }
   }, [activeTab, selectedBranchId]);
+
+  useEffect(() => {
+    if (activeTab === 'issues') {
+      loadIssues();
+    }
+  }, [activeTab, issueBranchFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'audit') {
+      loadOwnerAuditLogs();
+    }
+  }, [activeTab, auditBranchFilter, auditStartDate, auditEndDate, auditSearch]);
 
   useEffect(() => {
     if (activeTab === 'reports') {
@@ -444,31 +542,180 @@ export const OwnerView: React.FC = () => {
     }
   };
 
-  // Import CSV Handler with discrete aisle/shelf
-  const handleImportCsv = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // Step 1: Preview & Validate CSV
+  const handlePreviewCsv = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setCsvErrors([]);
     setCsvSuccess(null);
+    setCsvPreviewError(null);
+    setCsvPreview(null);
+    setIsCsvBusy(true);
+    try {
+      const res = await fetch('/api/owner/products/csv-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ csvText: csvContent, branchId: selectedBranchId || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCsvPreviewError(data.error || 'Preview failed.');
+      } else {
+        setCsvPreview(data);
+        if (Array.isArray(data.invalidRows)) {
+          setCsvErrors(data.invalidRows);
+        }
+      }
+    } catch (err: any) {
+      setCsvPreviewError(err?.message || 'Preview failed.');
+    } finally {
+      setIsCsvBusy(false);
+    }
+  };
+
+  // Download CSV error report
+  const handleDownloadCsvErrorReport = (errorReportCsv: string) => {
+    if (!errorReportCsv) return;
+    const blob = new Blob([errorReportCsv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `smartcart_csv_errors_${selectedBranchId || 'branch'}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  // Step 2: Import CSV Handler (all valid or skipInvalid=true)
+  const handleImportCsv = async (skipInvalid = false) => {
+    setCsvErrors([]);
+    setCsvSuccess(null);
+    setCsvPreviewError(null);
+    setIsCsvBusy(true);
     try {
       const res = await fetch('/api/owner/products/csv-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ csvText: csvContent, branchId: selectedBranchId }),
+        body: JSON.stringify({
+          csvText: csvContent,
+          branchId: selectedBranchId || undefined,
+          skipInvalid,
+        }),
       });
       const data = await res.json();
       if (res.ok) {
-        setCsvSuccess(`Successfully processed ${data.totalProcessed} products (${data.createdCount} new, ${data.updatedCount} updated).`);
+        setCsvSuccess(
+          `Imported ${data.importedCount ?? data.totalProcessed} products (${data.createdCount} new, ${data.updatedCount} updated${
+            data.skippedCount ? `, ${data.skippedCount} skipped` : ''
+          }).`
+        );
+        setCsvPreview(null);
         loadCatalogue();
         loadData();
       } else {
         if (data.errors) {
           setCsvErrors(data.errors);
         } else {
-          alert(data.error || 'Import failed');
+          setCsvPreviewError(data.error || data.message || 'Import failed');
         }
       }
     } catch (e: any) {
-      alert(e.message || 'Import failed');
+      setCsvPreviewError(e?.message || 'Import failed');
+    } finally {
+      setIsCsvBusy(false);
+    }
+  };
+
+  // Create or Update Single Product (Catalogue / Issues "Add product")
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setProductFormError(null);
+    setIsSavingProduct(true);
+    try {
+      const res = await fetch('/api/owner/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          barcode: productForm.barcode.trim(),
+          name: productForm.name.trim(),
+          brand: productForm.brand.trim() || undefined,
+          category: productForm.category.trim() || 'General',
+          basePrice: Number(productForm.basePrice),
+          branchId: productForm.branchId || selectedBranchId || undefined,
+          branchPrice: productForm.branchPrice !== '' ? Number(productForm.branchPrice) : undefined,
+          stock: Number(productForm.stock || 50),
+          lowStockThreshold: Number(productForm.lowStockThreshold || 10),
+          aisle: productForm.aisle.trim(),
+          shelf: productForm.shelf.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProductFormError(data.error || 'Could not save product.');
+      } else {
+        setShowAddProductModal(false);
+        loadCatalogue();
+        loadIssues();
+        loadData();
+      }
+    } catch (err: any) {
+      setProductFormError(err?.message || 'Network error.');
+    } finally {
+      setIsSavingProduct(false);
+    }
+  };
+
+  // Dismiss a product issue alert
+  const handleDismissIssue = async (issue: ProductIssueAlert) => {
+    if (!token) return;
+    setIssueActionError(null);
+    try {
+      const res = await fetch('/api/owner/issues/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          issueId: issue.id.startsWith('live_') ? undefined : issue.id,
+          branchId: issue.branchId,
+          barcode: issue.barcode,
+          issueType: issue.issueType,
+        }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => null);
+        setIssueActionError(d?.error || 'Could not dismiss alert.');
+      } else {
+        loadIssues();
+      }
+    } catch {
+      setIssueActionError('Network error dismissing alert.');
+    }
+  };
+
+  // Export Owner Staff Activity Log CSV
+  const handleExportOwnerAuditCsv = async () => {
+    if (!token) return;
+    try {
+      const params = new URLSearchParams();
+      if (auditBranchFilter) params.set('branchId', auditBranchFilter);
+      if (auditStartDate) params.set('startDate', auditStartDate);
+      if (auditEndDate) params.set('endDate', auditEndDate);
+      if (auditSearch.trim()) params.set('search', auditSearch.trim());
+      const res = await fetch(`/api/owner/audit-logs/csv?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `smartcart_staff_activity.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error('Owner audit CSV export failed:', e);
     }
   };
 
@@ -600,15 +847,16 @@ export const OwnerView: React.FC = () => {
           { id: 'branches', label: t.branches, icon: <Store className="w-4 h-4" /> },
           { id: 'staff', label: t.staffManagement, icon: <Users className="w-4 h-4" /> },
           { id: 'catalogue', label: t.catalogue, icon: <Package className="w-4 h-4" /> },
+          { id: 'issues', label: t.ownerTabIssues, icon: <AlertOctagon className="w-4 h-4" />, badge: productIssues.length },
           { id: 'promotions', label: t.promotions, icon: <Tag className="w-4 h-4" /> },
           { id: 'analytics', label: t.ownerTabAnalytics, icon: <TrendingUp className="w-4 h-4" /> },
           { id: 'reports', label: t.reports, icon: <BarChart3 className="w-4 h-4" /> },
-          { id: 'audit', label: t.auditLog, icon: <History className="w-4 h-4" /> },
-        ].map((tab) => (
+          { id: 'audit', label: t.ownerTabActivityLog, icon: <History className="w-4 h-4" /> },
+        ].map((tab: any) => (
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as any)}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap transition active:scale-95 ${
+            className={`min-h-[44px] flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition active:scale-95 ${
               activeTab === tab.id
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -616,6 +864,11 @@ export const OwnerView: React.FC = () => {
           >
             {tab.icon}
             <span>{tab.label}</span>
+            {typeof tab.badge === 'number' && tab.badge > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black leading-none tabular-nums">
+                {tab.badge}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -822,21 +1075,49 @@ export const OwnerView: React.FC = () => {
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
+                type="button"
+                onClick={() => {
+                  setProductForm({
+                    barcode: '',
+                    name: '',
+                    brand: '',
+                    category: 'General',
+                    basePrice: '',
+                    branchId: selectedBranchId || branches[0]?.id || '',
+                    branchPrice: '',
+                    stock: '50',
+                    lowStockThreshold: '10',
+                    aisle: '',
+                    shelf: '',
+                  });
+                  setProductFormError(null);
+                  setShowAddProductModal(true);
+                }}
+                className="min-h-[44px] py-2 px-3 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 font-semibold text-xs flex items-center gap-1.5 hover:bg-emerald-100 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t.issueAddProductBtn}</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleExportCsv}
-                className="py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 hover:bg-slate-50 transition"
+                className="min-h-[44px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 hover:bg-slate-50 transition"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>{t.exportCsv}</span>
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setShowCsvImportModal(true);
                   setCsvErrors([]);
                   setCsvSuccess(null);
+                  setCsvPreview(null);
+                  setCsvPreviewError(null);
                 }}
-                className="py-2 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5 transition active:scale-95"
+                className="min-h-[44px] py-2 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5 transition active:scale-95"
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span>{t.importCsv}</span>
@@ -965,6 +1246,153 @@ export const OwnerView: React.FC = () => {
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 3B. NEEDS ATTENTION / PRODUCT ISSUE ALERTS TAB */}
+      {activeTab === 'issues' && (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <AlertOctagon className="w-4 h-4 text-amber-600" />
+                <span>{t.needsAttentionTitle}</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">{t.needsAttentionDesc}</p>
+            </div>
+
+            <select
+              value={issueBranchFilter}
+              onChange={(e) => setIssueBranchFilter(e.target.value)}
+              aria-label={t.branches}
+              className="h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-900 dark:text-white"
+            >
+              <option value="">All Chain Branches</option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {issueActionError && (
+            <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+              {issueActionError}
+            </div>
+          )}
+
+          {issuesLoading ? (
+            <div className="p-8 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
+              Loading alerts...
+            </div>
+          ) : productIssues.length === 0 ? (
+            <div className="p-8 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-2">
+              <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">{t.issueNoAlerts}</p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {productIssues.map((iss) => {
+                const typeBadgeColor =
+                  iss.issueType === 'unmatched_scan'
+                    ? 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
+                    : iss.issueType === 'cashier_flag'
+                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                    : iss.issueType === 'zero_price' || iss.issueType === 'price_change'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300';
+
+                return (
+                  <div
+                    key={iss.id}
+                    className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${typeBadgeColor}`}>
+                          {iss.issueType.replace('_', ' ')}
+                        </span>
+                        <span className="text-xs font-bold text-slate-900 dark:text-white">
+                          {iss.productName || 'Unregistered Barcode'}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500">{iss.barcode}</span>
+                      </div>
+                      <p className="text-xs text-slate-700 dark:text-slate-300">{iss.detail}</p>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                        <span>
+                          Branch: <strong className="text-slate-700 dark:text-slate-200">{iss.branchName}</strong>
+                        </span>
+                        <span>
+                          {t.issueOccurrences}: <strong className="tabular-nums">{iss.occurrenceCount}</strong>
+                        </span>
+                        <span>
+                          {t.issueLastSeen}:{' '}
+                          <strong className="font-mono">{new Date(iss.lastSeenAt).toLocaleString()}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {!iss.productId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProductForm({
+                              barcode: iss.barcode,
+                              name: iss.productName || '',
+                              brand: '',
+                              category: 'General',
+                              basePrice: '',
+                              branchId: iss.branchId,
+                              branchPrice: '',
+                              stock: '50',
+                              lowStockThreshold: '10',
+                              aisle: '',
+                              shelf: '',
+                            });
+                            setProductFormError(null);
+                            setShowAddProductModal(true);
+                          }}
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{t.issueAddProductBtn}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedBranchId(iss.branchId);
+                            setShowEditPriceStockModal({
+                              id: iss.productId,
+                              name: iss.productName || iss.barcode,
+                              basePrice: iss.currentPrice ?? 0,
+                              newPrice: iss.currentPrice ?? 0,
+                              newStock: iss.currentStock ?? 20,
+                              newThreshold: 10,
+                              newAisle: '',
+                              newShelf: '',
+                            });
+                          }}
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition"
+                        >
+                          {t.issueFixPriceBtn}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDismissIssue(iss)}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 transition"
+                      >
+                        {t.issueDismissBtn}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -1309,33 +1737,97 @@ export const OwnerView: React.FC = () => {
         </div>
       )}
 
-      {/* 6. AUDIT LOG TAB */}
+      {/* 6. STAFF ACTIVITY LOG TAB */}
       {activeTab === 'audit' && (
         <div className="space-y-4">
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">
-            {t.auditLog}
-          </h2>
-          <p className="text-xs text-slate-500">
-            Immutable log recording who changed prices, stock levels, promotions, permissions, and staff accounts.
-          </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                {t.staffActivityLogTitle}
+              </h2>
+              <p className="text-xs text-slate-500">{t.staffActivityLogDesc}</p>
+            </div>
+            <button
+              type="button"
+              onClick={handleExportOwnerAuditCsv}
+              className="min-h-[44px] py-2 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 hover:bg-slate-50 transition self-start sm:self-auto"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{t.exportCsv}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <select
+              value={auditBranchFilter}
+              onChange={(e) => setAuditBranchFilter(e.target.value)}
+              aria-label={t.branches}
+              className="h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold"
+            >
+              <option value="">All Chain Branches</option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="date"
+              value={auditStartDate}
+              onChange={(e) => setAuditStartDate(e.target.value)}
+              aria-label="Start date"
+              className="h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+            />
+            <input
+              type="date"
+              value={auditEndDate}
+              onChange={(e) => setAuditEndDate(e.target.value)}
+              aria-label="End date"
+              className="h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+            />
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
+              <input
+                type="text"
+                value={auditSearch}
+                onChange={(e) => setAuditSearch(e.target.value)}
+                placeholder={t.activitySearchPlaceholder}
+                aria-label={t.activitySearchPlaceholder}
+                className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              />
+            </div>
+          </div>
 
           <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-xs divide-y divide-slate-100 dark:divide-slate-800">
-            {auditLogs.map((log) => (
-              <div key={log.id} className="p-4 flex items-start justify-between text-xs gap-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-slate-900 dark:text-white font-mono text-[11px] bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
-                      {log.action}
-                    </span>
-                    <span className="text-slate-500">{log.userName} ({log.userRole})</span>
+            {auditLoading ? (
+              <div className="p-8 text-center text-xs text-slate-400">Loading activity logs...</div>
+            ) : ownerAuditLogs.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-400">No activity records match the selected filters.</div>
+            ) : (
+              ownerAuditLogs.map((log) => (
+                <div key={log.id} className="p-4 flex items-start justify-between text-xs gap-4">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-slate-900 dark:text-white font-mono text-[11px] bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
+                        {log.action}
+                      </span>
+                      <span className="text-slate-600 dark:text-slate-300 font-semibold">
+                        {log.userName} ({log.userRole})
+                      </span>
+                      {log.branchName && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold">
+                          {log.branchName}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-300 mt-1">{log.details}</p>
                   </div>
-                  <p className="text-slate-700 dark:text-slate-300 mt-1">{log.details}</p>
+                  <span className="text-[11px] text-slate-400 whitespace-nowrap font-mono shrink-0">
+                    {new Date(log.timestamp).toLocaleString()}
+                  </span>
                 </div>
-                <span className="text-[11px] text-slate-400 whitespace-nowrap font-mono shrink-0">
-                  {new Date(log.timestamp).toLocaleString()}
-                </span>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}
@@ -1864,7 +2356,7 @@ export const OwnerView: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: CSV Import with Aisle and Shelf Columns */}
+      {/* Modal: CSV Two-Step Preview, Validation & Safer Import */}
       {showCsvImportModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
           <div className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
@@ -1876,64 +2368,336 @@ export const OwnerView: React.FC = () => {
                 type="button"
                 onClick={() => setShowCsvImportModal(false)}
                 aria-label="Close"
-                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0 space-y-4">
-            <p className="text-xs text-slate-500">
-              Paste your catalogue CSV. Header format: <code className="font-mono text-emerald-600">barcode,name,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold</code>
-            </p>
-
-            {csvSuccess && (
-              <div className="p-3 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-semibold flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>{csvSuccess}</span>
+              <div className="space-y-1.5 text-xs text-slate-500">
+                <p>
+                  Paste or upload your catalogue CSV. Format:{' '}
+                  <code className="font-mono text-emerald-600">
+                    barcode,name,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold
+                  </code>
+                </p>
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                  {t.csvFormulaWarning}
+                </p>
               </div>
-            )}
 
-            {/* Row by row validation errors list */}
-            {csvErrors.length > 0 && (
-              <div className="p-3.5 rounded-2xl bg-rose-50 text-rose-800 text-xs space-y-2 border border-rose-200">
-                <div className="font-bold flex items-center gap-1.5">
+              <div>
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  aria-label="Upload CSV file"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      setCsvContent(typeof reader.result === 'string' ? reader.result : '');
+                      setCsvPreview(null);
+                      setCsvErrors([]);
+                      setCsvSuccess(null);
+                      setCsvPreviewError(null);
+                    };
+                    reader.readAsText(file);
+                  }}
+                  className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-700 dark:file:bg-slate-800 dark:file:text-slate-200"
+                />
+              </div>
+
+              {csvSuccess && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2 border border-emerald-200 dark:border-emerald-800">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{csvSuccess}</span>
+                </div>
+              )}
+
+              {csvPreviewError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-300 text-xs font-semibold flex items-center gap-2 border border-rose-200 dark:border-rose-800">
                   <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>Validation Errors Found in CSV ({csvErrors.length} errors):</span>
+                  <span>{csvPreviewError}</span>
                 </div>
-                <div className="max-h-40 overflow-y-auto divide-y divide-rose-200/60 font-mono text-[11px]">
-                  {csvErrors.map((err, idx) => (
-                    <div key={idx} className="py-1">
-                      <strong>Row {err.row}</strong>: {err.message} {err.barcode && `(Barcode: ${err.barcode})`}
+              )}
+
+              {/* Step 1 Validation Preview Summary */}
+              {csvPreview && (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Eye className="w-4 h-4 text-emerald-600" />
+                      <span>{t.csvPreviewSummary}</span>
+                    </span>
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 font-bold">
+                        {t.csvValidRowsLabel}: {csvPreview.validCount}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-bold ${
+                          csvPreview.invalidCount > 0
+                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                            : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {t.csvInvalidRowsLabel}: {csvPreview.invalidCount}
+                      </span>
                     </div>
-                  ))}
+                  </div>
+
+                  {csvPreview.validRows.length > 0 && (
+                    <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-100 dark:bg-slate-800 text-slate-500 font-semibold sticky top-0">
+                          <tr>
+                            <th className="p-2">Row</th>
+                            <th className="p-2">Barcode</th>
+                            <th className="p-2">Name</th>
+                            <th className="p-2 text-right">Base KES</th>
+                            <th className="p-2 text-right">Stock</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {csvPreview.validRows.slice(0, 20).map((r) => (
+                            <tr key={r.row}>
+                              <td className="p-2 font-mono text-slate-400">{r.row}</td>
+                              <td className="p-2 font-mono">{r.barcode}</td>
+                              <td className="p-2 font-semibold truncate max-w-[160px]">{r.name}</td>
+                              <td className="p-2 text-right font-mono">{r.basePrice}</td>
+                              <td className="p-2 text-right font-mono">{r.stock ?? 50}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {csvPreview.invalidCount > 0 && csvPreview.errorReportCsv && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadCsvErrorReport(csvPreview.errorReportCsv)}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1.5 hover:bg-rose-50"
+                    >
+                      <FileWarning className="w-3.5 h-3.5" />
+                      <span>{t.csvDownloadErrorReport}</span>
+                    </button>
+                  )}
                 </div>
-              </div>
-            )}
+              )}
 
-            <form onSubmit={handleImportCsv} className="space-y-3">
-              <textarea
-                rows={8}
-                value={csvContent}
-                onChange={(e) => setCsvContent(e.target.value)}
-                placeholder={`barcode,name,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold\n1234567890123,"Sample Product",Category,100,1,A,95,50,10`}
-                className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-xs focus:outline-emerald-500"
-              />
+              {/* Row-by-row validation errors list */}
+              {csvErrors.length > 0 && (
+                <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-300 text-xs space-y-2 border border-rose-200 dark:border-rose-800">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>Validation Errors ({csvErrors.length}):</span>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto divide-y divide-rose-200/60 dark:divide-rose-800/40 font-mono text-[11px]">
+                    {csvErrors.map((err, idx) => (
+                      <div key={idx} className="py-1">
+                        <strong>Row {err.row}</strong>
+                        {err.field ? ` [${err.field}]` : ''}: {err.message}{' '}
+                        {err.barcode && `(Barcode: ${err.barcode})`}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCsvImportModal(false)}
-                  className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
-                >
-                  Close
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
-                >
-                  Validate &amp; Import
-                </button>
-              </div>
+              <form onSubmit={handlePreviewCsv} className="space-y-3">
+                <textarea
+                  rows={7}
+                  value={csvContent}
+                  onChange={(e) => {
+                    setCsvContent(e.target.value);
+                    setCsvPreview(null);
+                  }}
+                  placeholder={`barcode,name,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold\n1234567890123,"Sample Product",Category,100,1,A,95,50,10`}
+                  className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-xs focus:outline-emerald-500"
+                />
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCsvImportModal(false)}
+                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isCsvBusy || !csvContent.trim()}
+                    className="min-h-[44px] flex-1 py-2.5 px-4 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold"
+                  >
+                    {isCsvBusy ? '...' : t.csvPreviewStepBtn}
+                  </button>
+                  {csvPreview && csvPreview.validCount > 0 && csvPreview.invalidCount === 0 && (
+                    <button
+                      type="button"
+                      disabled={isCsvBusy}
+                      onClick={() => handleImportCsv(false)}
+                      className="min-h-[44px] flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold"
+                    >
+                      {t.importCsv} ({csvPreview.validCount})
+                    </button>
+                  )}
+                  {csvPreview && csvPreview.validCount > 0 && csvPreview.invalidCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={isCsvBusy}
+                      onClick={() => handleImportCsv(true)}
+                      className="min-h-[44px] flex-1 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold"
+                    >
+                      {t.csvImportValidOnlyBtn} ({csvPreview.validCount})
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Add / Edit Single Product (Catalogue or Unmatched Scan Issue) */}
+      {showAddProductModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.issueAddProductBtn}</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddProductModal(false)}
+                aria-label="Close"
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
+              {productFormError && (
+                <div className="mb-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {productFormError}
+                </div>
+              )}
+              <form onSubmit={handleSaveProduct} className="space-y-3 text-xs">
+                <div>
+                  <label className="font-semibold block mb-1">Barcode (EAN-13 / EAN-8 / UPC / Code-128)</label>
+                  <input
+                    type="text"
+                    required
+                    value={productForm.barcode}
+                    onChange={(e) => setProductForm({ ...productForm, barcode: e.target.value })}
+                    placeholder="e.g. 6161101234566"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold block mb-1">Product Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={productForm.name}
+                    onChange={(e) => setProductForm({ ...productForm, name: e.target.value })}
+                    placeholder="e.g. Fresh Milk 500ml"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="font-semibold block mb-1">Brand (Optional)</label>
+                    <input
+                      type="text"
+                      value={productForm.brand}
+                      onChange={(e) => setProductForm({ ...productForm, brand: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">Category</label>
+                    <input
+                      type="text"
+                      value={productForm.category}
+                      onChange={(e) => setProductForm({ ...productForm, category: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="font-semibold block mb-1">Base Price (KES)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      required
+                      value={productForm.basePrice}
+                      onChange={(e) => setProductForm({ ...productForm, basePrice: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">Branch</label>
+                    <select
+                      value={productForm.branchId}
+                      onChange={(e) => setProductForm({ ...productForm, branchId: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    >
+                      <option value="">All Branches</option>
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="font-semibold block mb-1">Stock</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={productForm.stock}
+                      onChange={(e) => setProductForm({ ...productForm, stock: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.aisleOptional}</label>
+                    <input
+                      type="text"
+                      value={productForm.aisle}
+                      onChange={(e) => setProductForm({ ...productForm, aisle: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.shelf}</label>
+                    <input
+                      type="text"
+                      value={productForm.shelf}
+                      onChange={(e) => setProductForm({ ...productForm, shelf: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddProductModal(false)}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingProduct}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                  >
+                    {isSavingProduct ? 'Saving...' : t.issueAddProductBtn}
+                  </button>
+                </div>
               </form>
             </div>
           </div>

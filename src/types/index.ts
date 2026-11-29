@@ -123,6 +123,7 @@ export interface Product {
   barcodeFormat: BarcodeFormat;
   name: string;
   nameSwahili?: string;
+  brand?: string;
   category: string;
   basePrice: number;
   aisle: string; // e.g. "3" or "Aisle 3"
@@ -162,6 +163,7 @@ export interface PriceCheckProductInfo {
   barcodeFormat: BarcodeFormat;
   name: string;
   nameSwahili?: string;
+  brand?: string;
   category: string;
   basePrice: number;
   unit: string;
@@ -490,6 +492,7 @@ export type SupportCategory =
   | 'stock'
   | 'cashier'
   | 'app_issue'
+  | 'feedback'
   | 'other';
 
 export type SupportTicketStatus =
@@ -528,18 +531,25 @@ export interface PasswordResetRequestDetails {
   resolvedAt?: string | null;
 }
 
+export type FeedbackCategory = 'bug' | 'idea' | 'praise' | 'other';
+
 export interface SupportTicket {
   id: string;
   userId: string;
   userName: string;
   userEmail: string;
   userPhone: string;
+  userRole?: UserRole;
   supermarketId?: string | null;
   category: SupportCategory;
   subject: string;
   message: string;
   status: SupportTicketStatus;
   reply?: string;
+  rating?: number;
+  feedbackCategory?: FeedbackCategory;
+  isRead?: boolean;
+  readAt?: string | null;
   passwordResetDetails?: PasswordResetRequestDetails;
   createdAt: string;
   updatedAt: string;
@@ -560,9 +570,11 @@ export interface ShoppingListItem {
 export interface ShoppingList {
   id: string;
   userId: string;
+  userName?: string;
   ownerName?: string;
   collaboratorIds?: string[];
-  sourceType?: 'blank' | 'previous_purchase' | 'product_history';
+  branchId?: string;
+  sourceType?: 'blank' | 'previous_purchase' | 'product_history' | 'past_cart';
   sourceCartId?: string;
   title: string;
   shareCode: string;
@@ -868,3 +880,159 @@ export interface RecentScanItem {
   aisle?: string;
   scannedAt: string;
 }
+
+export interface ShopperSearchProduct {
+  id: string;
+  supermarketId?: string;
+  barcode: string;
+  barcodeFormat?: BarcodeFormat;
+  name: string;
+  nameSwahili?: string;
+  brand?: string;
+  category: string;
+  aisle: string;
+  shelf: string;
+  aisleShelf: string;
+  unit: string;
+  branchPrice?: number;
+  effectivePrice: number;
+  finalPrice: number;
+  promoSaving?: number;
+  activePromotion: Promotion | null;
+  imageUrl?: string;
+}
+
+export interface BuyAgainItemStatus {
+  barcode: string;
+  name?: string;
+  productName?: string;
+  quantity: number;
+  available: boolean;
+  status: 'available' | 'not available';
+  currentPrice?: number;
+  finalPrice?: number;
+  aisle?: string;
+  shelf?: string;
+  category?: string;
+}
+
+export interface BuyAgainResponse {
+  success: boolean;
+  sourceCartId?: string;
+  branchId: string;
+  branchName?: string;
+  availableItems: BuyAgainItemStatus[];
+  unavailableItems: BuyAgainItemStatus[];
+  shoppingList?: ShoppingList | null;
+  createdList?: ShoppingList | null;
+}
+
+export type ProductIssueType =
+  | 'unmatched_scan'
+  | 'zero_price'
+  | 'price_change'
+  | 'cashier_flag'
+  | 'low_stock';
+
+export interface ProductIssueRecord {
+  id: string;
+  supermarketId: string;
+  branchId: string;
+  branchName?: string;
+  barcode: string;
+  productId?: string | null;
+  productName?: string;
+  issueType: ProductIssueType;
+  detail: string;
+  details?: string;
+  occurrenceCount: number;
+  firstSeenAt?: string;
+  lastSeenAt: string;
+  dismissedAt?: string | null;
+  dismissedByUserId?: string | null;
+  resolvedAt?: string | null;
+}
+
+export interface ProductIssueAlert {
+  id: string;
+  supermarketId: string;
+  branchId: string;
+  branchName: string;
+  barcode: string;
+  productId?: string | null;
+  productName?: string;
+  issueType: ProductIssueType;
+  detail: string;
+  occurrenceCount: number;
+  lastSeenAt: string;
+  currentPrice?: number | null;
+  currentStock?: number | null;
+}
+
+export interface CsvImportPreviewRow {
+  row: number;
+  barcode: string;
+  barcodeFormat: BarcodeFormat;
+  name: string;
+  brand?: string;
+  category: string;
+  basePrice: number;
+  aisle: string;
+  shelf: string;
+  branchPrice: number | null;
+  stock: number;
+  threshold: number;
+}
+
+export interface CsvImportPreviewError {
+  row: number;
+  barcode?: string;
+  field?: string;
+  message: string;
+}
+
+export interface CsvImportPreviewResponse {
+  totalRows: number;
+  validCount: number;
+  invalidCount: number;
+  validRows: CsvImportPreviewRow[];
+  invalidRows: CsvImportPreviewError[];
+  errorReportCsv: string;
+}
+
+export interface BackupMetadata {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  reason?: string;
+}
+
+export interface SystemHealthReport {
+  uptimeSeconds: number;
+  appVersion: string;
+  nodeVersion: string;
+  dbSizeBytes: number;
+  freeDiskBytes: number | null;
+  isDbWritable: boolean;
+  isPersistentStorageLikely: boolean;
+  storageWarning: string | null;
+  lastBackupAt: string | null;
+  lastBackupStatus: 'success' | 'failed' | 'never';
+  lastBackupMessage: string | null;
+  backupCount: number;
+  backupKeepCount: number;
+  backupIntervalHours: number;
+  errorsLast24h: number;
+  emailUsageToday: number;
+  emailDailyCap: number;
+  aiUsageToday: number;
+  aiDailyCap: number;
+  activeSessionsCount: number;
+}
+
+export interface FeedbackSubmitPayload {
+  rating: number;
+  category: FeedbackCategory;
+  note: string;
+}
+

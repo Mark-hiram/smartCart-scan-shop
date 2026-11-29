@@ -15,6 +15,8 @@ import {
   RewardItem,
   RewardRedemptionOrder,
   RedemptionStatus,
+  BackupMetadata,
+  SystemHealthReport,
 } from '../types';
 import {
   ShieldCheck,
@@ -46,6 +48,12 @@ import {
   Trash2,
   Edit3,
   X,
+  Activity,
+  HardDrive,
+  UploadCloud,
+  Star,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { usePrefersReducedMotion } from '../hooks/useAnalyticsMotion';
@@ -103,7 +111,7 @@ export const AdminView: React.FC = () => {
   const reducedMotion = usePrefersReducedMotion();
 
   const [activeTab, setActiveTab] = useState<
-    'analytics' | 'metrics' | 'reports' | 'supermarkets' | 'users' | 'rewards' | 'loyalty_settings' | 'announcements' | 'support' | 'audit'
+    'analytics' | 'metrics' | 'reports' | 'supermarkets' | 'users' | 'rewards' | 'loyalty_settings' | 'announcements' | 'support' | 'health' | 'backups' | 'audit'
   >('analytics');
 
   const [dateRange, setDateRange] = useState<AnalyticsRange>('30d');
@@ -177,6 +185,24 @@ export const AdminView: React.FC = () => {
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'shopper' | 'shops'>('all');
   const [ticketStatusFilter, setTicketStatusFilter] = useState<string>('all');
   const [ticketCategoryFilter, setTicketCategoryFilter] = useState<string>('all');
+
+  // System Health & Backups state
+  const [healthReport, setHealthReport] = useState<SystemHealthReport | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  const [backupsList, setBackupsList] = useState<BackupMetadata[]>([]);
+  const [backupConfig, setBackupConfig] = useState<{ keepCount: number; intervalHours: number }>({
+    keepCount: 7,
+    intervalHours: 24,
+  });
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [pendingDownloadFilename, setPendingDownloadFilename] = useState<string | null>(null);
+  const [restoreJsonText, setRestoreJsonText] = useState<string>('');
+  const [restoreFileName, setRestoreFileName] = useState<string>('');
+  const [restorePassword, setRestorePassword] = useState<string>('');
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
 
   // Modals / forms
   const [showAncModal, setShowAncModal] = useState(false);
@@ -299,9 +325,62 @@ export const AdminView: React.FC = () => {
     }
   };
 
+  const loadSystemHealth = async () => {
+    if (!token) return;
+    setHealthLoading(true);
+    setHealthError(null);
+    try {
+      const res = await fetch('/api/admin/health', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setHealthError(data?.error || 'Could not load system health.');
+      } else {
+        setHealthReport(data);
+      }
+    } catch {
+      setHealthError('Network error loading system health.');
+    } finally {
+      setHealthLoading(false);
+    }
+  };
+
+  const loadBackups = async () => {
+    if (!token) return;
+    setBackupsLoading(true);
+    try {
+      const res = await fetch('/api/admin/backups', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setBackupsList(Array.isArray(data?.backups) ? data.backups : []);
+        if (typeof data?.keepCount === 'number' || typeof data?.intervalHours === 'number') {
+          setBackupConfig({
+            keepCount: data.keepCount ?? 7,
+            intervalHours: data.intervalHours ?? 24,
+          });
+        }
+      }
+    } catch {
+      // Ignore transient error
+    } finally {
+      setBackupsLoading(false);
+    }
+  };
+
   useEffect(() => {
     loadAdminData(dateRange);
   }, [token]);
+
+  useEffect(() => {
+    if (activeTab === 'health') {
+      loadSystemHealth();
+    } else if (activeTab === 'backups') {
+      loadBackups();
+    }
+  }, [activeTab, token]);
 
   const handleDateRangeChange = async (nextRange: AnalyticsRange) => {
     setDateRange(nextRange);
@@ -693,6 +772,131 @@ export const AdminView: React.FC = () => {
     }
   };
 
+  // Feedback Inbox: Mark as read & Export aggregate summary CSV
+  const handleToggleFeedbackRead = async (ticketId: string, nextRead: boolean) => {
+    if (!token) return;
+    try {
+      const res = await fetch(`/api/admin/feedback/${ticketId}/read`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ isRead: nextRead }),
+      });
+      if (res.ok) {
+        await loadAdminData(dateRange);
+      }
+    } catch {
+      // Ignore error
+    }
+  };
+
+  const handleExportFeedbackAggregates = async () => {
+    if (!token) return;
+    try {
+      const res = await fetch('/api/admin/feedback/export?format=csv', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'smartcart_feedback_aggregate_summary.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error('Feedback export failed:', e);
+    }
+  };
+
+  // Backups: Create, Download (after security warning), and Restore
+  const handleCreateBackupNow = async () => {
+    if (!token) return;
+    setBackupNotice(null);
+    setBackupsLoading(true);
+    try {
+      const res = await fetch('/api/admin/backups', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBackupNotice({ type: 'error', text: data?.error || 'Could not create backup.' });
+      } else {
+        setBackupNotice({
+          type: 'success',
+          text: `Backup ${data.backup?.filename || ''} created cleanly.`,
+        });
+        if (Array.isArray(data.backups)) setBackupsList(data.backups);
+        else loadBackups();
+      }
+    } catch {
+      setBackupNotice({ type: 'error', text: 'Network error creating backup.' });
+    } finally {
+      setBackupsLoading(false);
+    }
+  };
+
+  const handleConfirmDownloadBackup = async (filename: string) => {
+    if (!token) return;
+    setBackupNotice(null);
+    try {
+      const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => null);
+        setBackupNotice({ type: 'error', text: d?.error || 'Could not download backup.' });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setPendingDownloadFilename(null);
+      loadAdminData(dateRange);
+    } catch {
+      setBackupNotice({ type: 'error', text: 'Network error downloading backup.' });
+    }
+  };
+
+  const handleRestoreBackupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !restoreJsonText.trim() || !restorePassword) return;
+    setBackupNotice(null);
+    setIsRestoringBackup(true);
+    try {
+      const res = await fetch('/api/admin/backups/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          password: restorePassword,
+          backupJson: restoreJsonText,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBackupNotice({ type: 'error', text: data?.error || 'Restore failed.' });
+      } else {
+        setRestorePassword('');
+        setRestoreJsonText('');
+        setRestoreFileName('');
+        setBackupNotice({ type: 'success', text: t.restoreSuccessSessionsEnded });
+        await reloadUser();
+      }
+    } catch {
+      setBackupNotice({ type: 'error', text: 'Network error restoring backup.' });
+    } finally {
+      setIsRestoringBackup(false);
+    }
+  };
+
   const handleUpdateOrderStatus = async (
     orderId: string,
     status: RedemptionStatus,
@@ -924,6 +1128,8 @@ export const AdminView: React.FC = () => {
             { id: 'loyalty_settings', label: t.adminTabLoyaltySettings, icon: <Sliders className="w-4 h-4 shrink-0" /> },
             { id: 'announcements', label: t.announcements, icon: <Bell className="w-4 h-4 shrink-0" /> },
             { id: 'support', label: t.supportInbox, icon: <MessageSquare className="w-4 h-4 shrink-0" /> },
+            { id: 'health', label: t.adminTabHealth, icon: <Activity className="w-4 h-4 shrink-0" /> },
+            { id: 'backups', label: t.adminTabBackups, icon: <HardDrive className="w-4 h-4 shrink-0" /> },
             { id: 'audit', label: t.auditLog, icon: <History className="w-4 h-4 shrink-0" /> },
           ].map((tab) => (
             <button
@@ -2291,14 +2497,16 @@ export const AdminView: React.FC = () => {
               </p>
             </div>
 
-            {/* Filter Bar: Status & Category */}
+            {/* Filter Bar: Status & Category & Aggregate Feedback Export */}
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={ticketCategoryFilter}
                 onChange={(e) => setTicketCategoryFilter(e.target.value)}
-                className="h-9 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium"
+                aria-label="Filter category"
+                className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium"
               >
                 <option value="all">All Categories</option>
+                <option value="feedback">{t.adminFeedbackTab}</option>
                 <option value="password_reset">{t.catPasswordReset}</option>
                 <option value="scanner">{t.catScanner}</option>
                 <option value="pricing">{t.catPricing}</option>
@@ -2311,7 +2519,8 @@ export const AdminView: React.FC = () => {
               <select
                 value={ticketStatusFilter}
                 onChange={(e) => setTicketStatusFilter(e.target.value)}
-                className="h-9 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium"
+                aria-label="Filter status"
+                className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium"
               >
                 <option value="all">All Statuses</option>
                 <option value="open">{t.statusOpen}</option>
@@ -2321,6 +2530,15 @@ export const AdminView: React.FC = () => {
                 <option value="in_progress">{t.statusInProgress}</option>
                 <option value="resolved">{t.statusResolved}</option>
               </select>
+
+              <button
+                type="button"
+                onClick={handleExportFeedbackAggregates}
+                className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 hover:bg-slate-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{t.exportFeedbackAggregates}</span>
+              </button>
             </div>
           </div>
 
@@ -2600,6 +2818,31 @@ export const AdminView: React.FC = () => {
                     </div>
                   ) : (
                     <>
+                      {tkt.category === 'feedback' && (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-bold">
+                            <Star className="w-3.5 h-3.5 fill-current" />
+                            <span>{tkt.rating ?? 5}/5</span>
+                          </span>
+                          {tkt.feedbackCategory && (
+                            <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 font-bold uppercase text-[10px]">
+                              {tkt.feedbackCategory}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFeedbackRead(tkt.id, !tkt.isRead)}
+                            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 ${
+                              tkt.isRead
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{tkt.isRead ? t.statusResolved : t.markAsRead}</span>
+                          </button>
+                        </div>
+                      )}
                       <p className="text-xs text-slate-600 dark:text-slate-300">
                         "{tkt.message}"
                       </p>
@@ -2661,7 +2904,264 @@ export const AdminView: React.FC = () => {
         </div>
       )}
 
-      {/* 7. AUDIT LOG TAB */}
+      {/* 7. SYSTEM HEALTH TAB (ZERO SECRETS) */}
+      {activeTab === 'health' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Activity className="w-4 h-4 text-emerald-600" />
+                <span>{t.systemHealthTitle}</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">{t.systemHealthDesc}</p>
+            </div>
+            <button
+              type="button"
+              onClick={loadSystemHealth}
+              disabled={healthLoading}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${healthLoading ? 'animate-spin' : ''}`} />
+              <span>{t.refreshNow}</span>
+            </button>
+          </div>
+
+          {healthError && (
+            <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+              {healthError}
+            </div>
+          )}
+
+          {healthReport && (
+            <>
+              {(healthReport.storageWarning || !healthReport.isPersistentStorageLikely) && (
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">{t.storageWarningTitle}</p>
+                    <p className="mt-0.5">{healthReport.storageWarning}</p>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
+                  <span className="text-xs text-slate-500">{t.serverUptime}</span>
+                  <p className="text-xl font-black text-slate-900 dark:text-white tabular-nums">
+                    {Math.floor(healthReport.uptimeSeconds / 3600)}h {Math.floor((healthReport.uptimeSeconds % 3600) / 60)}m{' '}
+                    {healthReport.uptimeSeconds % 60}s
+                  </p>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    {t.appVersion}: {healthReport.appVersion} · Node {healthReport.nodeVersion}
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
+                  <span className="text-xs text-slate-500">{t.dbSize}</span>
+                  <p className="text-xl font-black text-slate-900 dark:text-white tabular-nums">
+                    {(healthReport.dbSizeBytes / 1024).toFixed(1)} KB
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {t.freeDiskSpace}:{' '}
+                    <span className="font-mono">
+                      {healthReport.freeDiskBytes !== null
+                        ? `${(healthReport.freeDiskBytes / (1024 * 1024)).toFixed(0)} MB`
+                        : '—'}
+                    </span>{' '}
+                    · {healthReport.isDbWritable ? 'Writable' : 'Read-only'}
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
+                  <span className="text-xs text-slate-500">{t.lastBackupLabel}</span>
+                  <p className="text-sm font-black text-slate-900 dark:text-white">
+                    {healthReport.lastBackupAt ? new Date(healthReport.lastBackupAt).toLocaleString() : 'Never'}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Status: <strong className="uppercase">{healthReport.lastBackupStatus}</strong> · Stored:{' '}
+                    {healthReport.backupCount}/{healthReport.backupKeepCount} (every {healthReport.backupIntervalHours}h)
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
+                  <span className="text-xs text-slate-500">{t.activeSessionsCount}</span>
+                  <p className="text-xl font-black text-emerald-600 tabular-nums">
+                    {healthReport.activeSessionsCount}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {t.errorsLast24h}: <strong className="font-mono">{healthReport.errorsLast24h}</strong>
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1 sm:col-span-2">
+                  <span className="text-xs text-slate-500">{t.emailUsageToday}</span>
+                  <p className="text-xl font-black text-slate-900 dark:text-white tabular-nums">
+                    {healthReport.emailUsageToday} / {healthReport.emailDailyCap}
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1 sm:col-span-2">
+                  <span className="text-xs text-slate-500">{t.aiUsageToday}</span>
+                  <p className="text-xl font-black text-slate-900 dark:text-white tabular-nums">
+                    {healthReport.aiUsageToday} / {healthReport.aiDailyCap}
+                  </p>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 8. BACKUPS & RESTORE TAB */}
+      {activeTab === 'backups' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-emerald-600" />
+                <span>{t.backupsTitle}</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {t.backupsDesc} (Every {backupConfig.intervalHours}h · Keep {backupConfig.keepCount})
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleCreateBackupNow}
+              disabled={backupsLoading}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{t.createBackupBtn}</span>
+            </button>
+          </div>
+
+          {backupNotice && (
+            <div
+              className={`p-3.5 rounded-2xl border text-xs font-semibold ${
+                backupNotice.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                  : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
+              }`}
+            >
+              {backupNotice.text}
+            </div>
+          )}
+
+          {/* Download Security Warning Confirmation */}
+          {pendingDownloadFilename && (
+            <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-3">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>{t.downloadBackupWarning}</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDownloadFilename(null)}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-700 font-semibold"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmDownloadBackup(pendingDownloadFilename)}
+                  className="min-h-[40px] px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {t.downloadBackupBtn}: {pendingDownloadFilename}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Existing Backups List */}
+          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-xs divide-y divide-slate-100 dark:divide-slate-800">
+            {backupsList.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-400">No backup files created yet.</div>
+            ) : (
+              backupsList.map((b) => (
+                <div key={b.filename} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="font-mono font-bold text-slate-900 dark:text-white">{b.filename}</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {(b.sizeBytes / 1024).toFixed(1)} KB · {new Date(b.createdAt).toLocaleString()}
+                      {b.reason ? ` · ${b.reason}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDownloadFilename(b.filename)}
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{t.downloadBackupBtn}</span>
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Restore from Backup Form */}
+          <form
+            onSubmit={handleRestoreBackupSubmit}
+            className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/60 shadow-xs space-y-4 text-xs"
+          >
+            <div className="flex items-start gap-2.5 text-rose-700 dark:text-rose-300">
+              <UploadCloud className="w-5 h-5 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm font-bold">{t.restoreBackupBtn}</h3>
+                <p className="text-[11px] mt-0.5">{t.restoreBackupWarning}</p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <input
+                type="file"
+                accept=".json,application/json"
+                aria-label={t.restoreBackupBtn}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  setRestoreFileName(file.name);
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    setRestoreJsonText(typeof reader.result === 'string' ? reader.result : '');
+                  };
+                  reader.readAsText(file);
+                }}
+                className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-700 dark:file:bg-slate-800 dark:file:text-slate-200"
+              />
+              {restoreFileName && (
+                <p className="text-[11px] font-mono text-emerald-600">Selected: {restoreFileName}</p>
+              )}
+            </div>
+
+            <div>
+              <label className="font-semibold block mb-1">{t.restoreConfirmPasswordLabel}</label>
+              <input
+                type="password"
+                required
+                value={restorePassword}
+                onChange={(e) => setRestorePassword(e.target.value)}
+                className="w-full max-w-sm h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={isRestoringBackup || !restoreJsonText.trim() || !restorePassword}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs"
+            >
+              {isRestoringBackup ? 'Restoring...' : t.restoreBackupBtn}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* 9. AUDIT LOG TAB */}
       {activeTab === 'audit' && (
         <div className="space-y-4">
           <h2 className="text-base font-bold text-slate-900 dark:text-white">

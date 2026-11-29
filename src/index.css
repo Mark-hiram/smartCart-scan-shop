@@ -95,3 +95,46 @@
     transform: none !important;
   }
 }
+
+/* Accessibility: device-local text size scaling */
+html.a11y-text-large {
+  font-size: 112.5%;
+}
+
+html.a11y-text-xlarge {
+  font-size: 125%;
+}
+
+/* Accessibility: high-contrast mode in light and dark modes */
+html.a11y-high-contrast body {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+html.a11y-high-contrast.dark body {
+  background-color: #000000;
+  color: #ffffff;
+}
+
+html.a11y-high-contrast button:focus-visible,
+html.a11y-high-contrast a:focus-visible,
+html.a11y-high-contrast input:focus-visible,
+html.a11y-high-contrast select:focus-visible,
+html.a11y-high-contrast textarea:focus-visible {
+  outline: 3px solid #f59e0b !important;
+  outline-offset: 2px;
+}
+
+html.a11y-high-contrast .border,
+html.a11y-high-contrast .border-slate-200,
+html.a11y-high-contrast .border-slate-100 {
+  border-color: #0f172a !important;
+  border-width: 1.5px;
+}
+
+html.a11y-high-contrast.dark .border,
+html.a11y-high-contrast.dark .border-slate-800,
+html.a11y-high-contrast.dark .border-slate-700 {
+  border-color: #f8fafc !important;
+  border-width: 1.5px;
+}

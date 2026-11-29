@@ -56,6 +56,8 @@ import {
   PriceCheckBranchCompareItem,
   BudgetAlertLevel,
   RecentScanItem,
+  ShopperSearchProduct,
+  BuyAgainResponse,
 } from '../types';
 import {
   ShoppingBag,
@@ -189,6 +191,14 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   const [autoTickNotice, setAutoTickNotice] = useState<string | null>(null);
   const [reAddSuccessMsg, setReAddSuccessMsg] = useState<string | null>(null);
   const [copyShareSuccess, setCopyShareSuccess] = useState<string | null>(null);
+  const [buyAgainUnavailable, setBuyAgainUnavailable] = useState<string[]>([]);
+  const [isBuyingAgainId, setIsBuyingAgainId] = useState<string | null>(null);
+
+  // Debounced Product Search by Name
+  const [nameSearchQuery, setNameSearchQuery] = useState('');
+  const [nameSearchResults, setNameSearchResults] = useState<ShopperSearchProduct[]>([]);
+  const [isSearchingByName, setIsSearchingByName] = useState(false);
+  const [nameSearchError, setNameSearchError] = useState<string | null>(null);
 
   // Lists Subtab: 'lists' | 'favourites'
   const [listsSubTab, setListsSubTab] = useState<'lists' | 'favourites'>('lists');
@@ -247,12 +257,16 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
   // Helper to ensure guest carts and lists are uniquely keyed by random ID in localStorage, sent via x-guest-id
   const getGuestId = (): string => {
-    let gid = localStorage.getItem('smartcart_guest_id');
-    if (!gid) {
-      gid = 'g_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
-      localStorage.setItem('smartcart_guest_id', gid);
+    try {
+      let gid = localStorage.getItem('smartcart_guest_id');
+      if (!gid) {
+        gid = 'g_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+        localStorage.setItem('smartcart_guest_id', gid);
+      }
+      return gid;
+    } catch {
+      return 'g_temp_' + Date.now().toString(36);
     }
-    return gid;
   };
 
   const currentCallerId = user?.id || `guest_${getGuestId()}`;
@@ -368,24 +382,42 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
   };
 
-  // Load favourites
+  // Load favourites (normalizes server { barcodes, products } vs array of barcodes)
   const loadFavourites = async () => {
     try {
-      const saved = localStorage.getItem(`shopper_favourites_${user?.id || 'guest'}`);
-      if (saved) {
-        setFavourites(JSON.parse(saved));
-      }
-      if (token) {
+      try {
+        const saved = localStorage.getItem(`shopper_favourites_${user?.id || 'guest'}`);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            setFavourites(parsed);
+          } else if (Array.isArray(parsed?.barcodes)) {
+            setFavourites(parsed.barcodes);
+          }
+        }
+      } catch {}
+
+      if (token && navigator.onLine) {
         const res = await fetch('/api/shopper/favourites', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
           const data = await res.json();
-          setFavourites(data);
-          localStorage.setItem(`shopper_favourites_${user?.id || 'guest'}`, JSON.stringify(data));
+          const normalizedBarcodes: string[] = Array.isArray(data)
+            ? data
+            : Array.isArray(data?.barcodes)
+            ? data.barcodes
+            : [];
+          setFavourites(normalizedBarcodes);
+          try {
+            localStorage.setItem(
+              `shopper_favourites_${user?.id || 'guest'}`,
+              JSON.stringify(normalizedBarcodes)
+            );
+          } catch {}
         }
       }
-    } catch (e) {}
+    } catch {}
   };
 
   // Load shopper loyalty points balance & history
@@ -401,21 +433,38 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     } catch (e) {}
   };
 
-  // Toggle Favourite
+  // Toggle Favourite (tracks barcode cleanly and syncs with server)
   const handleToggleFavourite = async (productId: string, barcode: string) => {
-    const isFav = favourites.includes(productId);
-    const updated = isFav ? favourites.filter((id) => id !== productId) : [...favourites, productId];
+    const key = barcode || productId;
+    const isFav = favourites.includes(key) || favourites.includes(productId);
+    const updated = isFav
+      ? favourites.filter((id) => id !== key && id !== productId)
+      : Array.from(new Set([...favourites, key]));
     setFavourites(updated);
-    localStorage.setItem(`shopper_favourites_${user?.id || 'guest'}`, JSON.stringify(updated));
+    try {
+      localStorage.setItem(`shopper_favourites_${user?.id || 'guest'}`, JSON.stringify(updated));
+    } catch {}
 
     if (token) {
       try {
-        await fetch('/api/shopper/favourites', {
+        const res = await fetch('/api/shopper/favourites', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ productId, barcode }),
+          body: JSON.stringify({ productId, barcode: key }),
         });
-      } catch (e) {}
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.favourites)) {
+            setFavourites(data.favourites);
+            try {
+              localStorage.setItem(
+                `shopper_favourites_${user?.id || 'guest'}`,
+                JSON.stringify(data.favourites)
+              );
+            } catch {}
+          }
+        }
+      } catch {}
     }
   };
 
@@ -1713,6 +1762,133 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     } catch (e) {}
   };
 
+  // Buy Again from past receipt -> creates shopping list using live branch prices & marks unavailable items
+  const handleBuyAgainFromReceipt = async (receipt: TransactionReceipt) => {
+    if (!token || !user || user.role !== 'shopper') return;
+    const targetBranchId = branch?.id || receipt.branchId;
+    if (!targetBranchId) return;
+    setIsBuyingAgainId(receipt.id);
+    setListError(null);
+    setBuyAgainUnavailable([]);
+    try {
+      const res = await fetch(`/api/shopper/receipts/${receipt.id}/buy-again`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ branchId: targetBranchId }),
+      });
+      const data: BuyAgainResponse & { error?: string } = await res.json();
+      if (!res.ok) {
+        showScanError(data?.error || 'Could not create shopping list from receipt.');
+        return;
+      }
+      const created = data.shoppingList || data.createdList;
+      if (created) {
+        const nextLists = [created, ...shoppingLists.filter((l) => l.id !== created.id)];
+        setShoppingLists(nextLists);
+        setSelectedList(created);
+        await saveOfflineShoppingLists(currentCallerId, nextLists);
+      }
+      const skippedNames = (data.unavailableItems || []).map((u) => u.name || u.productName || u.barcode);
+      setBuyAgainUnavailable(skippedNames);
+      setListNotice(t.buyAgainSuccessNotice);
+      setActiveTab('lists');
+      setListsSubTab('lists');
+      setTimeout(() => setListNotice(null), 5000);
+    } catch {
+      showScanError('Could not create shopping list while offline.');
+    } finally {
+      setIsBuyingAgainId(null);
+    }
+  };
+
+  // Debounced branch product search by name / brand (signed-in shoppers only, max 20 results, no stock/cost)
+  useEffect(() => {
+    const trimmed = nameSearchQuery.trim();
+    if (!branch?.id || !trimmed) {
+      setNameSearchResults([]);
+      setNameSearchError(null);
+      setIsSearchingByName(false);
+      return;
+    }
+    if (!user || user.role !== 'shopper' || !token) {
+      setNameSearchResults([]);
+      setIsSearchingByName(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingByName(true);
+    setNameSearchError(null);
+
+    const timer = setTimeout(async () => {
+      if (isOffline || !navigator.onLine) {
+        const needle = trimmed.toLowerCase();
+        const localMatches: ShopperSearchProduct[] = products
+          .filter(
+            (p) =>
+              p.name.toLowerCase().includes(needle) ||
+              (p.brand || '').toLowerCase().includes(needle)
+          )
+          .slice(0, 20)
+          .map((p) => ({
+            id: p.id,
+            supermarketId: p.supermarketId,
+            barcode: p.barcode,
+            barcodeFormat: p.barcodeFormat,
+            name: p.name,
+            brand: p.brand,
+            unit: p.unit,
+            category: p.category,
+            aisle: p.aisle,
+            shelf: p.shelf,
+            aisleShelf: p.aisleShelf,
+            branchPrice: p.branchPrice ?? p.effectivePrice,
+            effectivePrice: p.effectivePrice,
+            finalPrice: p.effectivePrice,
+            activePromotion: p.activePromotion || null,
+            promoSaving: Math.max(0, (p.branchPrice ?? p.basePrice) - p.effectivePrice),
+          }));
+        if (!cancelled) {
+          setNameSearchResults(localMatches);
+          setIsSearchingByName(false);
+        }
+        return;
+      }
+
+      try {
+        const res = await fetch(
+          `/api/shopper/search?branchId=${encodeURIComponent(branch.id)}&q=${encodeURIComponent(trimmed)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        const data = await res.json();
+        if (cancelled) return;
+        if (res.ok) {
+          setNameSearchResults(Array.isArray(data?.results) ? data.results.slice(0, 20) : []);
+          setNameSearchError(null);
+        } else {
+          setNameSearchError(data?.error || 'Search unavailable.');
+          setNameSearchResults([]);
+        }
+      } catch {
+        if (!cancelled) {
+          setNameSearchError('Search unavailable.');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsSearchingByName(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [nameSearchQuery, branch?.id, user?.id, user?.role, token, isOffline, products]);
+
   // Join shared shopping list by share code
   const handleJoinSharedList = async (explicitCode?: string) => {
     const codeToJoin = (explicitCode ?? joinShareCode).trim().toUpperCase();
@@ -2373,81 +2549,208 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   // Total items in cart
   const totalItemCount = cart?.items.reduce((sum, item) => sum + item.quantity, 0) || 0;
 
-  // Favourite products list
+  // Favourite products list (matches saved barcodes or product IDs)
   const favouriteProducts = useMemo(() => {
-    return products.filter((p) => favourites.includes(p.id));
+    return products.filter((p) => favourites.includes(p.barcode) || favourites.includes(p.id));
   }, [products, favourites]);
+
+  // Branch deals strictly scoped to selected branch products with activePromotion
+  const branchDeals = useMemo(() => {
+    return products.filter((p) => Boolean(p.activePromotion)).slice(0, 6);
+  }, [products]);
+
+  // Add all favourite items for this branch into active shopping list (or create one)
+  const handleAddFavouritesToList = async () => {
+    if (favouriteProducts.length === 0) {
+      setListsSubTab('favourites');
+      return;
+    }
+
+    const favItemsToAdd: ShoppingListItem[] = favouriteProducts.map((p) => ({
+      id: `li-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      barcode: p.barcode,
+      productName: p.name,
+      category: p.category,
+      quantity: 1,
+      completed: false,
+      aisle: p.aisle || '',
+      shelf: p.shelf || '',
+      estimatedPrice: p.effectivePrice,
+    }));
+
+    const editableTarget =
+      selectedList && (selectedList.userId === currentCallerId || selectedList.canEdit)
+        ? selectedList
+        : shoppingLists.find((l) => l.userId === currentCallerId || l.canEdit) || null;
+
+    if (editableTarget) {
+      const mergedItems = [...editableTarget.items];
+      for (const fi of favItemsToAdd) {
+        const existingIdx = mergedItems.findIndex(
+          (it) => (it.barcode && it.barcode === fi.barcode) || it.productName.toLowerCase() === fi.productName.toLowerCase()
+        );
+        if (existingIdx === -1) {
+          mergedItems.push(fi);
+        }
+      }
+      const updatedList = { ...editableTarget, items: mergedItems };
+      const nextLists = shoppingLists.map((l) => (l.id === updatedList.id ? updatedList : l));
+      setSelectedList(updatedList);
+      setShoppingLists(nextLists);
+      await saveOfflineShoppingLists(currentCallerId, nextLists);
+      await persistSelectedListUpdate(editableTarget.id, { items: mergedItems });
+      setListsSubTab('lists');
+      setListNotice(`${t.addedFavouriteToListNotice} (${favItemsToAdd.length})`);
+      setTimeout(() => setListNotice(null), 4000);
+      return;
+    }
+
+    // Create a fresh list with favourite items
+    if (!isOffline && navigator.onLine) {
+      try {
+        const res = await fetch('/api/shopper/shopping-lists', {
+          method: 'POST',
+          headers: getGuestHeaders(),
+          body: JSON.stringify({
+            title: t.favourites,
+            canEdit: true,
+            branchId: branch?.id,
+            sourceType: 'blank',
+            items: favItemsToAdd,
+          }),
+        });
+        if (res.ok) {
+          const created: ShoppingList = await res.json();
+          const nextLists = [created, ...shoppingLists];
+          setShoppingLists(nextLists);
+          setSelectedList(created);
+          await saveOfflineShoppingLists(currentCallerId, nextLists);
+          setListsSubTab('lists');
+          setListNotice(`${t.addedFavouriteToListNotice} (${favItemsToAdd.length})`);
+          setTimeout(() => setListNotice(null), 4000);
+          return;
+        }
+      } catch {}
+    }
+
+    const nowIso = new Date().toISOString();
+    const offlineList: ShoppingList = {
+      id: `offline-list-${Date.now()}`,
+      userId: currentCallerId,
+      title: t.favourites,
+      shareCode: `OFF-${Math.floor(1000 + Math.random() * 9000)}`,
+      canEdit: true,
+      collaboratorIds: [],
+      sourceType: 'blank',
+      items: favItemsToAdd,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const nextLists = [offlineList, ...shoppingLists];
+    setShoppingLists(nextLists);
+    setSelectedList(offlineList);
+    await saveOfflineShoppingLists(currentCallerId, nextLists);
+    if (branch) {
+      await enqueueOfflineOperation({
+        branchId: branch.id,
+        callerId: currentCallerId,
+        action: 'list_create',
+        listId: offlineList.id,
+        listTitle: offlineList.title,
+        listCanEdit: true,
+        listItems: favItemsToAdd,
+      });
+      setQueuedOps(await getOfflineQueue(branch.id, currentCallerId));
+      setSyncStatus('queued');
+    }
+    setListsSubTab('lists');
+    setListNotice(`${t.addedFavouriteToListNotice} (${favItemsToAdd.length})`);
+    setTimeout(() => setListNotice(null), 4000);
+  };
+
+  const hasOfflinePendingChanges = Boolean(
+    isOffline || queuedOps.length > 0 || (cart && cart.isOfflineCreated)
+  );
 
   return (
     <div className="pb-[calc(7.5rem+env(safe-area-inset-bottom,0px))] pt-3 max-w-xl mx-auto px-4">
-      {/* Live IndexedDB Syncing Indicator Banner when connectivity returns */}
-      {(isSyncingCart || syncStatus === 'syncing') && (
+      {/* Unified Offline Mode & Sync Status Banner (non-blocking — scanning stays active) */}
+      {(isOffline || isSyncingCart || syncStatus !== 'idle' || queuedOps.length > 0) && (
         <div
           role="status"
           aria-live="polite"
-          className="mb-3 p-3 rounded-2xl bg-sky-600 text-white text-xs font-semibold shadow-sm"
+          className={`mb-3 p-3 rounded-2xl text-xs font-semibold shadow-sm border ${
+            syncStatus === 'error'
+              ? 'bg-rose-600 border-rose-700 text-white'
+              : isOffline
+              ? 'bg-amber-500 border-amber-600 text-slate-950'
+              : isSyncingCart || syncStatus === 'syncing'
+              ? 'bg-sky-600 border-sky-700 text-white'
+              : queuedOps.length > 0
+              ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+              : 'bg-emerald-600 border-emerald-700 text-white'
+          }`}
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
-              <span className="truncate">{t.syncingQueuedItems}</span>
-            </div>
-            {syncProgress && (
-              <span className="text-[11px] font-mono tabular-nums shrink-0 bg-sky-700/80 px-2 py-0.5 rounded-md">
-                {syncProgress.completed}/{syncProgress.total}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              {isOffline ? (
+                <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : isSyncingCart || syncStatus === 'syncing' ? (
+                <RefreshCw className="w-4 h-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : syncStatus === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : queuedOps.length > 0 ? (
+                <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <CheckCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span className="leading-snug">
+                {isOffline
+                  ? t.offlineBannerFull
+                  : isSyncingCart || syncStatus === 'syncing'
+                  ? t.syncingQueuedItems
+                  : syncStatus === 'error'
+                  ? t.syncStatusFailedRetry
+                  : queuedOps.length > 0
+                  ? t.syncStatusWaiting.replace('{n}', String(queuedOps.length))
+                  : t.syncStatusSynced}
               </span>
-            )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isOffline && queuedOps.length > 0 && (
+                <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-lg bg-slate-950/15">
+                  {t.syncStatusWaiting.replace('{n}', String(queuedOps.length))}
+                </span>
+              )}
+              {(isSyncingCart || syncStatus === 'syncing') && syncProgress && (
+                <span className="text-[11px] font-mono tabular-nums bg-sky-700/80 px-2 py-0.5 rounded-md">
+                  {syncProgress.completed}/{syncProgress.total}
+                </span>
+              )}
+              {!isOffline && !isSyncingCart && syncStatus !== 'syncing' && (queuedOps.length > 0 || syncStatus === 'error') && (
+                <button
+                  type="button"
+                  onClick={() => void syncOfflineCartToServer()}
+                  aria-label={t.syncStatusFailedRetry}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
+                >
+                  {syncStatus === 'error' ? t.syncStatusFailedRetry : t.retrySyncBtn}
+                </button>
+              )}
+            </div>
           </div>
-          {syncProgress && syncProgress.total > 0 && (
+
+          {syncProgress && syncProgress.total > 0 && (isSyncingCart || syncStatus === 'syncing') && (
             <div className="mt-2 h-1.5 w-full rounded-full bg-sky-800/70 overflow-hidden">
               <div
-                className="h-full bg-white transition-all duration-200"
+                className="h-full bg-white transition-all duration-200 motion-reduce:transition-none"
                 style={{
                   width: `${Math.min(100, Math.max(15, Math.round((syncProgress.completed / syncProgress.total) * 100)))}%`,
                 }}
               />
             </div>
           )}
-        </div>
-      )}
-
-      {/* Offline Alert Banner with IndexedDB Queue Counter */}
-      {isOffline && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="mb-3 p-3 rounded-2xl bg-amber-500 text-white text-xs font-semibold flex items-center justify-between gap-2 shadow-sm"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <WifiOff className="w-4 h-4 shrink-0 animate-pulse" />
-            <span className="truncate">{t.offlineMode}</span>
-          </div>
-          {(queuedOps.length > 0 || (cart && cart.isOfflineCreated)) && (
-            <span className="text-[10px] bg-amber-600 px-2 py-0.5 rounded-md font-mono tabular-nums shrink-0">
-              {queuedOps.length > 0
-                ? `${queuedOps.length} ${t.queuedItemsLabel}`
-                : 'Offline Cart'}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Pending Queue Retry Banner if online and items still waiting */}
-      {!isOffline && !isSyncingCart && syncStatus !== 'syncing' && queuedOps.length > 0 && (
-        <div className="mb-3 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center justify-between gap-2 shadow-xs">
-          <div className="flex items-center gap-2 min-w-0">
-            <Clock className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span className="truncate tabular-nums">
-              {queuedOps.length} {t.queuedItemsLabel}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void syncOfflineCartToServer()}
-            className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0 transition"
-          >
-            {t.retrySyncBtn}
-          </button>
         </div>
       )}
 
@@ -2725,6 +3028,209 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             onClear={clearRecentScans}
           />
 
+          {/* Product Search by Name ("Can't scan? Search by name") */}
+          <section
+            aria-label={t.searchByNameLabel}
+            className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="shopper-name-search-input"
+                className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5"
+              >
+                <Search className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+                <span>{t.searchByNameLabel}</span>
+              </label>
+              {nameSearchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setNameSearchQuery('')}
+                  aria-label={t.clearBtn}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 px-2 py-1"
+                >
+                  {t.clearBtn}
+                </button>
+              )}
+            </div>
+
+            {!user || user.role !== 'shopper' || !token ? (
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  {t.searchByNameSignInRequired}
+                </p>
+                {onRequestSignIn && (
+                  <button
+                    type="button"
+                    onClick={onRequestSignIn}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 transition"
+                  >
+                    {t.receiptSignInBtn}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" aria-hidden="true" />
+                  <input
+                    id="shopper-name-search-input"
+                    type="search"
+                    value={nameSearchQuery}
+                    onChange={(e) => setNameSearchQuery(e.target.value)}
+                    placeholder={t.searchByNamePlaceholder}
+                    aria-label={t.searchByNameLabel}
+                    className="w-full min-h-[44px] pl-10 pr-3 rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-emerald-500"
+                  />
+                </div>
+
+                {isSearchingByName && (
+                  <p className="text-xs text-slate-500">{t.searchLoading}</p>
+                )}
+
+                {nameSearchError && (
+                  <p className="text-xs text-rose-600 font-semibold">{nameSearchError}</p>
+                )}
+
+                {!isSearchingByName && nameSearchQuery.trim() && !nameSearchError && nameSearchResults.length === 0 && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{t.searchNoMatches}</p>
+                )}
+
+                {nameSearchResults.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.searchResultsLimitedHint.replace('{n}', String(nameSearchResults.length))}
+                    </p>
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                      {nameSearchResults.map((item) => {
+                        const isFav = favourites.includes(item.barcode) || favourites.includes(item.id);
+                        const saving =
+                          item.promoSaving ??
+                          Math.max(0, (item.branchPrice ?? item.effectivePrice) - (item.finalPrice ?? item.effectivePrice));
+                        return (
+                          <div
+                            key={item.id}
+                            className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {item.name}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {item.brand ? `${item.brand} · ` : ''}
+                                {formatAisleDisplayLabel(item.aisle) || item.category || t.otherAisleGroup}
+                                {item.shelf ? ` · ${t.shelfWord} ${item.shelf}` : ''}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                <span className="text-xs font-extrabold font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                  KES {(item.finalPrice ?? item.effectivePrice).toLocaleString()}
+                                </span>
+                                {item.activePromotion && saving > 0 && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold">
+                                    <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                                    {t.promoSavingBadge.replace('{n}', saving.toLocaleString())}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleFavourite(item.id, item.barcode)}
+                                aria-label={isFav ? t.removeFromFavourites : t.addToFavourites}
+                                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
+                              >
+                                <Heart className={`w-4 h-4 ${isFav ? 'fill-rose-500' : ''}`} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void addBarcodeToCart(item.barcode, 1)}
+                                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shrink-0"
+                              >
+                                {t.addToCart}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* Deals in this Branch (Strictly selected branch promotions only) */}
+          <section
+            aria-label={t.dealsInThisBranchTitle}
+            className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
+                <span>{t.dealsInThisBranchTitle}</span>
+              </h3>
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
+                {branch.name}
+              </span>
+            </div>
+
+            {branchDeals.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.noDealsInBranch}</p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {branchDeals.map((deal) => {
+                  const original = deal.branchPrice ?? deal.basePrice;
+                  const saving = Math.max(0, original - deal.effectivePrice);
+                  return (
+                    <div
+                      key={deal.id}
+                      className="p-3 rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 flex flex-col justify-between gap-2"
+                    >
+                      <div className="space-y-1">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold">
+                          <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                          {deal.activePromotion?.name || t.specialOfferWord}
+                        </span>
+                        <p className="text-xs font-bold text-slate-900 dark:text-white leading-snug line-clamp-2">
+                          {deal.name}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <div>
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-sm font-black font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                              KES {deal.effectivePrice.toLocaleString()}
+                            </span>
+                            {saving > 0 && (
+                              <span className="text-[10px] line-through text-slate-400 font-mono tabular-nums">
+                                KES {original.toLocaleString()}
+                              </span>
+                            )}
+                          </div>
+                          {saving > 0 && (
+                            <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                              {t.promoSavingBadge.replace('{n}', saving.toLocaleString())}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void addBarcodeToCart(deal.barcode, 1)}
+                          aria-label={`${t.addToCart}: ${deal.name}`}
+                          className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 text-white text-xs font-bold shrink-0 transition"
+                        >
+                          {t.addToCart}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
           {/* Quick Mini Running Total Bar with Budget Threshold Colors & Non-Color Labels */}
           {cart && cart.items.length > 0 && (() => {
             const isOver = cartBudgetSummary.level === 'over';
@@ -2732,8 +3238,17 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             const hasCap = cartBudgetSummary.level !== 'none' && cartBudgetSummary.limit !== null;
             return (
               <div
+                role="button"
+                tabIndex={0}
                 onClick={() => setActiveTab('cart')}
-                className={`p-3.5 rounded-2xl flex items-center justify-between gap-3 cursor-pointer active:scale-98 transition shadow-lg ${
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setActiveTab('cart');
+                  }
+                }}
+                aria-label={`${t.yourCart}: ${totalItemCount} ${t.itemsCount}, KES ${cart.finalTotal.toLocaleString()}`}
+                className={`min-h-[56px] p-3.5 rounded-2xl flex items-center justify-between gap-3 cursor-pointer active:scale-98 transition shadow-lg ${
                   isOver
                     ? 'bg-rose-950 text-white border border-rose-500/60 shadow-rose-900/20'
                     : isNear
@@ -2743,7 +3258,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div
-                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                       isOver ? 'bg-rose-600' : isNear ? 'bg-amber-500 text-slate-950' : 'bg-emerald-600'
                     }`}
                   >
@@ -2757,7 +3272,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-semibold truncate">
-                      {totalItemCount} {t.itemsCount} in cart
+                      {totalItemCount} {t.itemsCount} {t.inCartSuffix}
                     </p>
                     <p
                       className={`text-[10px] font-semibold truncate ${
@@ -2774,7 +3289,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           : isNear
                           ? `${t.nearBudgetLabel} · KES ${(cartBudgetSummary.remaining ?? 0).toLocaleString()} ${t.budgetRemaining}`
                           : `KES ${(cartBudgetSummary.remaining ?? 0).toLocaleString()} ${t.budgetRemaining}`
-                        : 'Tap to review cart items'}
+                        : t.tapToReviewCart}
                     </p>
                   </div>
                 </div>
@@ -2788,6 +3303,11 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   >
                     KES {cart.finalTotal.toLocaleString()}
                   </p>
+                  {hasOfflinePendingChanges && (
+                    <p className="text-[10px] text-amber-300 font-semibold">
+                      ({t.estimatedUntilSynced})
+                    </p>
+                  )}
                 </div>
               </div>
             );
@@ -2797,16 +3317,17 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
       {/* TAB 2: CART VIEW */}
       {branch && activeTab === 'cart' && (
-        <div className="space-y-4 animate-in fade-in duration-150">
+        <div className="space-y-4 animate-in fade-in duration-150 motion-reduce:animate-none">
           {/* Header Summary */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setActiveTab('scan')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition shrink-0"
+                aria-label={t.backLabel}
+                className="min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition shrink-0"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
+                <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{t.backLabel}</span>
               </button>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white truncate">
@@ -2819,18 +3340,19 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   type="button"
                   onClick={() => void syncOfflineCartToServer()}
                   disabled={isSyncingCart || isOffline}
-                  className="text-xs text-sky-600 dark:text-sky-400 font-semibold flex items-center gap-1 p-1 disabled:opacity-60"
+                  className="min-h-[44px] px-2.5 text-xs text-sky-600 dark:text-sky-400 font-semibold flex items-center gap-1 disabled:opacity-60"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCart ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCart ? 'animate-spin' : ''}`} aria-hidden="true" />
                   <span>{isSyncingCart ? t.syncingCartStatus : t.syncCartNow}</span>
                 </button>
               )}
               {cart && cart.items.length > 0 && (
                 <button
+                  type="button"
                   onClick={handleClearCart}
-                  className="text-xs text-rose-600 hover:text-rose-700 font-semibold flex items-center gap-1 p-1"
+                  className="min-h-[44px] px-2.5 text-xs text-rose-600 hover:text-rose-700 font-semibold flex items-center gap-1"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{t.clearCart}</span>
                 </button>
               )}
@@ -2843,80 +3365,112 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             onExecuteCommand={handleVoiceCommand}
           />
 
-          {/* Cart Item List with discrete Aisle and Shelf Badges */}
+          {/* Cart Item List with discrete Aisle and Shelf Badges & Promo Savings */}
           {cart && cart.items.length > 0 ? (
             <div className="space-y-2.5">
-              {cart.items.map((item) => (
-                <div
-                  key={item.id}
-                  className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between gap-2"
-                >
-                  <div className="flex items-start justify-between">
-                    <div className="pr-2">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
-                        {item.name}
-                      </p>
-                      <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-1">
-                        <span className="font-mono tabular-nums">{item.barcode}</span>
-                        <span>·</span>
-                        <span className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300">
-                          <MapPin className="w-3 h-3 text-slate-400" />
-                          {formatAisleDisplayLabel(item.aisle) || item.category || t.otherAisleGroup}
-                          {item.shelf ? ` · Shelf ${item.shelf}` : ''}
-                        </span>
-                      </div>
-                      {item.promoName && (
-                        <span className="inline-block mt-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 rounded">
-                          {item.promoName}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="text-right shrink-0">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
-                        KES {item.effectiveTotal.toLocaleString()}
-                      </p>
-                      <p className="text-[10px] text-slate-400 tabular-nums">
-                        KES {item.lockedPrice} each
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Quantity Stepper & Delete */}
-                  <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <span className="text-[10px] text-slate-400 italic">
-                      Price locked at scan
-                    </span>
-
-                    <div className="flex items-center gap-2">
-                      <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800">
-                        <button
-                          onClick={() => handleUpdateQuantity(item.id, item.quantity - 1)}
-                          className="w-8 h-8 flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-8 text-center text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                          {item.quantity}
-                        </span>
-                        <button
-                          onClick={() => handleUpdateQuantity(item.id, item.quantity + 1)}
-                          className="w-8 h-8 flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
+              {cart.items.map((item) => {
+                const isFav = favourites.includes(item.barcode) || favourites.includes(item.productId);
+                const totalItemSaving = Math.max(
+                  0,
+                  (item.originalBasePrice - item.lockedPrice) * item.quantity
+                );
+                return (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between gap-2"
+                  >
+                    <div className="flex items-start justify-between">
+                      <div className="pr-2">
+                        <p className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
+                          {item.name}
+                        </p>
+                        <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-1">
+                          <span className="font-mono tabular-nums">{item.barcode}</span>
+                          <span>·</span>
+                          <span className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300">
+                            <MapPin className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                            {formatAisleDisplayLabel(item.aisle) || item.category || t.otherAisleGroup}
+                            {item.shelf ? ` · ${t.shelfWord} ${item.shelf}` : ''}
+                          </span>
+                        </div>
+                        {(item.promoName || totalItemSaving > 0) && (
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                            {item.promoName && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 rounded">
+                                <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                                {item.promoName}
+                              </span>
+                            )}
+                            {totalItemSaving > 0 && (
+                              <span className="inline-block text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-950/50 px-1.5 py-0.5 rounded">
+                                {t.promoSavingBadge.replace('{n}', totalItemSaving.toLocaleString())}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
-                      <button
-                        onClick={() => handleUpdateQuantity(item.id, 0)}
-                        className="p-2 text-slate-400 hover:text-rose-600 transition"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="text-right shrink-0">
+                        <p className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
+                          KES {item.effectiveTotal.toLocaleString()}
+                        </p>
+                        <p className="text-[10px] text-slate-400 tabular-nums">
+                          KES {item.lockedPrice}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Quantity Stepper, Favourite & Delete (>= 44px touch targets) */}
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 italic">
+                        {t.priceLockedAtScan}
+                      </span>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleFavourite(item.productId, item.barcode)}
+                          aria-label={isFav ? t.removeFromFavourites : t.addToFavourites}
+                          className="min-w-[44px] min-h-[44px] flex items-center justify-center text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-xl transition"
+                        >
+                          <Heart className={`w-4 h-4 ${isFav ? 'fill-rose-500' : ''}`} />
+                        </button>
+
+                        <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateQuantity(item.id, item.quantity - 1)}
+                            aria-label={`Decrease quantity for ${item.name}`}
+                            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="w-8 text-center text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                            {item.quantity}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateQuantity(item.id, item.quantity + 1)}
+                            aria-label={`Increase quantity for ${item.name}`}
+                            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateQuantity(item.id, 0)}
+                          aria-label={`${t.delete} ${item.name}`}
+                          className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-rose-600 transition rounded-xl"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
               {/* Running Total Card & Finish Button */}
               <div className="p-4 rounded-3xl bg-slate-900 text-white shadow-xl space-y-3 mt-4">
@@ -2931,8 +3485,15 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                       <span className="font-mono tabular-nums">- KES {cart.totalDiscount.toLocaleString()}</span>
                     </div>
                   )}
-                  <div className="flex justify-between text-base font-black text-white pt-2 border-t border-slate-800">
-                    <span>{t.finalPayable}</span>
+                  <div className="flex items-baseline justify-between gap-2 text-base font-black text-white pt-2 border-t border-slate-800">
+                    <div>
+                      <span>{t.finalPayable}</span>
+                      {hasOfflinePendingChanges && (
+                        <span className="block text-[10px] font-semibold text-amber-300">
+                          ({t.estimatedUntilSynced})
+                        </span>
+                      )}
+                    </div>
                     <span className="font-mono tabular-nums text-emerald-400">
                       KES {cart.finalTotal.toLocaleString()}
                     </span>
@@ -2947,18 +3508,18 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowFinishConfirmModal(true)}
-                    className="w-full h-12 rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-slate-950 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20"
+                    className="w-full min-h-[48px] rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-slate-950 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20"
                   >
-                    <CheckCircle className="w-4 h-4" />
+                    <CheckCircle className="w-4 h-4" aria-hidden="true" />
                     <span>{t.finishShoppingBtn}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleShowTillQr}
-                    className="w-full h-10 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-xs flex items-center justify-center gap-2 border border-slate-700 transition"
+                    className="w-full min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-xs flex items-center justify-center gap-2 border border-slate-700 transition"
                   >
-                    <QrCode className="w-3.5 h-3.5 text-emerald-400" />
+                    <QrCode className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                     <span>{t.showTillQrBtn}</span>
                   </button>
                 </div>
@@ -2974,10 +3535,11 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 {t.emptyCartDesc}
               </p>
               <button
+                type="button"
                 onClick={() => setActiveTab('scan')}
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition"
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition"
               >
-                Start Scanning
+                {t.startScanningBtn}
               </button>
             </div>
           )}
@@ -3094,6 +3656,19 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           {/* Subtab Content: Favourites */}
           {listsSubTab === 'favourites' && (
             <div className="space-y-3">
+              {favouriteProducts.length > 0 && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void handleAddFavouritesToList()}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
+                  >
+                    <ListChecks className="w-4 h-4" aria-hidden="true" />
+                    <span>{t.addFavouritesToListBtn}</span>
+                  </button>
+                </div>
+              )}
+
               {favouriteProducts.length > 0 ? (
                 favouriteProducts.map((p) => (
                   <div
@@ -3108,24 +3683,27 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                         <span className="font-mono">{p.barcode}</span>
                         <span>·</span>
                         <span className="text-slate-600 dark:text-slate-300">
-                          Aisle {p.aisle || '—'} · Shelf {p.shelf || '—'}
+                          {t.aisleWord} {p.aisle || '—'} · {t.shelfWord} {p.shelf || '—'}
                         </span>
                       </div>
                       <p className="text-xs font-bold text-emerald-600 mt-1 tabular-nums">
-                        KES {p.effectivePrice}
+                        KES {p.effectivePrice.toLocaleString()}
                       </p>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
+                        type="button"
                         onClick={() => handleToggleFavourite(p.id, p.barcode)}
-                        className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl"
+                        aria-label={t.removeFromFavourites}
+                        className="min-w-[44px] min-h-[44px] flex items-center justify-center text-rose-500 hover:bg-rose-50 rounded-xl"
                       >
                         <Heart className="w-4 h-4 fill-rose-500" />
                       </button>
                       <button
+                        type="button"
                         onClick={() => handleBarcodeScanned(p.barcode)}
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition"
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition"
                       >
                         {t.addToCart}
                       </button>
@@ -3185,6 +3763,32 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 </div>
               )}
 
+              {buyAgainUnavailable.length > 0 && (
+                <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                      {t.buyAgainUnavailableNotice}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBuyAgainUnavailable([])}
+                      aria-label={t.closeLabel}
+                      className="p-1 rounded-lg hover:bg-amber-200/40"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <ul className="list-disc pl-5 text-[11px] space-y-0.5">
+                    {buyAgainUnavailable.map((name, i) => (
+                      <li key={i}>
+                        {name} — <span className="font-semibold italic">{t.buyAgainNotAvailable}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {listError && (
                 <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -3194,6 +3798,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setListError(null)}
+                    aria-label={t.closeLabel}
                     className="p-0.5 text-rose-500 hover:text-rose-700"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -3378,6 +3983,17 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           >
                             <History className="w-3.5 h-3.5" />
                             <span>{t.importFromHistory}</span>
+                          </button>
+                        )}
+
+                        {favouriteProducts.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleAddFavouritesToList()}
+                            className="py-1.5 px-2.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1"
+                          >
+                            <Heart className="w-3.5 h-3.5 fill-rose-500 text-rose-500" />
+                            <span>{t.addFavouritesToListBtn}</span>
                           </button>
                         )}
                       </div>
@@ -3702,7 +4318,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               <div className="space-y-3">
                 {isLoadingReceipts && receipts.length === 0 ? (
                   <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                    Loading receipts...
+                    {t.loadingReceipts}
                   </div>
                 ) : (() => {
                   const q = receiptSearch.trim().toLowerCase();
@@ -3770,7 +4386,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                             </p>
                             {r.totalDiscount > 0 && (
                               <p className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                                - KES {r.totalDiscount.toLocaleString()} saved
+                                - KES {r.totalDiscount.toLocaleString()} {t.savedLabel}
                               </p>
                             )}
                           </div>
@@ -3796,7 +4412,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                                 [r.id]: !prev[r.id],
                               }))
                             }
-                            className="w-full py-1.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between transition"
+                            className="w-full min-h-[44px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between transition"
                           >
                             <span>
                               {isExpanded ? t.receiptHideItems : t.receiptShowItems} ({r.items.length})
@@ -3830,40 +4446,34 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           )}
                         </div>
 
-                        {/* Actions */}
+                        {/* Actions (>= 44px touch targets) */}
                         <div className="pt-1 flex flex-wrap justify-end gap-2">
                           <button
                             type="button"
                             onClick={() => setSummaryCardCart(r)}
-                            className="py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+                            className="min-h-[44px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
                           >
-                            <Share2 className="w-3.5 h-3.5 text-emerald-600" />
+                            <Share2 className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
                             <span>{t.summaryCardBtn}</span>
                           </button>
 
                           <button
                             type="button"
-                            onClick={() =>
-                              openCreateListModal(
-                                'previous_purchase',
-                                r.id,
-                                undefined,
-                                `Restock (${r.shortCode})`
-                              )
-                            }
-                            className="py-2 px-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+                            disabled={isBuyingAgainId === r.id}
+                            onClick={() => void handleBuyAgainFromReceipt(r)}
+                            className="min-h-[44px] py-2 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition active:scale-95"
                           >
-                            <ListChecks className="w-3.5 h-3.5" />
-                            <span>{t.savePurchaseAsList}</span>
+                            <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{t.buyAgainBtn}</span>
                           </button>
 
                           {branch && (
                             <button
                               type="button"
                               onClick={() => handleReAddPastCart(r.id)}
-                              className="py-2 px-3.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+                              className="min-h-[44px] py-2 px-3.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
                             >
-                              <RotateCcw className="w-3.5 h-3.5 text-emerald-400" />
+                              <RotateCcw className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                               <span>{t.reAddCart}</span>
                             </button>
                           )}

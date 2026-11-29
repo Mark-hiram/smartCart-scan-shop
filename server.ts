@@ -1,16 +1,28 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
+import fs from 'fs';
 import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import crypto from 'crypto';
 import {
   db,
+  getDbFilePath,
   hashPassword,
   verifyPassword,
   createDefaultLoyaltySettings,
   recordScanEvent,
   recordSecurityEvent,
+  validateDatabaseBackupPayload,
 } from './src/server/db';
+import {
+  createBackup,
+  listBackups,
+  resolveSafeBackupPath,
+  getBackupTelemetry,
+  getBackupKeepCount,
+  getBackupIntervalHours,
+  startBackupScheduler,
+} from './src/server/backups';
 import {
   getAdminAnalytics,
   buildAnalyticsCsv,
@@ -20,9 +32,11 @@ import {
   normalizeAnalyticsRange,
 } from './src/server/analytics';
 import { LEGAL_DOCUMENTS_VERSION } from './src/config/legal';
+import { LOCALE_CONFIG, formatCurrency } from './src/config/locale';
 import {
   sendEmail,
   normalizeAndValidateEmail,
+  getEmailDailyStats,
   EmailLanguage,
   buildPasswordResetOtpEmail,
   buildAdminResetLinkEmail,
@@ -60,6 +74,14 @@ import {
   PriceCheckProductInfo,
   PriceCheckBranchCompareItem,
   PriceCheckResponse,
+  ShopperSearchProduct,
+  ProductIssueType,
+  ProductIssueRecord,
+  ProductIssueAlert,
+  CsvImportPreviewRow,
+  CsvImportPreviewError,
+  FeedbackCategory,
+  BarcodeFormat,
 } from './src/types';
 import { computeBudgetSummary, doesProductMatchListItem } from './src/utils/shoppingHelpers';
 
@@ -87,6 +109,34 @@ const app = express();
 app.use('/api/ai', express.json({ limit: '32kb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Track server uptime and 5xx errors in the past 24h (health telemetry, zero secrets)
+const SERVER_STARTED_AT = Date.now();
+const serverErrorTimestamps: number[] = [];
+let cachedPackageVersion = '1.0.0';
+try {
+  const pkgPath = path.resolve(process.cwd(), 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    const pkgParsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+    if (typeof pkgParsed?.version === 'string') cachedPackageVersion = pkgParsed.version;
+  }
+} catch {
+  // Ignore package version lookup failures
+}
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.on('finish', () => {
+    if (res.statusCode >= 500) {
+      const now = Date.now();
+      serverErrorTimestamps.push(now);
+      const cutoff = now - 24 * 60 * 60 * 1000;
+      while (serverErrorTimestamps.length > 0 && serverErrorTimestamps[0] < cutoff) {
+        serverErrorTimestamps.shift();
+      }
+    }
+  });
+  next();
+});
 
 // Handle oversized request bodies and invalid JSON cleanly (especially strict 32kb cap on /api/ai/*)
 app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
@@ -189,6 +239,135 @@ const adminAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'admin_
 const ownerAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'owner_analytics');
 // Shopper price check & compare endpoint: max 25 requests per minute per IP
 const priceCheckRateLimiter = createIpRateLimiter(25, 60 * 1000, 'price_check');
+
+function createUserOrIpRateLimiter(maxRequests: number, windowMs: number, keyPrefix: string, errorMessage?: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const authUser = getAuthUser(req);
+    const identifier = authUser?.id || getClientIp(req);
+    const key = `${keyPrefix}:${identifier}`;
+    const now = Date.now();
+    const entry = ipRateLimits.get(key);
+
+    if (!entry || entry.resetAt <= now) {
+      ipRateLimits.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+
+    if (entry.count >= maxRequests) {
+      return res.status(429).json({
+        error: errorMessage || 'Too many requests. Please slow down and try again shortly.',
+      });
+    }
+
+    entry.count += 1;
+    next();
+  };
+}
+
+// Shopper product name search: max 25 requests per minute per user/IP
+const shopperSearchRateLimiter = createUserOrIpRateLimiter(25, 60 * 1000, 'shopper_search');
+// User feedback submissions: max 5 per 15 minutes per user
+const feedbackRateLimiter = createUserOrIpRateLimiter(
+  5,
+  15 * 60 * 1000,
+  'user_feedback',
+  'Feedback limit reached. Please wait a few minutes before sending another note.'
+);
+// Admin backup downloads: max 10 per hour
+const adminBackupDownloadLimiter = createUserOrIpRateLimiter(10, 60 * 60 * 1000, 'admin_backup_dl');
+
+function safeCsvCell(raw: unknown): string {
+  const str = String(raw ?? '');
+  const trimmed = str.trimStart();
+  const guarded =
+    trimmed.startsWith('=') ||
+    trimmed.startsWith('+') ||
+    trimmed.startsWith('-') ||
+    trimmed.startsWith('@') ||
+    trimmed.startsWith('\t') ||
+    trimmed.startsWith('\r')
+      ? `'${str}`
+      : str;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+function hasCsvFormulaPrefix(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trimStart();
+  return (
+    trimmed.startsWith('=') ||
+    trimmed.startsWith('+') ||
+    trimmed.startsWith('-') ||
+    trimmed.startsWith('@') ||
+    trimmed.startsWith('\t') ||
+    trimmed.startsWith('\r')
+  );
+}
+
+function stripHtmlTags(raw: string): string {
+  return String(raw || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function recordProductIssue(
+  data: ReturnType<typeof db.getRaw>,
+  params: {
+    supermarketId: string;
+    branchId: string;
+    branchName?: string;
+    issueType: ProductIssueType;
+    barcode: string;
+    productId?: string;
+    productName?: string;
+    detail?: string;
+  }
+): void {
+  if (!Array.isArray(data.productIssues)) {
+    data.productIssues = [];
+  }
+  const nowIso = new Date().toISOString();
+  const existing = data.productIssues.find(
+    (item) =>
+      item.supermarketId === params.supermarketId &&
+      item.branchId === params.branchId &&
+      item.issueType === params.issueType &&
+      item.barcode === params.barcode &&
+      !item.resolvedAt
+  );
+  if (existing) {
+    existing.occurrenceCount = (existing.occurrenceCount || 1) + 1;
+    existing.lastSeenAt = nowIso;
+    existing.dismissedAt = null;
+    if (params.productName) existing.productName = params.productName;
+    if (params.productId) existing.productId = params.productId;
+    if (params.detail) existing.detail = params.detail;
+    if (params.branchName) existing.branchName = params.branchName;
+  } else {
+    data.productIssues.unshift({
+      id: `iss_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      supermarketId: params.supermarketId,
+      branchId: params.branchId,
+      branchName: params.branchName,
+      issueType: params.issueType,
+      barcode: params.barcode,
+      productId: params.productId,
+      productName: params.productName,
+      detail: params.detail || '',
+      occurrenceCount: 1,
+      firstSeenAt: nowIso,
+      lastSeenAt: nowIso,
+      dismissedAt: null,
+      resolvedAt: null,
+    });
+    if (data.productIssues.length > 2000) {
+      data.productIssues = data.productIssues.slice(0, 2000);
+    }
+  }
+}
 
 const TEMP_PASSWORD_TTL_MS = 24 * 60 * 60 * 1000;
 const PW_RESET_REQ_ONE_HOUR_MS = 60 * 60 * 1000;
@@ -1912,11 +2091,20 @@ app.post('/api/shopper/scan-lookup', (req, res) => {
   );
 
   if (!product) {
+    const nowIso = new Date().toISOString();
     recordScanEvent(data, {
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       branchId: branch.id,
       supermarketId: branch.supermarketId,
       success: false,
+    });
+    recordProductIssue(data, {
+      supermarketId: branch.supermarketId,
+      branchId: branch.id,
+      branchName: branch.name,
+      issueType: 'unmatched_scan',
+      barcode: cleanBarcode,
+      detail: `Barcode ${cleanBarcode} scanned at ${branch.name} was not found in catalogue`,
     });
     db.save();
     return res.status(404).json({
@@ -2007,11 +2195,20 @@ const handleShopperPriceCheck = (req: Request, res: Response) => {
   );
 
   if (!product) {
+    const nowIso = new Date().toISOString();
     recordScanEvent(data, {
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       branchId: branch.id,
       supermarketId: branch.supermarketId,
       success: false,
+    });
+    recordProductIssue(data, {
+      supermarketId: branch.supermarketId,
+      branchId: branch.id,
+      branchName: branch.name,
+      issueType: 'unmatched_scan',
+      barcode,
+      detail: `Price-check barcode ${barcode} at ${branch.name} was not found in catalogue`,
     });
     db.save();
     return res.status(404).json({
@@ -2119,6 +2316,91 @@ app.get(
   requireAuth,
   requireRole(['shopper']),
   handleShopperPriceCheck
+);
+
+// Signed-in shopper-only Product Search by Name/Brand (branch-scoped, max 20, rate limited, zero stock/cost)
+app.get(
+  '/api/shopper/search',
+  shopperSearchRateLimiter,
+  requireAuth,
+  requireRole(['shopper']),
+  (req, res) => {
+    const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    if (!branchId) {
+      return res.status(400).json({ error: 'branchId is required' });
+    }
+    if (rawQuery.length > 80) {
+      return res.status(400).json({ error: 'Search query must be 80 characters or fewer.' });
+    }
+
+    const data = db.getRaw();
+    const branch = data.branches.find((b) => b.id === branchId && b.isActive);
+    if (!branch) {
+      return res.status(404).json({ error: 'Active store branch not found' });
+    }
+    const supermarket = data.supermarkets.find((s) => s.id === branch.supermarketId);
+    if (!supermarket || supermarket.status !== 'active') {
+      return res.status(404).json({ error: 'Store branch is currently unavailable' });
+    }
+
+    const now = new Date().toISOString();
+    const qLower = rawQuery.toLowerCase();
+    const activePromos = data.promotions.filter(
+      (p) =>
+        p.isActive &&
+        p.supermarketId === branch.supermarketId &&
+        p.startDate <= now &&
+        p.endDate >= now &&
+        (!p.branchId || p.branchId === branch.id)
+    );
+
+    const matched: ShopperSearchProduct[] = [];
+    for (const p of data.products) {
+      if (p.supermarketId !== branch.supermarketId) continue;
+      if (qLower) {
+        const haystacks = [p.name, p.nameSwahili || '', p.brand || '', p.category || '', p.barcode];
+        const isHit = haystacks.some((val) => val.toLowerCase().includes(qLower));
+        if (!isHit) continue;
+      }
+
+      const bp = data.branchProducts.find((b) => b.branchId === branch.id && b.productId === p.id);
+      const effectivePrice = bp?.priceOverride ?? p.basePrice;
+      const activePromotion = activePromos.find((pr) => pr.productBarcodes.includes(p.barcode)) || null;
+      const finalPrice = computeSingleUnitPromoFinalPrice(effectivePrice, activePromotion);
+      const aisle = (bp?.aisleOverride || p.aisle || '').trim();
+      const shelf = (bp?.shelfOverride || p.shelf || '').trim();
+
+      matched.push({
+        id: p.id,
+        supermarketId: p.supermarketId,
+        barcode: p.barcode,
+        barcodeFormat: p.barcodeFormat,
+        name: p.name,
+        nameSwahili: p.nameSwahili,
+        brand: p.brand,
+        category: p.category,
+        aisle,
+        shelf,
+        aisleShelf: [aisle, shelf].filter(Boolean).join(', '),
+        unit: p.unit || 'item',
+        effectivePrice,
+        finalPrice,
+        activePromotion,
+        imageUrl: p.imageUrl,
+      });
+
+      if (matched.length >= 20) break;
+    }
+
+    res.json({
+      branchId: branch.id,
+      branchName: branch.name,
+      query: rawQuery,
+      products: matched,
+    });
+  }
 );
 
 // ==========================================
@@ -2339,11 +2621,20 @@ app.post('/api/shopper/cart/add', (req, res) => {
     (p) => p.supermarketId === branch.supermarketId && p.barcode === cleanBarcode
   );
   if (!product) {
+    const nowIso = new Date().toISOString();
     recordScanEvent(data, {
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       branchId: branch.id,
       supermarketId: branch.supermarketId,
       success: false,
+    });
+    recordProductIssue(data, {
+      supermarketId: branch.supermarketId,
+      branchId: branch.id,
+      branchName: branch.name,
+      issueType: 'unmatched_scan',
+      barcode: cleanBarcode,
+      detail: `Attempted cart scan for ${cleanBarcode} at ${branch.name} not found in catalogue`,
     });
     db.save();
     return res.status(404).json({ error: `Product with barcode ${cleanBarcode} not found.` });
@@ -3054,6 +3345,140 @@ app.get('/api/shopper/receipts', requireAuth, (req, res) => {
   res.json({ receipts });
 });
 
+// Buy Again from Past Receipt -> uses live server prices/promotions and skips unavailable items
+app.post('/api/shopper/receipts/:cartId/buy-again', requireAuth, (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role !== 'shopper') {
+    return res.status(403).json({ error: 'Forbidden: Shopper account required.' });
+  }
+
+  const data = db.getRaw();
+  const pastCart = data.carts.find((c) => c.id === req.params.cartId);
+  if (!pastCart) {
+    return res.status(404).json({ error: 'Receipt not found.' });
+  }
+  if (pastCart.shopperId !== user.id) {
+    return res.status(403).json({ error: 'Forbidden: You cannot access another shopper\'s receipt.' });
+  }
+  if (pastCart.status !== 'completed' && pastCart.status !== 'verified') {
+    return res.status(400).json({ error: 'Buy again is only available for completed or verified receipts.' });
+  }
+
+  const requestedBranchId =
+    typeof req.body?.branchId === 'string' && req.body.branchId.trim()
+      ? req.body.branchId.trim()
+      : pastCart.branchId;
+  const createList = req.body?.createList !== false;
+  const customTitle = typeof req.body?.listTitle === 'string' ? req.body.listTitle.trim() : '';
+
+  const targetBranch = data.branches.find((b) => b.id === requestedBranchId && b.isActive);
+  if (!targetBranch) {
+    return res.status(404).json({ error: 'Selected store branch is unavailable.' });
+  }
+  const targetSm = data.supermarkets.find((s) => s.id === targetBranch.supermarketId && s.status === 'active');
+  if (!targetSm) {
+    return res.status(404).json({ error: 'Selected supermarket is currently unavailable.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const activePromos = data.promotions.filter(
+    (p) =>
+      p.isActive &&
+      p.supermarketId === targetBranch.supermarketId &&
+      p.startDate <= nowIso &&
+      p.endDate >= nowIso &&
+      (!p.branchId || p.branchId === targetBranch.id)
+  );
+
+  const availableItems: any[] = [];
+  const unavailableItems: any[] = [];
+  const listItems: any[] = [];
+
+  for (const oldItem of pastCart.items) {
+    const prod = data.products.find(
+      (p) => p.supermarketId === targetBranch.supermarketId && p.barcode === oldItem.barcode
+    );
+    if (!prod) {
+      unavailableItems.push({
+        barcode: oldItem.barcode,
+        name: oldItem.name,
+        quantity: oldItem.quantity || 1,
+        available: false,
+        status: 'not available',
+      });
+      continue;
+    }
+
+    const bp = data.branchProducts.find((b) => b.branchId === targetBranch.id && b.productId === prod.id);
+    const currentPrice = bp?.priceOverride ?? prod.basePrice;
+    const activePromo = activePromos.find((pr) => pr.productBarcodes.includes(prod.barcode)) || null;
+    const finalPrice = computeSingleUnitPromoFinalPrice(currentPrice, activePromo);
+    const aisle = (bp?.aisleOverride || prod.aisle || '').trim();
+    const shelf = (bp?.shelfOverride || prod.shelf || '').trim();
+
+    availableItems.push({
+      barcode: prod.barcode,
+      name: prod.name,
+      category: prod.category,
+      aisle: aisle || undefined,
+      shelf: shelf || undefined,
+      quantity: Math.max(1, Math.round(Number(oldItem.quantity) || 1)),
+      available: true,
+      status: 'available',
+      currentPrice,
+      finalPrice,
+      activePromotion: activePromo,
+    });
+
+    listItems.push({
+      id: `li_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      barcode: prod.barcode,
+      productName: prod.name,
+      category: prod.category || undefined,
+      quantity: Math.max(1, Math.round(Number(oldItem.quantity) || 1)),
+      completed: false,
+      aisle: aisle || undefined,
+      shelf: shelf || undefined,
+      estimatedPrice: finalPrice,
+    });
+  }
+
+  let createdList: ShoppingList | null = null;
+  if (createList && listItems.length > 0) {
+    if (!Array.isArray(data.shoppingLists)) data.shoppingLists = [];
+    const dateLabel = new Date(pastCart.updatedAt || pastCart.createdAt).toLocaleDateString();
+    createdList = {
+      id: `list_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.id,
+      userName: user.name,
+      title: customTitle || `Buy Again (${targetBranch.name} · ${dateLabel})`,
+      shareCode: generateListShareCode(data.shoppingLists),
+      canEdit: true,
+      collaboratorIds: [],
+      branchId: targetBranch.id,
+      sourceType: 'past_cart',
+      sourceCartId: pastCart.id,
+      items: listItems,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    if (createdList) {
+      data.shoppingLists.unshift(createdList);
+      db.save();
+    }
+  }
+
+  res.json({
+    success: true,
+    shoppingList: createdList,
+    availableItems,
+    unavailableItems,
+    branchId: targetBranch.id,
+    branchName: targetBranch.name,
+    noPaymentInApp: true,
+  });
+});
+
 // Shopper past cart history (authenticated)
 app.get('/api/shopper/history', requireAuth, (req, res) => {
   const user = (req as any).user as User;
@@ -3250,27 +3675,36 @@ app.get('/api/shopper/favourites', requireAuth, (req, res) => {
   res.json({ barcodes: userFavs, products });
 });
 
-app.post('/api/shopper/favourites/toggle', requireAuth, (req, res) => {
+const handleToggleFavourite = (req: Request, res: Response) => {
   const user = (req as any).user as User;
-  const { barcode } = req.body;
-  if (!barcode) return res.status(400).json({ error: 'Barcode required' });
-
+  const { barcode, productId } = req.body || {};
   const data = db.getRaw();
+
+  let targetBarcode = typeof barcode === 'string' ? barcode.trim() : '';
+  if (!targetBarcode && typeof productId === 'string' && productId.trim()) {
+    const matched = data.products.find((p) => p.id === productId.trim());
+    if (matched) targetBarcode = matched.barcode;
+  }
+  if (!targetBarcode) return res.status(400).json({ error: 'Barcode required' });
+
   if (!data.favourites) data.favourites = {};
   if (!data.favourites[user.id]) data.favourites[user.id] = [];
 
-  const index = data.favourites[user.id].indexOf(barcode);
+  const index = data.favourites[user.id].indexOf(targetBarcode);
   let isFavourite = false;
   if (index !== -1) {
     data.favourites[user.id].splice(index, 1);
   } else {
-    data.favourites[user.id].push(barcode);
+    data.favourites[user.id].push(targetBarcode);
     isFavourite = true;
   }
   db.save();
 
-  res.json({ success: true, isFavourite, favourites: data.favourites[user.id] });
-});
+  res.json({ success: true, isFavourite, favourites: data.favourites[user.id], barcodes: data.favourites[user.id] });
+};
+
+app.post('/api/shopper/favourites/toggle', requireAuth, handleToggleFavourite);
+app.post('/api/shopper/favourites', requireAuth, handleToggleFavourite);
 
 function generateListShareCode(existingLists: ShoppingList[]): string {
   const used = new Set(existingLists.map((l) => l.shareCode.toUpperCase()));
@@ -3791,6 +4225,19 @@ app.post('/api/cashier/flag', requireAuth, (req, res) => {
     `Cart ${cart.shortCode} flagged: ${reason || 'Mismatch reported'}`
   );
 
+  const branch = data.branches.find((b) => b.id === cart.branchId);
+  const firstItem = cart.items[0];
+  recordProductIssue(data, {
+    supermarketId: cart.supermarketId,
+    branchId: cart.branchId,
+    branchName: branch?.name,
+    issueType: 'cashier_flag',
+    barcode: firstItem?.barcode || cart.shortCode,
+    productId: firstItem?.productId,
+    productName: firstItem ? `${firstItem.name} (Cart ${cart.shortCode})` : `Cart ${cart.shortCode}`,
+    detail: reason || `Cart ${cart.shortCode} flagged by cashier ${user.name}`,
+  });
+
   logAudit(
     user,
     'CART_FLAGGED',
@@ -4306,6 +4753,7 @@ app.post('/api/owner/branch-product-override', requireAuth, (req, res) => {
     data.branchProducts.push(bp);
   }
 
+  const previousPrice = bp.priceOverride ?? product.basePrice;
   if (priceOverride !== undefined) {
     bp.priceOverride = priceOverride === null || priceOverride === '' ? null : Number(priceOverride);
   }
@@ -4323,6 +4771,35 @@ app.post('/api/owner/branch-product-override', requireAuth, (req, res) => {
     bp.shelfOverride = shelfOverride || null;
   }
 
+  const nextEffectivePrice = bp.priceOverride ?? product.basePrice;
+  if (nextEffectivePrice === 0) {
+    recordProductIssue(data, {
+      supermarketId: product.supermarketId,
+      branchId,
+      branchName: branch.name,
+      issueType: 'zero_price',
+      barcode: product.barcode,
+      productId: product.id,
+      productName: product.name,
+      detail: `Price set to ${LOCALE_CONFIG.currencySymbol} 0 at ${branch.name}`,
+    });
+  } else if (
+    previousPrice > 0 &&
+    nextEffectivePrice !== previousPrice &&
+    Math.abs(nextEffectivePrice - previousPrice) / previousPrice >= 0.5
+  ) {
+    recordProductIssue(data, {
+      supermarketId: product.supermarketId,
+      branchId,
+      branchName: branch.name,
+      issueType: 'price_change',
+      barcode: product.barcode,
+      productId: product.id,
+      productName: product.name,
+      detail: `Large price change from ${formatCurrency(previousPrice)} to ${formatCurrency(nextEffectivePrice)} at ${branch.name}`,
+    });
+  }
+
   logAudit(
     user,
     'BRANCH_PRODUCT_UPDATED',
@@ -4335,6 +4812,344 @@ app.post('/api/owner/branch-product-override', requireAuth, (req, res) => {
   db.save();
 
   res.json({ success: true, branchProduct: bp });
+});
+
+// Add/Update Single Product for Owner (used from Catalogue & Needs Attention "Add product")
+app.post('/api/owner/products', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'owner' && req.body?.supermarketId && req.body.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot add products for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? req.body?.supermarketId : user.supermarketId;
+  if (!targetSmId || !canAccessSupermarket(user, targetSmId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const {
+    barcode,
+    name,
+    brand,
+    category = 'General',
+    basePrice,
+    aisle = '',
+    shelf = '',
+    branchId,
+    branchPrice,
+    stock = 50,
+    lowStockThreshold = 10,
+  } = req.body || {};
+
+  const cleanBarcode = typeof barcode === 'string' ? barcode.trim() : '';
+  const barcodeCheck = validateBarcode(cleanBarcode);
+  if (!barcodeCheck.isValid) {
+    return res.status(400).json({ error: barcodeCheck.error || 'Invalid barcode format or check digit.' });
+  }
+
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (!cleanName || cleanName.length > 160) {
+    return res.status(400).json({ error: 'Product name must be between 1 and 160 characters.' });
+  }
+
+  const parsedPrice = Number(basePrice);
+  if (!Number.isFinite(parsedPrice) || parsedPrice < 0 || parsedPrice > 10000000) {
+    return res.status(400).json({ error: 'Base price must be a non-negative number.' });
+  }
+
+  const data = db.getRaw();
+  if (branchId) {
+    const branch = data.branches.find((b) => b.id === branchId);
+    if (!branch || branch.supermarketId !== targetSmId) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  let product = data.products.find((p) => p.supermarketId === targetSmId && p.barcode === cleanBarcode);
+  let created = false;
+  if (!product) {
+    created = true;
+    const newProduct: Product = {
+      id: `prod_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      supermarketId: targetSmId,
+      barcode: cleanBarcode,
+      barcodeFormat: (barcodeCheck.format === 'UNKNOWN' ? 'CODE_128' : barcodeCheck.format) as BarcodeFormat,
+      name: cleanName,
+      brand: typeof brand === 'string' ? brand.trim() : undefined,
+      category: String(category || 'General').trim() || 'General',
+      basePrice: parsedPrice,
+      aisle: String(aisle || '').trim(),
+      shelf: String(shelf || '').trim(),
+      aisleShelf: [String(aisle || '').trim(), String(shelf || '').trim()].filter(Boolean).join(', '),
+      lowStockThreshold: Math.max(0, Math.round(Number(lowStockThreshold) || 10)),
+      unit: 'item',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    data.products.push(newProduct);
+    product = newProduct;
+  } else {
+    product.name = cleanName;
+    if (typeof brand === 'string') product.brand = brand.trim() || undefined;
+    product.category = String(category || product.category || 'General').trim();
+    product.basePrice = parsedPrice;
+    product.aisle = String(aisle ?? product.aisle ?? '').trim();
+    product.shelf = String(shelf ?? product.shelf ?? '').trim();
+    product.aisleShelf = [product.aisle, product.shelf].filter(Boolean).join(', ');
+    product.updatedAt = nowIso;
+  }
+
+  if (branchId) {
+    let bp = data.branchProducts.find((b) => b.branchId === branchId && b.productId === product!.id);
+    const parsedBranchPrice =
+      branchPrice !== undefined && branchPrice !== null && branchPrice !== '' ? Number(branchPrice) : null;
+    if (parsedBranchPrice !== null && (!Number.isFinite(parsedBranchPrice) || parsedBranchPrice < 0)) {
+      return res.status(400).json({ error: 'Branch price must be a non-negative number.' });
+    }
+    const parsedStock = Math.max(0, Math.round(Number(stock) || 0));
+    if (!bp) {
+      bp = {
+        id: `bp_${branchId}_${product.id}`,
+        branchId,
+        productId: product.id,
+        priceOverride: parsedBranchPrice,
+        stock: parsedStock,
+        lowStockThresholdOverride: null,
+        aisleOverride: product.aisle || null,
+        shelfOverride: product.shelf || null,
+      };
+      data.branchProducts.push(bp);
+    } else {
+      bp.priceOverride = parsedBranchPrice;
+      bp.stock = parsedStock;
+      bp.aisleOverride = product.aisle || null;
+      bp.shelfOverride = product.shelf || null;
+    }
+  }
+
+  // Mark any matching unmatched_scan issues resolved now that product exists
+  for (const iss of data.productIssues || []) {
+    if (
+      iss.supermarketId === targetSmId &&
+      iss.barcode === cleanBarcode &&
+      iss.issueType === 'unmatched_scan' &&
+      !iss.resolvedAt
+    ) {
+      iss.resolvedAt = nowIso;
+    }
+  }
+
+  logAudit(
+    user,
+    created ? 'PRODUCT_CREATED' : 'PRODUCT_UPDATED',
+    'product',
+    product.id,
+    `${created ? 'Created' : 'Updated'} product "${product.name}" (${product.barcode}) at ${formatCurrency(product.basePrice)}`,
+    targetSmId,
+    branchId || null
+  );
+  db.save();
+
+  res.status(created ? 201 : 200).json({ success: true, created, product });
+});
+
+// Owner/Staff Product Issue Alerts ("Needs attention") — strictly scoped to owner's branches
+app.get('/api/owner/issues', requireAuth, (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'shopper') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  if (user.role === 'staff' && !user.permissions?.viewStock && !user.permissions?.editStock && !user.permissions?.editPrices && !user.permissions?.viewPrices) {
+    return res.status(403).json({ error: 'Forbidden: Missing catalogue or stock permission.' });
+  }
+
+  if (user.role !== 'admin' && req.query.supermarketId && req.query.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot view issues for another supermarket.' });
+  }
+
+  const targetSmId = user.role === 'admin' ? (req.query.supermarketId as string) : user.supermarketId;
+  if (!targetSmId) {
+    return res.status(400).json({ error: 'Supermarket ID is required.' });
+  }
+
+  const branchFilter = typeof req.query.branchId === 'string' && req.query.branchId.trim() ? req.query.branchId.trim() : null;
+  const data = db.getRaw();
+
+  if (branchFilter) {
+    const branch = data.branches.find((b) => b.id === branchFilter);
+    if (!branch || branch.supermarketId !== targetSmId) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+    if (user.role === 'staff' && user.branchId && user.branchId !== branchFilter) {
+      return res.status(403).json({ error: 'Forbidden: Staff can only access their assigned branch.' });
+    }
+  }
+
+  const ownerBranches = data.branches.filter((b) => {
+    if (b.supermarketId !== targetSmId) return false;
+    if (user.role === 'staff' && user.branchId && b.id !== user.branchId) return false;
+    if (branchFilter && b.id !== branchFilter) return false;
+    return true;
+  });
+
+  const branchMap = new Map<string, Branch>(ownerBranches.map((b) => [b.id, b]));
+  const alerts: ProductIssueAlert[] = [];
+  const seenKey = new Set<string>();
+
+  // 1. Active persisted issues (unmatched scans, cashier flags, unusual price changes, zero price)
+  for (const iss of data.productIssues || []) {
+    if (iss.supermarketId !== targetSmId) continue;
+    if (!branchMap.has(iss.branchId)) continue;
+    if (iss.resolvedAt || iss.dismissedAt) continue;
+
+    const br = branchMap.get(iss.branchId);
+    const key = `${iss.branchId}:${iss.issueType}:${iss.barcode}`;
+    seenKey.add(key);
+    alerts.push({
+      id: iss.id,
+      supermarketId: iss.supermarketId,
+      branchId: iss.branchId,
+      branchName: br?.name || iss.branchName || 'Branch',
+      issueType: iss.issueType,
+      barcode: iss.barcode,
+      productId: iss.productId,
+      productName: iss.productName,
+      detail: iss.detail,
+      occurrenceCount: iss.occurrenceCount || 1,
+      lastSeenAt: iss.lastSeenAt,
+    });
+  }
+
+  // 2. Dynamic current zero-price and low-stock items on active branches
+  const dismissedLiveSet = new Set<string>(
+    (data.productIssues || [])
+      .filter((i) => i.supermarketId === targetSmId && i.dismissedAt)
+      .map((i) => `${i.branchId}:${i.issueType}:${i.barcode}`)
+  );
+
+  const smProducts = data.products.filter((p) => p.supermarketId === targetSmId);
+  const nowIso = new Date().toISOString();
+
+  for (const br of ownerBranches) {
+    for (const p of smProducts) {
+      const bp = data.branchProducts.find((b) => b.branchId === br.id && b.productId === p.id);
+      const effectivePrice = bp?.priceOverride ?? p.basePrice;
+
+      if (effectivePrice <= 0) {
+        const key = `${br.id}:zero_price:${p.barcode}`;
+        if (!seenKey.has(key) && !dismissedLiveSet.has(key)) {
+          seenKey.add(key);
+          alerts.push({
+            id: `live_zp_${br.id}_${p.id}`,
+            supermarketId: targetSmId,
+            branchId: br.id,
+            branchName: br.name,
+            issueType: 'zero_price',
+            barcode: p.barcode,
+            productId: p.id,
+            productName: p.name,
+            detail: `Current price is ${formatCurrency(effectivePrice)} at ${br.name}`,
+            occurrenceCount: 1,
+            lastSeenAt: p.updatedAt || p.createdAt || nowIso,
+            currentPrice: effectivePrice,
+          });
+        }
+      }
+
+      if (bp && typeof bp.stock === 'number') {
+        const threshold = bp.lowStockThresholdOverride ?? p.lowStockThreshold ?? 10;
+        if (bp.stock <= threshold) {
+          const key = `${br.id}:low_stock:${p.barcode}`;
+          if (!seenKey.has(key) && !dismissedLiveSet.has(key)) {
+            seenKey.add(key);
+            alerts.push({
+              id: `live_ls_${br.id}_${p.id}`,
+              supermarketId: targetSmId,
+              branchId: br.id,
+              branchName: br.name,
+              issueType: 'low_stock',
+              barcode: p.barcode,
+              productId: p.id,
+              productName: p.name,
+              detail: `Low stock: ${bp.stock} left (threshold ${threshold}) at ${br.name}`,
+              occurrenceCount: 1,
+              lastSeenAt: p.updatedAt || p.createdAt || nowIso,
+              currentStock: bp.stock,
+              currentPrice: effectivePrice,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  alerts.sort((a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime());
+
+  res.json({
+    issues: alerts,
+    totalCount: alerts.length,
+  });
+});
+
+app.post('/api/owner/issues/dismiss', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const { issueId, branchId, barcode, issueType } = req.body || {};
+  const data = db.getRaw();
+  if (!Array.isArray(data.productIssues)) data.productIssues = [];
+
+  const nowIso = new Date().toISOString();
+  let target = issueId ? data.productIssues.find((i) => i.id === issueId) : undefined;
+
+  if (target) {
+    if (user.role !== 'admin' && target.supermarketId !== user.supermarketId) {
+      return res.status(403).json({ error: 'Forbidden: Cannot dismiss issue for another supermarket.' });
+    }
+    target.dismissedAt = nowIso;
+  } else if (branchId && barcode && issueType) {
+    const branch = data.branches.find((b) => b.id === branchId);
+    if (!branch || (user.role !== 'admin' && branch.supermarketId !== user.supermarketId)) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+    target = data.productIssues.find(
+      (i) => i.branchId === branchId && i.barcode === barcode && i.issueType === issueType
+    );
+    if (target) {
+      target.dismissedAt = nowIso;
+    } else {
+      const createdIssue: ProductIssueRecord = {
+        id: `iss_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        supermarketId: branch.supermarketId,
+        branchId,
+        branchName: branch.name,
+        issueType,
+        barcode,
+        detail: `${issueType} dismissed by management`,
+        occurrenceCount: 1,
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso,
+        dismissedAt: nowIso,
+      };
+      data.productIssues.push(createdIssue);
+      target = createdIssue;
+    }
+  } else {
+    return res.status(400).json({ error: 'issueId or (branchId, barcode, issueType) required.' });
+  }
+
+  if (!target) {
+    return res.status(404).json({ error: 'Issue record not found.' });
+  }
+
+  logAudit(
+    user,
+    'PRODUCT_ISSUE_DISMISSED',
+    'product',
+    target.barcode,
+    `Dismissed ${target.issueType} alert for barcode ${target.barcode}`,
+    target.supermarketId,
+    target.branchId
+  );
+  db.save();
+  res.json({ success: true });
 });
 
 // CSV Export Catalogue with distinct Aisle and Shelf columns
@@ -4351,7 +5166,7 @@ app.get('/api/owner/products/csv-export', requireAuth, requireRole(['owner', 'ad
   const data = db.getRaw();
 
   const products = data.products.filter((p) => p.supermarketId === supermarketId);
-  const rows = ['barcode,name,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold'];
+  const rows = ['barcode,name,brand,category,base_price,aisle,shelf,branch_price,stock,low_stock_threshold'];
 
   products.forEach((p) => {
     let bpPrice = '';
@@ -4371,68 +5186,60 @@ app.get('/api/owner/products/csv-export', requireAuth, requireRole(['owner', 'ad
       }
     }
 
-    const cleanName = `"${p.name.replace(/"/g, '""')}"`;
-    const cleanCat = `"${p.category.replace(/"/g, '""')}"`;
-    const cleanAisle = `"${bpAisle.replace(/"/g, '""')}"`;
-    const cleanShelf = `"${bpShelf.replace(/"/g, '""')}"`;
-
-    rows.push(`${p.barcode},${cleanName},${cleanCat},${p.basePrice},${cleanAisle},${cleanShelf},${bpPrice},${bpStock},${bpThresh}`);
+    rows.push(
+      [p.barcode, p.name, p.brand || '', p.category, p.basePrice, bpAisle, bpShelf, bpPrice, bpStock, bpThresh]
+        .map(safeCsvCell)
+        .join(',')
+    );
   });
 
-  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="smartcart_catalogue_${supermarketId}.csv"`);
   res.send(rows.join('\n'));
 });
 
-// CSV Import Catalogue with distinct Aisle and Shelf columns & Row-by-Row Error Validation
-app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
-  const user = (req as any).user as User;
-  const { csvText, branchId } = req.body;
-  if (user.role === 'owner' && req.body.supermarketId && req.body.supermarketId !== user.supermarketId) {
-    return res.status(403).json({ error: 'Forbidden: Cannot import catalogue for another supermarket.' });
+const MAX_CSV_BYTES = 512 * 1024;
+const MAX_CSV_ROWS = 1000;
+
+function validateAndParseProductsCsv(csvText: unknown): {
+  fatalError?: string;
+  validRows: CsvImportPreviewRow[];
+  errors: CsvImportPreviewError[];
+  totalRows: number;
+  errorReportCsv: string;
+} {
+  if (typeof csvText !== 'string' || !csvText.trim()) {
+    return { fatalError: 'csvText content is required', validRows: [], errors: [], totalRows: 0, errorReportCsv: '' };
   }
-  const targetSmId = user.role === 'admin' ? req.body.supermarketId : user.supermarketId;
-  if (!targetSmId || !canAccessSupermarket(user, targetSmId)) {
-    return res.status(403).json({ error: 'Forbidden: Cannot import catalogue for this supermarket.' });
+  if (Buffer.byteLength(csvText, 'utf8') > MAX_CSV_BYTES) {
+    return {
+      fatalError: `CSV file exceeds maximum allowed size (${Math.round(MAX_CSV_BYTES / 1024)} KB).`,
+      validRows: [],
+      errors: [],
+      totalRows: 0,
+      errorReportCsv: '',
+    };
   }
 
-  const data = db.getRaw();
-  if (branchId) {
-    const branch = data.branches.find((b) => b.id === branchId);
-    if (!branch || branch.supermarketId !== targetSmId) {
-      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
-    }
-  }
-
-  if (!csvText) {
-    return res.status(400).json({ error: 'csvText content is required' });
-  }
-
-  const lines = csvText.trim().split(/\r?\n/);
+  const lines = csvText.trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) {
-    return res.status(400).json({ error: 'CSV must contain a header line and at least one data row' });
+    return {
+      fatalError: 'CSV must contain a header line and at least one data row',
+      validRows: [],
+      errors: [],
+      totalRows: 0,
+      errorReportCsv: '',
+    };
   }
 
-  const errors: { row: number; barcode?: string; field?: string; message: string }[] = [];
-  const validRows: any[] = [];
-  const seenBarcodes = new Set<string>();
-
-  const header = lines[0].toLowerCase().split(',').map((h: string) => h.trim().replace(/^"|"$/g, ''));
-  const barcodeIdx = header.indexOf('barcode');
-  const nameIdx = header.indexOf('name');
-  const catIdx = header.indexOf('category');
-  const basePriceIdx = header.indexOf('base_price');
-  const aisleIdx = header.indexOf('aisle');
-  const shelfIdx = header.indexOf('shelf');
-  const aisleShelfIdx = header.indexOf('aisle_shelf');
-  const branchPriceIdx = header.indexOf('branch_price');
-  const stockIdx = header.indexOf('stock');
-  const threshIdx = header.indexOf('low_stock_threshold');
-
-  if (barcodeIdx === -1 || nameIdx === -1 || basePriceIdx === -1) {
-    return res.status(400).json({
-      error: 'CSV missing required columns: "barcode", "name", and "base_price" must be present.',
-    });
+  if (lines.length - 1 > MAX_CSV_ROWS) {
+    return {
+      fatalError: `CSV exceeds maximum allowed ${MAX_CSV_ROWS} rows per import.`,
+      validRows: [],
+      errors: [],
+      totalRows: lines.length - 1,
+      errorReportCsv: '',
+    };
   }
 
   const parseCSVLine = (text: string) => {
@@ -4442,7 +5249,12 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
       if (c === '"') {
-        inQuotes = !inQuotes;
+        if (inQuotes && text[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
       } else if (c === ',' && !inQuotes) {
         result.push(cur.trim());
         cur = '';
@@ -4454,30 +5266,81 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
     return result;
   };
 
+  const header = parseCSVLine(lines[0]).map((h) => h.toLowerCase().trim().replace(/^"|"$/g, ''));
+  const barcodeIdx = header.indexOf('barcode');
+  const nameIdx = header.indexOf('name');
+  const brandIdx = header.indexOf('brand');
+  const catIdx = header.indexOf('category');
+  const basePriceIdx = header.indexOf('base_price');
+  const aisleIdx = header.indexOf('aisle');
+  const shelfIdx = header.indexOf('shelf');
+  const aisleShelfIdx = header.indexOf('aisle_shelf');
+  const branchPriceIdx = header.indexOf('branch_price');
+  const stockIdx = header.indexOf('stock');
+  const threshIdx = header.indexOf('low_stock_threshold');
+
+  if (barcodeIdx === -1 || nameIdx === -1 || basePriceIdx === -1) {
+    return {
+      fatalError: 'CSV missing required columns: "barcode", "name", and "base_price" must be present.',
+      validRows: [],
+      errors: [],
+      totalRows: 0,
+      errorReportCsv: '',
+    };
+  }
+
+  const errors: CsvImportPreviewError[] = [];
+  const validRows: CsvImportPreviewRow[] = [];
+  const seenBarcodes = new Set<string>();
+
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i].trim();
-    if (!line) continue;
     const cols = parseCSVLine(line);
     const rowNum = i + 1;
 
-    const rawBarcode = cols[barcodeIdx]?.replace(/^"|"$/g, '').trim();
-    const rawName = cols[nameIdx]?.replace(/^"|"$/g, '').trim();
-    const rawCat = catIdx !== -1 ? cols[catIdx]?.replace(/^"|"$/g, '').trim() : 'General';
-    const rawBasePrice = cols[basePriceIdx]?.replace(/^"|"$/g, '').trim();
+    const cleanCol = (idx: number) => (idx !== -1 ? (cols[idx] || '').replace(/^"|"$/g, '').trim() : '');
+    const rawBarcode = cleanCol(barcodeIdx);
+    const rawName = cleanCol(nameIdx);
+    const rawBrand = cleanCol(brandIdx);
+    const rawCat = catIdx !== -1 ? cleanCol(catIdx) || 'General' : 'General';
+    const rawBasePrice = cleanCol(basePriceIdx);
 
-    let rawAisle = 'Aisle 1';
-    let rawShelf = 'Shelf A';
-    if (aisleIdx !== -1) rawAisle = cols[aisleIdx]?.replace(/^"|"$/g, '').trim() || 'Aisle 1';
-    if (shelfIdx !== -1) rawShelf = cols[shelfIdx]?.replace(/^"|"$/g, '').trim() || 'Shelf A';
+    let rawAisle = '';
+    let rawShelf = '';
+    if (aisleIdx !== -1) rawAisle = cleanCol(aisleIdx);
+    if (shelfIdx !== -1) rawShelf = cleanCol(shelfIdx);
     if (aisleShelfIdx !== -1 && (aisleIdx === -1 || shelfIdx === -1)) {
       const parts = (cols[aisleShelfIdx] || '').split(',');
-      if (parts[0]) rawAisle = parts[0].trim();
-      if (parts[1]) rawShelf = parts[1].trim();
+      if (parts[0] && !rawAisle) rawAisle = parts[0].trim();
+      if (parts[1] && !rawShelf) rawShelf = parts[1].trim();
     }
 
-    const rawBranchPrice = branchPriceIdx !== -1 ? cols[branchPriceIdx]?.replace(/^"|"$/g, '').trim() : '';
-    const rawStock = stockIdx !== -1 ? cols[stockIdx]?.replace(/^"|"$/g, '').trim() : '50';
-    const rawThresh = threshIdx !== -1 ? cols[threshIdx]?.replace(/^"|"$/g, '').trim() : '10';
+    const rawBranchPrice = cleanCol(branchPriceIdx);
+    const rawStock = stockIdx !== -1 ? cleanCol(stockIdx) : '50';
+    const rawThresh = threshIdx !== -1 ? cleanCol(threshIdx) : '10';
+
+    const rawFieldsToCheck: Array<{ field: string; val: string }> = [
+      { field: 'barcode', val: rawBarcode },
+      { field: 'name', val: rawName },
+      { field: 'brand', val: rawBrand },
+      { field: 'category', val: rawCat },
+      { field: 'aisle', val: rawAisle },
+      { field: 'shelf', val: rawShelf },
+      { field: 'base_price', val: rawBasePrice },
+      { field: 'branch_price', val: rawBranchPrice },
+      { field: 'stock', val: rawStock },
+      { field: 'low_stock_threshold', val: rawThresh },
+    ];
+    const formulaHit = rawFieldsToCheck.find((f) => hasCsvFormulaPrefix(f.val));
+    if (formulaHit) {
+      errors.push({
+        row: rowNum,
+        barcode: rawBarcode || undefined,
+        field: formulaHit.field,
+        message: `Blocked potentially unsafe formula-like value in "${formulaHit.field}" (starts with =, +, -, or @).`,
+      });
+      continue;
+    }
 
     if (!rawBarcode) {
       errors.push({ row: rowNum, field: 'barcode', message: 'Barcode cannot be empty' });
@@ -4505,41 +5368,180 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
       errors.push({ row: rowNum, barcode: rawBarcode, field: 'name', message: 'Product name cannot be empty' });
       continue;
     }
-
-    const basePrice = parseFloat(rawBasePrice);
-    if (isNaN(basePrice) || basePrice <= 0) {
-      errors.push({ row: rowNum, barcode: rawBarcode, field: 'base_price', message: 'Base price must be a positive number' });
+    if (rawName.length > 160) {
+      errors.push({ row: rowNum, barcode: rawBarcode, field: 'name', message: 'Product name exceeds 160 characters' });
+      continue;
+    }
+    if (rawCat.length > 80) {
+      errors.push({ row: rowNum, barcode: rawBarcode, field: 'category', message: 'Category exceeds 80 characters' });
+      continue;
+    }
+    if (rawBrand.length > 80) {
+      errors.push({ row: rowNum, barcode: rawBarcode, field: 'brand', message: 'Brand exceeds 80 characters' });
+      continue;
+    }
+    if (rawAisle.length > 40 || rawShelf.length > 40) {
+      errors.push({ row: rowNum, barcode: rawBarcode, field: 'aisle', message: 'Aisle/Shelf exceeds 40 characters' });
       continue;
     }
 
-    const branchPrice = rawBranchPrice && !isNaN(parseFloat(rawBranchPrice)) ? parseFloat(rawBranchPrice) : null;
-    const stock = !isNaN(parseInt(rawStock, 10)) ? parseInt(rawStock, 10) : 50;
-    const threshold = !isNaN(parseInt(rawThresh, 10)) ? parseInt(rawThresh, 10) : 10;
+    const basePrice = Number(rawBasePrice);
+    if (rawBasePrice === '' || !Number.isFinite(basePrice) || basePrice < 0 || basePrice > 10000000) {
+      errors.push({
+        row: rowNum,
+        barcode: rawBarcode,
+        field: 'base_price',
+        message: 'Base price must be a non-negative number',
+      });
+      continue;
+    }
+
+    let branchPrice: number | null = null;
+    if (rawBranchPrice !== '') {
+      const parsedBp = Number(rawBranchPrice);
+      if (!Number.isFinite(parsedBp) || parsedBp < 0 || parsedBp > 10000000) {
+        errors.push({
+          row: rowNum,
+          barcode: rawBarcode,
+          field: 'branch_price',
+          message: 'Branch price must be a non-negative number',
+        });
+        continue;
+      }
+      branchPrice = parsedBp;
+    }
+
+    const parsedStock = rawStock === '' ? 50 : Number(rawStock);
+    if (!Number.isInteger(parsedStock) || parsedStock < 0) {
+      errors.push({
+        row: rowNum,
+        barcode: rawBarcode,
+        field: 'stock',
+        message: 'Stock must be a non-negative whole number',
+      });
+      continue;
+    }
+
+    const parsedThresh = rawThresh === '' ? 10 : Number(rawThresh);
+    if (!Number.isInteger(parsedThresh) || parsedThresh < 0) {
+      errors.push({
+        row: rowNum,
+        barcode: rawBarcode,
+        field: 'low_stock_threshold',
+        message: 'Low stock threshold must be a non-negative whole number',
+      });
+      continue;
+    }
 
     validRows.push({
+      row: rowNum,
       barcode: rawBarcode,
-      barcodeFormat: barcodeCheck.format,
+      barcodeFormat: (barcodeCheck.format === 'UNKNOWN' ? 'CODE_128' : barcodeCheck.format) as BarcodeFormat,
       name: rawName,
+      brand: rawBrand || undefined,
       category: rawCat,
       basePrice,
       aisle: rawAisle,
       shelf: rawShelf,
       branchPrice,
-      stock,
-      threshold,
+      stock: parsedStock,
+      threshold: parsedThresh,
     });
   }
 
-  if (errors.length > 0) {
+  const errorReportCsv =
+    'row,barcode,field,message\n' +
+    errors.map((err) => [err.row, err.barcode || '', err.field || '', err.message].map(safeCsvCell).join(',')).join('\n');
+
+  return {
+    validRows,
+    errors,
+    totalRows: lines.length - 1,
+    errorReportCsv,
+  };
+}
+
+// Step 1: CSV Preview & Validation (dry-run, zero database writes)
+app.post('/api/owner/products/csv-preview', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const { csvText, branchId } = req.body || {};
+  if (user.role === 'owner' && req.body?.supermarketId && req.body.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot preview CSV for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? req.body?.supermarketId : user.supermarketId;
+  if (!targetSmId || !canAccessSupermarket(user, targetSmId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const data = db.getRaw();
+  if (branchId) {
+    const branch = data.branches.find((b) => b.id === branchId);
+    if (!branch || branch.supermarketId !== targetSmId) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  const parsed = validateAndParseProductsCsv(csvText);
+  if (parsed.fatalError) {
+    return res.status(400).json({ error: parsed.fatalError });
+  }
+
+  res.json({
+    totalRows: parsed.totalRows,
+    validCount: parsed.validRows.length,
+    invalidCount: parsed.errors.length,
+    validRows: parsed.validRows,
+    invalidRows: parsed.errors,
+    errorReportCsv: parsed.errorReportCsv,
+  });
+});
+
+// Step 2: CSV Import Catalogue (supports skipInvalid=true to import only valid rows)
+app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const { csvText, branchId, skipInvalid = false } = req.body || {};
+  if (user.role === 'owner' && req.body?.supermarketId && req.body.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot import catalogue for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? req.body?.supermarketId : user.supermarketId;
+  if (!targetSmId || !canAccessSupermarket(user, targetSmId)) {
+    return res.status(403).json({ error: 'Forbidden: Cannot import catalogue for this supermarket.' });
+  }
+
+  const data = db.getRaw();
+  const branch = branchId ? data.branches.find((b) => b.id === branchId) : undefined;
+  if (branchId && (!branch || branch.supermarketId !== targetSmId)) {
+    return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+  }
+
+  const parsed = validateAndParseProductsCsv(csvText);
+  if (parsed.fatalError) {
+    return res.status(400).json({ error: parsed.fatalError });
+  }
+
+  const { validRows, errors, errorReportCsv } = parsed;
+
+  if (!skipInvalid && errors.length > 0) {
     return res.status(422).json({
       success: false,
       message: `Encountered ${errors.length} validation error(s) in CSV. No products were imported.`,
       errors,
+      errorReportCsv,
+    });
+  }
+
+  if (validRows.length === 0) {
+    return res.status(422).json({
+      success: false,
+      message: 'No valid rows found to import.',
+      errors,
+      errorReportCsv,
     });
   }
 
   let updatedCount = 0;
   let createdCount = 0;
+  const nowIso = new Date().toISOString();
 
   validRows.forEach((row) => {
     let existingProd = data.products.find(
@@ -4547,15 +5549,30 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
     );
 
     if (existingProd) {
+      const prevPrice = existingProd.basePrice;
       existingProd.name = row.name;
+      if (row.brand !== undefined) existingProd.brand = row.brand;
       existingProd.category = row.category;
       existingProd.basePrice = row.basePrice;
       existingProd.aisle = row.aisle;
       existingProd.shelf = row.shelf;
-      existingProd.aisleShelf = `${row.aisle}, ${row.shelf}`;
+      existingProd.aisleShelf = [row.aisle, row.shelf].filter(Boolean).join(', ');
       existingProd.lowStockThreshold = row.threshold;
-      existingProd.updatedAt = new Date().toISOString();
+      existingProd.updatedAt = nowIso;
       updatedCount++;
+
+      if (branch && prevPrice > 0 && row.basePrice !== prevPrice && Math.abs(row.basePrice - prevPrice) / prevPrice >= 0.5) {
+        recordProductIssue(data, {
+          supermarketId: targetSmId,
+          branchId: branch.id,
+          branchName: branch.name,
+          issueType: 'price_change',
+          barcode: existingProd.barcode,
+          productId: existingProd.id,
+          productName: existingProd.name,
+          detail: `CSV updated price from ${formatCurrency(prevPrice)} to ${formatCurrency(row.basePrice)}`,
+        });
+      }
     } else {
       existingProd = {
         id: `prod_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
@@ -4563,39 +5580,54 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
         barcode: row.barcode,
         barcodeFormat: row.barcodeFormat,
         name: row.name,
+        brand: row.brand,
         category: row.category,
         basePrice: row.basePrice,
         aisle: row.aisle,
         shelf: row.shelf,
-        aisleShelf: `${row.aisle}, ${row.shelf}`,
+        aisleShelf: [row.aisle, row.shelf].filter(Boolean).join(', '),
         lowStockThreshold: row.threshold,
         unit: 'item',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       data.products.push(existingProd);
       createdCount++;
     }
 
+    if (existingProd.basePrice === 0 && branch) {
+      recordProductIssue(data, {
+        supermarketId: targetSmId,
+        branchId: branch.id,
+        branchName: branch.name,
+        issueType: 'zero_price',
+        barcode: existingProd.barcode,
+        productId: existingProd.id,
+        productName: existingProd.name,
+        detail: `Product imported with ${LOCALE_CONFIG.currencySymbol} 0 base price`,
+      });
+    }
+
     if (branchId) {
-      let bp = data.branchProducts.find((b) => b.branchId === branchId && b.productId === existingProd!.id);
-      if (!bp) {
-        bp = {
+      const existingBp = data.branchProducts.find((b) => b.branchId === branchId && b.productId === existingProd!.id);
+      const stockNum = typeof row.stock === 'number' ? row.stock : 50;
+      if (!existingBp) {
+        const newBp: BranchProduct = {
           id: `bp_${branchId}_${existingProd.id}`,
           branchId,
           productId: existingProd.id,
           priceOverride: row.branchPrice,
-          stock: row.stock,
+          stock: stockNum,
           lowStockThresholdOverride: null,
-          aisleOverride: row.aisle,
-          shelfOverride: row.shelf,
+          aisleOverride: row.aisle || null,
+          shelfOverride: row.shelf || null,
         };
-        data.branchProducts.push(bp);
+        data.branchProducts.push(newBp);
       } else {
-        if (row.branchPrice !== null) bp.priceOverride = row.branchPrice;
-        bp.stock = row.stock;
-        bp.aisleOverride = row.aisle;
-        bp.shelfOverride = row.shelf;
+        if (row.branchPrice !== null) existingBp.priceOverride = row.branchPrice;
+        existingBp.stock = stockNum;
+        existingBp.aisleOverride = row.aisle || null;
+        existingBp.shelfOverride = row.shelf || null;
       }
     }
   });
@@ -4605,7 +5637,7 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
     'CATALOGUE_CSV_IMPORTED',
     'product',
     targetSmId,
-    `CSV import: Created ${createdCount} new products, updated ${updatedCount} products with aisle & shelf locations`,
+    `CSV import: Created ${createdCount} new products, updated ${updatedCount} products${errors.length > 0 ? `, skipped ${errors.length} invalid row(s)` : ''}`,
     targetSmId,
     branchId || null
   );
@@ -4615,8 +5647,105 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
     success: true,
     createdCount,
     updatedCount,
+    importedCount: validRows.length,
+    skippedCount: errors.length,
     totalProcessed: validRows.length,
+    errors,
+    errorReportCsv: errors.length > 0 ? errorReportCsv : '',
   });
+});
+
+// Owner Activity Log (chain-scoped, branch/date/search filters, sanitized, formula-safe CSV export)
+function getFilteredOwnerAuditLogs(req: Request, user: User) {
+  const data = db.getRaw();
+  const branchId = typeof req.query.branchId === 'string' && req.query.branchId.trim() ? req.query.branchId.trim() : null;
+  const startDate = typeof req.query.startDate === 'string' && req.query.startDate.trim() ? req.query.startDate.trim() : null;
+  const endDate = typeof req.query.endDate === 'string' && req.query.endDate.trim() ? req.query.endDate.trim() : null;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+  if (branchId) {
+    const branch = data.branches.find((b) => b.id === branchId);
+    if (!branch || branch.supermarketId !== user.supermarketId) {
+      return { errorStatus: 403 as const, error: 'Forbidden: Branch does not belong to your supermarket.' };
+    }
+  }
+
+  const startMs = startDate ? Date.parse(startDate) : NaN;
+  const endMs = endDate ? Date.parse(endDate) + (endDate.length <= 10 ? 86400000 - 1 : 0) : NaN;
+
+  const branchNameMap = new Map(
+    data.branches.filter((b) => b.supermarketId === user.supermarketId).map((b) => [b.id, b.name])
+  );
+
+  const logs = (data.auditLogs || [])
+    .filter((l) => {
+      if (l.supermarketId !== user.supermarketId) return false;
+      if (branchId && l.branchId !== branchId) return false;
+      const ts = Date.parse(l.timestamp);
+      if (!isNaN(startMs) && ts < startMs) return false;
+      if (!isNaN(endMs) && ts > endMs) return false;
+      if (search) {
+        const branchName = (l.branchId ? branchNameMap.get(l.branchId) : '') || '';
+        const haystack = `${l.action} ${l.userName} ${l.entityType} ${l.details} ${branchName}`.toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      return true;
+    })
+    .slice(0, 500)
+    .map((l) => ({
+      id: l.id,
+      timestamp: l.timestamp,
+      action: l.action,
+      entityType: l.entityType,
+      entityId: l.entityId,
+      userId: l.userId,
+      userName: l.userName,
+      userRole: l.userRole,
+      branchId: l.branchId || null,
+      branchName: l.branchId ? branchNameMap.get(l.branchId) || '' : 'Chain-wide',
+      details: l.details
+        .replace(/\bSc![A-Za-z0-9]{8,}\b/g, '[redacted]')
+        .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[email]'),
+    }));
+
+  return { logs };
+}
+
+app.get('/api/owner/audit-logs', requireAuth, requireRole(['owner']), (req, res) => {
+  const user = (req as any).user as User;
+  if (!user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: No supermarket linked to this account.' });
+  }
+  const result = getFilteredOwnerAuditLogs(req, user);
+  if ('errorStatus' in result && result.errorStatus !== undefined) {
+    return res.status(result.errorStatus).json({ error: result.error });
+  }
+  res.json({ logs: result.logs });
+});
+
+app.get('/api/owner/audit-logs/csv', requireAuth, requireRole(['owner']), (req, res) => {
+  const user = (req as any).user as User;
+  if (!user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const result = getFilteredOwnerAuditLogs(req, user);
+  if ('errorStatus' in result && result.errorStatus !== undefined) {
+    return res.status(result.errorStatus).json({ error: result.error });
+  }
+
+  const csv =
+    'timestamp,actor,role,branch,action,entity_type,details\n' +
+    result.logs
+      .map((l) =>
+        [l.timestamp, l.userName, l.userRole, l.branchName, l.action, l.entityType, l.details]
+          .map(safeCsvCell)
+          .join(',')
+      )
+      .join('\n');
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="smartcart_staff_activity_${user.supermarketId}.csv"`);
+  res.send(csv);
 });
 
 // Promotions CRUD
@@ -5033,7 +6162,7 @@ app.get('/api/reports/csv', requireAuth, (req, res) => {
       csvContent =
         'barcode,name,aisle,shelf,scans_count,total_revenue_kes\n' +
         reports.topProducts
-          .map((p: any) => `${p.barcode},"${p.name.replace(/"/g, '""')}",${p.aisle},${p.shelf},${p.count},${p.totalValue}`)
+          .map((p: any) => [p.barcode, p.name, p.aisle, p.shelf, p.count, p.totalValue].map(safeCell).join(','))
           .join('\n');
     }
   } else {
@@ -5052,7 +6181,11 @@ app.get('/api/reports/csv', requireAuth, (req, res) => {
       csvContent =
         'branch_id,branch_name,completed_carts,items_scanned,total_revenue_kes,avg_cart_value_kes,avg_cart_size\n' +
         reports.branchStats
-          .map((b: any) => `${b.branchId},"${b.branchName.replace(/"/g, '""')}",${b.cartsCount},${b.totalItemsScanned},${b.revenue},${b.avgCartValue},${b.avgCartSize}`)
+          .map((b: any) =>
+            [b.branchId, b.branchName, b.cartsCount, b.totalItemsScanned, b.revenue, b.avgCartValue, b.avgCartSize]
+              .map(safeCell)
+              .join(',')
+          )
           .join('\n');
     }
   }
@@ -5760,6 +6893,330 @@ app.put('/api/support/:id/reply', requireAuth, requireRole(['admin']), (req, res
   db.save();
 
   res.json(ticket);
+});
+
+// User Feedback Submission (shopper, staff, owner) -> stored safely in Admin inbox
+app.post(
+  '/api/feedback',
+  requireAuth,
+  requireRole(['shopper', 'staff', 'owner']),
+  feedbackRateLimiter,
+  (req, res) => {
+    const user = (req as any).user as User;
+    const { rating, category, note } = req.body || {};
+
+    const numRating = Number(rating);
+    if (!Number.isInteger(numRating) || numRating < 1 || numRating > 5) {
+      return res.status(400).json({ error: 'Rating must be a whole number between 1 and 5.' });
+    }
+
+    const allowedFeedbackCats: FeedbackCategory[] = ['bug', 'idea', 'praise', 'other'];
+    const cleanFeedbackCat = String(category || '').trim().toLowerCase() as FeedbackCategory;
+    if (!allowedFeedbackCats.includes(cleanFeedbackCat)) {
+      return res.status(400).json({ error: 'Category must be one of: bug, idea, praise, other.' });
+    }
+
+    const rawNote = typeof note === 'string' ? note : '';
+    const sanitizedNote = stripHtmlTags(rawNote).slice(0, 500);
+    if (!sanitizedNote) {
+      return res.status(400).json({ error: 'Feedback note cannot be empty (max 500 characters).' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const data = db.getRaw();
+    if (!Array.isArray(data.supportTickets)) data.supportTickets = [];
+
+    const entry: SupportTicket = {
+      id: `fbk_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.id,
+      userName: user.name,
+      userEmail: user.email,
+      userPhone: user.phone,
+      userRole: user.role,
+      supermarketId: user.supermarketId || null,
+      category: 'feedback',
+      feedbackCategory: cleanFeedbackCat,
+      rating: numRating,
+      subject: `Feedback (${cleanFeedbackCat}, ${numRating}/5)`,
+      message: sanitizedNote,
+      status: 'open',
+      isRead: false,
+      readAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    data.supportTickets.unshift(entry);
+    db.save();
+
+    res.status(201).json({
+      success: true,
+      feedback: {
+        id: entry.id,
+        rating: entry.rating,
+        feedbackCategory: entry.feedbackCategory,
+        message: entry.message,
+        createdAt: entry.createdAt,
+      },
+    });
+  }
+);
+
+app.put('/api/admin/feedback/:id/read', requireAuth, requireRole(['admin']), (req, res) => {
+  const data = db.getRaw();
+  const ticket = (data.supportTickets || []).find((t) => t.id === req.params.id && t.category === 'feedback');
+  if (!ticket) {
+    return res.status(404).json({ error: 'Feedback entry not found.' });
+  }
+  const nextRead = req.body?.isRead !== false;
+  ticket.isRead = nextRead;
+  ticket.readAt = nextRead ? new Date().toISOString() : null;
+  ticket.status = nextRead ? 'resolved' : 'open';
+  ticket.updatedAt = new Date().toISOString();
+  db.save();
+  res.json({ success: true, ticket });
+});
+
+app.get('/api/admin/feedback/export', requireAuth, requireRole(['admin']), (req, res) => {
+  const data = db.getRaw();
+  const feedbacks = (data.supportTickets || []).filter((t) => t.category === 'feedback');
+  const total = feedbacks.length;
+  const unread = feedbacks.filter((f) => !f.isRead).length;
+  const byCategory: Record<FeedbackCategory, number> = { bug: 0, idea: 0, praise: 0, other: 0 };
+  const byRating: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  let ratingSum = 0;
+  let ratingCount = 0;
+
+  for (const fb of feedbacks) {
+    const cat = fb.feedbackCategory || 'other';
+    if (cat in byCategory) byCategory[cat] += 1;
+    if (typeof fb.rating === 'number' && fb.rating >= 1 && fb.rating <= 5) {
+      byRating[fb.rating] = (byRating[fb.rating] || 0) + 1;
+      ratingSum += fb.rating;
+      ratingCount += 1;
+    }
+  }
+
+  const averageRating = ratingCount > 0 ? Math.round((ratingSum / ratingCount) * 100) / 100 : 0;
+
+  if (String(req.query.format || '').toLowerCase() === 'csv') {
+    const lines = [
+      'metric,key,count',
+      ['summary', 'total_feedback', total].map(safeCsvCell).join(','),
+      ['summary', 'unread_feedback', unread].map(safeCsvCell).join(','),
+      ['summary', 'average_rating', averageRating].map(safeCsvCell).join(','),
+      ...(['bug', 'idea', 'praise', 'other'] as FeedbackCategory[]).map((c) =>
+        ['category', c, byCategory[c]].map(safeCsvCell).join(',')
+      ),
+      ...[1, 2, 3, 4, 5].map((r) => ['rating', `${r}_stars`, byRating[r] || 0].map(safeCsvCell).join(',')),
+    ];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="smartcart_feedback_aggregate_summary.csv"');
+    return res.send(lines.join('\n'));
+  }
+
+  res.json({
+    total,
+    unread,
+    averageRating,
+    byCategory,
+    byRating,
+  });
+});
+
+// Admin System Health (zero secrets / env vars)
+app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) => {
+  const data = db.getRaw();
+  const dbPath = getDbFilePath();
+  let dbSizeBytes = 0;
+  let isDbWritable = false;
+  let freeDiskBytes: number | null = null;
+
+  try {
+    if (fs.existsSync(dbPath)) {
+      dbSizeBytes = fs.statSync(dbPath).size;
+    }
+    fs.accessSync(path.dirname(dbPath), fs.constants.W_OK);
+    isDbWritable = true;
+  } catch {
+    isDbWritable = false;
+  }
+
+  try {
+    if (typeof (fs as any).statfsSync === 'function') {
+      const stats = (fs as any).statfsSync(path.dirname(dbPath));
+      if (stats && Number.isFinite(stats.bavail) && Number.isFinite(stats.bsize)) {
+        freeDiskBytes = Number(stats.bavail) * Number(stats.bsize);
+      }
+    }
+  } catch {
+    freeDiskBytes = null;
+  }
+
+  const normalizedPath = dbPath.replace(/\\/g, '/');
+  const isTempDir = normalizedPath.startsWith('/tmp/') || normalizedPath.startsWith('/var/tmp/');
+  const isPersistentStorageLikely = isDbWritable && !isTempDir;
+  const storageWarning = !isDbWritable
+    ? 'Database directory is not writable.'
+    : isTempDir
+      ? 'Database is stored in a temporary directory; mount a persistent disk volume for production.'
+      : null;
+
+  const now = Date.now();
+  const cutoff24h = now - 24 * 60 * 60 * 1000;
+  const errorsLast24h = serverErrorTimestamps.filter((ts) => ts >= cutoff24h).length;
+
+  const todayUtc = new Date(now).toISOString().slice(0, 10);
+  const aiUsageToday = (data.aiUsageLogs || []).filter(
+    (entry) => Number.isFinite(entry.createdAt) && new Date(entry.createdAt).toISOString().slice(0, 10) === todayUtc
+  ).length;
+  const aiDailyCap = getAiGlobalDailyCap();
+  const emailStats = getEmailDailyStats();
+  const backupTelemetry = getBackupTelemetry();
+  const backupsList = listBackups();
+
+  res.json({
+    uptimeSeconds: Math.floor((now - SERVER_STARTED_AT) / 1000),
+    appVersion: cachedPackageVersion,
+    nodeVersion: process.version,
+    dbSizeBytes,
+    freeDiskBytes,
+    isDbWritable,
+    isPersistentStorageLikely,
+    storageWarning,
+    lastBackupAt: backupTelemetry.lastBackupAt,
+    lastBackupStatus: backupTelemetry.lastBackupStatus,
+    lastBackupMessage: backupTelemetry.lastBackupMessage,
+    backupCount: backupsList.length,
+    backupKeepCount: getBackupKeepCount(),
+    backupIntervalHours: getBackupIntervalHours(),
+    errorsLast24h,
+    emailUsageToday: emailStats.usedToday,
+    emailDailyCap: emailStats.dailyCap,
+    aiUsageToday,
+    aiDailyCap,
+    activeSessionsCount: sessions.size,
+  });
+});
+
+// Admin Backups: List, Create, Download (rate-limited & audit-logged), Restore (requires admin password, clears sessions)
+app.get('/api/admin/backups', requireAuth, requireRole(['admin']), (_req, res) => {
+  res.json({
+    backups: listBackups(),
+    keepCount: getBackupKeepCount(),
+    intervalHours: getBackupIntervalHours(),
+    telemetry: getBackupTelemetry(),
+  });
+});
+
+app.post('/api/admin/backups', requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  try {
+    const metadata = createBackup('manual');
+    logAudit(
+      adminUser,
+      'ADMIN_BACKUP_CREATED',
+      'security',
+      metadata.filename,
+      `Admin ${adminUser.name} created database backup ${metadata.filename} (${metadata.sizeBytes} bytes).`
+    );
+    db.save();
+    res.status(201).json({ success: true, backup: metadata, backups: listBackups() });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to create database backup.' });
+  }
+});
+
+app.get(
+  '/api/admin/backups/:filename/download',
+  adminBackupDownloadLimiter,
+  requireAuth,
+  requireRole(['admin']),
+  (req, res) => {
+    const adminUser = (req as any).user as User;
+    const safePath = resolveSafeBackupPath(req.params.filename);
+    if (!safePath || !fs.existsSync(safePath)) {
+      return res.status(404).json({ error: 'Backup file not found.' });
+    }
+
+    logAudit(
+      adminUser,
+      'ADMIN_BACKUP_DOWNLOADED',
+      'security',
+      path.basename(safePath),
+      `Admin ${adminUser.name} downloaded full database backup ${path.basename(safePath)} (contains password hashes).`
+    );
+    db.save();
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(safePath)}"`);
+    res.send(fs.readFileSync(safePath, 'utf-8'));
+  }
+);
+
+app.post('/api/admin/backups/restore', requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  const { password, backupJson } = req.body || {};
+
+  if (!password || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Admin password confirmation is required to restore a backup.' });
+  }
+
+  const currentData = db.getRaw();
+  const adminPass = currentData.passwords?.[adminUser.id];
+  if (!adminPass || !verifyPassword(password, adminPass.hash, adminPass.salt)) {
+    return res.status(401).json({ error: 'Invalid administrator password.' });
+  }
+
+  if (backupJson === undefined || backupJson === null || backupJson === '') {
+    return res.status(400).json({ error: 'Backup JSON payload is required.' });
+  }
+
+  let parsedPayload: unknown = backupJson;
+  if (typeof backupJson === 'string') {
+    try {
+      parsedPayload = JSON.parse(backupJson);
+    } catch {
+      return res.status(400).json({ error: 'Corrupt backup file: Invalid JSON syntax.' });
+    }
+  }
+
+  const validation = validateDatabaseBackupPayload(parsedPayload);
+  if (!validation.valid) {
+    return res.status(400).json({ error: 'error' in validation ? validation.error : 'Invalid backup format.' });
+  }
+
+  // Save a safety pre-restore backup before replacing live database state
+  let preRestoreMeta = null;
+  try {
+    preRestoreMeta = createBackup('pre-restore');
+  } catch (err: any) {
+    return res.status(500).json({
+      error: `Unable to save safety pre-restore backup before restoring: ${err?.message || 'unknown error'}`,
+    });
+  }
+
+  db.restoreDatabaseData(validation.data);
+
+  logAudit(
+    adminUser,
+    'ADMIN_BACKUP_RESTORED',
+    'security',
+    adminUser.id,
+    `Admin ${adminUser.name} restored database from backup (pre-restore snapshot: ${preRestoreMeta.filename}). All active sessions cleared.`
+  );
+  db.save();
+
+  // Clear all active user & admin sessions so everyone must re-authenticate cleanly
+  sessions.clear();
+  clearAnalyticsCache();
+
+  res.json({
+    success: true,
+    preRestoreBackup: preRestoreMeta,
+    sessionsCleared: true,
+    message: 'Database restored successfully. All active sessions have been signed out.',
+  });
 });
 
 // Admin updates identity verification checklist on a password reset support request
@@ -6937,7 +8394,7 @@ app.get('/api/admin/redemptions/export-csv', requireAuth, requireRole(['admin'])
   const data = db.getRaw();
   ensureLoyaltyContainers(data);
   const type = ((req.query.type as string) || 'orders').toLowerCase();
-  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const esc = safeCsvCell;
 
   let csv = '';
   let filename = 'loyalty_orders.csv';
@@ -7564,6 +9021,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   validateProductionStartup();
   bootstrapEnvAdmin();
+  startBackupScheduler();
 
   // Explicitly serve /public assets (sw.js, offline.html, manifest.json, icons)
   app.use(

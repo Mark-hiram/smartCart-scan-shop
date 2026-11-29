@@ -5,7 +5,19 @@ import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SmartCartHeaderLogo } from './SmartCartLogo';
-import { ShoppingCart, Store, LogOut, User as UserIcon, Globe, MapPin, Building2, Sun, Moon } from 'lucide-react';
+import {
+  ShoppingCart,
+  Store,
+  LogOut,
+  User as UserIcon,
+  Globe,
+  MapPin,
+  Building2,
+  Sun,
+  Moon,
+  Eye,
+  MessageSquarePlus,
+} from 'lucide-react';
 import { PortalType } from '../types';
 
 interface HeaderProps {
@@ -15,6 +27,8 @@ interface HeaderProps {
   onOpenStoreModal?: () => void;
   onOpenAuthModal?: () => void;
   onOpenSupportModal?: () => void;
+  onOpenAccessibilityModal?: () => void;
+  onOpenFeedbackModal?: () => void;
   onLogoutRequest?: () => void;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
@@ -27,6 +41,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenStoreModal,
   onOpenAuthModal,
   onOpenSupportModal,
+  onOpenAccessibilityModal,
+  onOpenFeedbackModal,
   onLogoutRequest,
   isDarkMode = false,
   onToggleDarkMode,
@@ -144,34 +160,63 @@ export const Header: React.FC<HeaderProps> = ({
           {user?.role === 'owner' && supermarket && activePortal === 'management' && (
             <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 shrink-0">
               <Store className="w-3.5 h-3.5 text-indigo-600" />
-              <span className="font-semibold">{supermarket.name} Chain</span>
+              <span className="font-semibold">{supermarket.name} {t.chainLabel}</span>
             </div>
           )}
         </div>
 
         {/* Zone 3: Primary Action Cluster */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {/* PWA Install Button */}
           <PWAInstallButton />
+
+          {/* Device Accessibility Settings (Shopper/Public) */}
+          {onOpenAccessibilityModal && (
+            <button
+              type="button"
+              onClick={onOpenAccessibilityModal}
+              className="flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 active:scale-95 transition"
+              title={t.a11yButtonLabel}
+              aria-label={t.a11yButtonLabel}
+            >
+              <Eye className="w-4 h-4 text-emerald-600" />
+            </button>
+          )}
+
+          {/* Send Feedback Button (signed-in shopper, staff, owner) */}
+          {onOpenFeedbackModal && user && user.role !== 'admin' && (
+            <button
+              type="button"
+              onClick={onOpenFeedbackModal}
+              className="flex items-center gap-1 min-w-[44px] min-h-[44px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-emerald-400 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold active:scale-95 transition"
+              title={t.sendFeedbackBtn}
+              aria-label={t.sendFeedbackBtn}
+            >
+              <MessageSquarePlus className="w-4 h-4 text-emerald-600" />
+              <span className="hidden xl:inline">{t.sendFeedbackBtn}</span>
+            </button>
+          )}
 
           {/* Light / Dark Mode Toggle */}
           {onToggleDarkMode && (
             <button
               type="button"
               onClick={onToggleDarkMode}
-              className="flex items-center justify-center w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-amber-300 active:scale-95 transition"
+              className="flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-amber-300 active:scale-95 transition"
               title={isDarkMode ? t.lightMode : t.darkMode}
               aria-label={t.themeToggleLabel}
             >
-              {isDarkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
           )}
 
           {/* Bilingual Language Switcher Button */}
           <button
+            type="button"
             onClick={toggleLanguage}
-            className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold active:scale-95 transition"
-            title="Switch Language / Badili Lugha"
+            className="flex items-center justify-center gap-1 min-w-[44px] min-h-[44px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold active:scale-95 transition"
+            title={t.languageSwitchLabel}
+            aria-label={t.languageSwitchLabel}
           >
             <Globe className="w-3.5 h-3.5 text-emerald-600" />
             <span className="uppercase text-[11px] sm:text-xs">{language === 'en' ? 'SW' : 'EN'}</span>
@@ -181,18 +226,22 @@ export const Header: React.FC<HeaderProps> = ({
           {user ? (
             <div className="flex items-center gap-1 sm:gap-2">
               <button
+                type="button"
                 onClick={() => (onLogoutRequest ? onLogoutRequest() : logout())}
-                className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg text-slate-600 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition active:scale-95"
+                aria-label={t.logout}
+                className="flex items-center justify-center gap-1 min-w-[44px] min-h-[44px] px-2.5 rounded-lg text-slate-600 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition active:scale-95"
                 title={t.logout}
               >
-                <LogOut className="w-3.5 h-3.5" />
+                <LogOut className="w-4 h-4" />
                 <span className="hidden sm:inline">{t.logout}</span>
               </button>
             </div>
           ) : (
             <button
+              type="button"
               onClick={onOpenAuthModal}
-              className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-emerald-700 transition active:scale-95"
+              aria-label={t.login}
+              className="flex items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] px-3 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-emerald-700 transition active:scale-95"
             >
               <UserIcon className="w-3.5 h-3.5" />
               <span>{t.login}</span>

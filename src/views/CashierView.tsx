@@ -21,10 +21,14 @@ import {
   Plus,
   Image as ImageIcon,
   X,
+  Camera,
+  Zap,
 } from 'lucide-react';
 import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
+import { BarcodeScanner } from '../components/BarcodeScanner';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import { triggerScanSuccessHaptic } from '../utils/haptics';
 
 export const CashierView: React.FC = () => {
   const { user, branch, token } = useAuth();
@@ -52,6 +56,8 @@ export const CashierView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'till' | 'stock' | 'promotions' | 'reports'>(initialTab);
 
   // Till Station State
+  const [quickScanMode, setQuickScanMode] = useState(false);
+  const [showQuickScanner, setShowQuickScanner] = useState(false);
   const [cartCodeInput, setCartCodeInput] = useState('');
   const [activeCart, setActiveCart] = useState<Cart | null>(null);
   const [cartBranch, setCartBranch] = useState<Branch | null>(null);
@@ -231,8 +237,11 @@ export const CashierView: React.FC = () => {
       const data = await res.json();
       if (res.ok) {
         setActiveCart(data.cart);
+        triggerScanSuccessHaptic();
         setActionNotice(
-          data.loyaltyPointsEarned > 0
+          quickScanMode
+            ? t.quickScanConfirmed
+            : data.loyaltyPointsEarned > 0
             ? `Cart verified! Awarded ${data.loyaltyPointsEarned} loyalty points.`
             : 'Cart verified! Ready to complete checkout.'
         );
@@ -384,22 +393,79 @@ export const CashierView: React.FC = () => {
       {/* 1. TILL VERIFICATION TAB */}
       {activeTab === 'till' && permissions.verifyCarts && (
         <div className="space-y-4">
+          {/* Standard vs Quick-Scan Mode Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickScanMode(false);
+                  setShowQuickScanner(false);
+                }}
+                className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold transition ${
+                  !quickScanMode
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {t.cashierStandardMode}
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuickScanMode(true)}
+                className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                  quickScanMode
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <Zap className="w-4 h-4" />
+                <span>{t.cashierQuickScanMode}</span>
+              </button>
+            </div>
+            {quickScanMode && (
+              <button
+                type="button"
+                onClick={() => setShowQuickScanner((prev) => !prev)}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5"
+              >
+                <Camera className="w-4 h-4 text-emerald-600" />
+                <span>{showQuickScanner ? t.cancel : t.quickScanScanOrEnter}</span>
+              </button>
+            )}
+          </div>
+
+          {quickScanMode && showQuickScanner && (
+            <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+              <BarcodeScanner
+                onScan={(code) => {
+                  const cleaned = code.trim().toUpperCase();
+                  setCartCodeInput(cleaned);
+                  setShowQuickScanner(false);
+                  triggerScanSuccessHaptic();
+                  void handleLookupCart(undefined, cleaned);
+                }}
+              />
+            </div>
+          )}
+
           {/* Cart Code Search Input */}
           <form onSubmit={handleLookupCart} className="flex gap-2">
             <div className="relative flex-1">
-              <Barcode className="w-5 h-5 text-slate-400 absolute left-3.5 top-3" />
+              <Barcode className="w-5 h-5 text-slate-400 absolute left-3.5 top-3.5" />
               <input
                 type="text"
                 value={cartCodeInput}
                 onChange={(e) => setCartCodeInput(e.target.value)}
-                placeholder="Enter customer code e.g. SC-8429 or scan QR..."
-                className="w-full h-11 pl-11 pr-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono font-bold text-sm tracking-wider uppercase focus:outline-emerald-500"
+                placeholder={quickScanMode ? t.quickScanScanOrEnter : 'Enter customer code e.g. SC-8429 or scan QR...'}
+                aria-label={t.quickScanScanOrEnter}
+                className={`w-full ${quickScanMode ? 'min-h-[48px] text-base' : 'h-11 text-sm'} pl-11 pr-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono font-bold tracking-wider uppercase focus:outline-emerald-500`}
               />
             </div>
             <button
               type="submit"
               disabled={isLoading}
-              className="h-11 px-5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 text-white font-semibold text-xs flex items-center gap-2 transition active:scale-95 shrink-0"
+              className={`${quickScanMode ? 'min-h-[48px] px-6 text-sm' : 'h-11 px-5 text-xs'} rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 text-white font-semibold flex items-center gap-2 transition active:scale-95 shrink-0`}
             >
               <Search className="w-4 h-4" />
               <span>{isLoading ? 'Loading...' : t.lookupCart}</span>
@@ -415,14 +481,102 @@ export const CashierView: React.FC = () => {
           )}
 
           {actionNotice && (
-            <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2 font-semibold">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs sm:text-sm text-emerald-700 dark:text-emerald-300 flex items-center gap-2 font-semibold">
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
               <span>{actionNotice}</span>
             </div>
           )}
 
-          {/* Active Cart Verification Panel */}
-          {activeCart && (
+          {/* Quick-Scan Mode Verification Panel (Phone/Tablet Friendly, Large Text, >=48px Buttons, Zero Payment Buttons) */}
+          {quickScanMode && activeCart && (
+            <div className="bg-white dark:bg-slate-900 rounded-3xl border-2 border-emerald-500/40 shadow-lg overflow-hidden space-y-0">
+              <div className="p-5 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-2xl font-black font-mono text-emerald-600">{activeCart.shortCode}</span>
+                    <span className="text-xs font-bold uppercase px-2.5 py-1 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100">
+                      {activeCart.status}
+                    </span>
+                  </div>
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 mt-1">
+                    {activeCart.shopperName} · {cartBranch?.name}
+                  </p>
+                </div>
+                <div className="text-left sm:text-right">
+                  <p className="text-xs text-slate-500 uppercase font-bold">{t.totalPayableAtTill}</p>
+                  <p className="text-3xl font-black text-slate-900 dark:text-white tabular-nums">
+                    KES {activeCart.finalTotal.toLocaleString()}
+                  </p>
+                  {activeCart.totalDiscount > 0 && (
+                    <p className="text-xs font-bold text-emerald-600 tabular-nums">
+                      -{`KES ${activeCart.totalDiscount.toLocaleString()}`} {t.promoSavings}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
+                {activeCart.items.map((item) => (
+                  <div key={item.id} className="p-4 sm:p-5 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-base font-bold text-slate-900 dark:text-white leading-snug">
+                        {item.name}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1 font-mono">
+                        Qty {item.quantity} × KES {item.lockedPrice.toLocaleString()}
+                        {item.discount > 0 ? ` (−KES ${item.discount.toLocaleString()})` : ''}
+                      </p>
+                    </div>
+                    <p className="text-base font-black text-slate-900 dark:text-white tabular-nums shrink-0">
+                      KES {item.effectiveTotal.toLocaleString()}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-4 sm:p-5 bg-slate-50 dark:bg-slate-800/40 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  onClick={() => setShowFlagModal(true)}
+                  className="min-h-[48px] flex-1 px-4 py-3 rounded-2xl border-2 border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 font-bold text-sm flex items-center justify-center gap-2 hover:bg-rose-50 active:scale-98 transition"
+                >
+                  <AlertTriangle className="w-5 h-5" />
+                  <span>{t.quickScanFlagBtn}</span>
+                </button>
+                {activeCart.status !== 'verified' && activeCart.status !== 'completed' ? (
+                  <button
+                    type="button"
+                    onClick={handleVerifyCart}
+                    className="min-h-[48px] flex-[1.5] px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 active:scale-98 transition"
+                  >
+                    <CheckCircle2 className="w-5 h-5" />
+                    <span>{t.quickScanMatchesBtn}</span>
+                  </button>
+                ) : activeCart.status === 'verified' ? (
+                  <button
+                    type="button"
+                    onClick={handleCompleteCheckout}
+                    className="min-h-[48px] flex-[1.5] px-5 py-3 rounded-2xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 text-white font-black text-sm flex items-center justify-center gap-2 active:scale-98 transition"
+                  >
+                    <span>{t.markCompleted}</span>
+                    <ArrowRight className="w-5 h-5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setSummaryCardCart(activeCart)}
+                    className="min-h-[48px] flex-[1.5] px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm flex items-center justify-center gap-2"
+                  >
+                    <ImageIcon className="w-5 h-5" />
+                    <span>{t.summaryCardTitle}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Active Cart Verification Panel (Standard Mode) */}
+          {!quickScanMode && activeCart && (
             <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-md overflow-hidden animate-in fade-in">
               {/* Cart Header Card */}
               <div className="p-5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

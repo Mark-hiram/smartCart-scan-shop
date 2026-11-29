@@ -73,8 +73,8 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            aria-label={t.closeLabel}
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
           >
             <X className="w-5 h-5" />
           </button>
@@ -93,7 +93,7 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
                   <p className="text-[10px] text-emerald-700 dark:text-emerald-400">
                     {isCompleted
                       ? t.summaryCardReadyDesc
-                      : 'Cashier checked your items. Complete payment at the register.'}
+                      : t.cartVerifiedRegisterHint}
                   </p>
                 </div>
               </div>
@@ -102,7 +102,7 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenSummaryCard(cart)}
-                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition active:scale-95"
+                  className="w-full min-h-[44px] py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition active:scale-95"
                 >
                   <ImageIcon className="w-4 h-4" />
                   <span>{t.summaryCardTitle}</span>
@@ -118,7 +118,7 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
                   {t.flaggedWarning}
                 </p>
                 <p className="text-[10px] text-rose-700 dark:text-rose-400">
-                  {cart.mismatchNotes || 'Mismatch reported by cashier.'}
+                  {cart.mismatchNotes || t.mismatchReportedFallback}
                 </p>
               </div>
             </div>
@@ -131,7 +131,7 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
           {/* Large Alphanumeric Short Code */}
           <div className="p-3 bg-slate-50 dark:bg-slate-800/80 rounded-2xl border border-slate-200 dark:border-slate-700 w-full">
             <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-widest">
-              Cart Code
+              {t.cartCodeLabel}
             </span>
             <div className="text-3xl font-black font-mono tracking-widest text-emerald-600 dark:text-emerald-400 mt-0.5 select-all">
               {cart.shortCode}
@@ -161,27 +161,29 @@ export const CartCodeModal: React.FC<CartCodeModalProps> = ({
 
           {/* Critical Notice: NO PAYMENT IN APP */}
           <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40 text-[11px] text-amber-800 dark:text-amber-300 text-center leading-relaxed">
-            <strong>Notice:</strong> {t.checkoutNotice}
+            <strong>{t.noticeLabel}:</strong> {t.checkoutNotice}
           </div>
 
           {/* Manual Refresh / Done */}
           <div className="w-full flex gap-2 pt-1">
             <button
+              type="button"
               onClick={async () => {
                 setIsChecking(true);
                 await onRefreshCart(cart.id);
                 setIsChecking(false);
               }}
-              className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 transition flex items-center justify-center gap-1.5"
+              className="flex-1 min-h-[44px] py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 transition flex items-center justify-center gap-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
-              <span>Check Verification</span>
+              <span>{t.checkVerificationBtn}</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="flex-1 py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 text-white text-xs font-semibold transition"
+              className="flex-1 min-h-[44px] py-2.5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 text-white text-xs font-semibold transition"
             >
-              Done
+              {t.doneLabel}
             </button>
           </div>
         </div>

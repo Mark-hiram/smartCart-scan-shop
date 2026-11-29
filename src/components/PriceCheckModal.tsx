@@ -62,15 +62,17 @@ export const PriceCheckModal: React.FC<PriceCheckModalProps> = ({
 
   const formatPromotionBadge = (promo: Promotion): string => {
     if (promo.type === 'percent_off' && promo.discountPercent) {
-      return `${promo.discountPercent}% OFF`;
+      return `${promo.discountPercent}% ${t.percentOffBadge}`;
     }
     if (promo.type === 'bundle' && promo.bundleQuantity && promo.bundlePrice) {
-      return `${promo.bundleQuantity} for KES ${promo.bundlePrice.toLocaleString()}`;
+      return t.bundleDealFormat
+        .replace('{qty}', String(promo.bundleQuantity))
+        .replace('{price}', promo.bundlePrice.toLocaleString());
     }
     if (promo.type === 'fixed_price' && promo.fixedPrice) {
-      return `Sale KES ${promo.fixedPrice.toLocaleString()}`;
+      return `${t.salePricePrefix} KES ${promo.fixedPrice.toLocaleString()}`;
     }
-    return 'Special Offer';
+    return t.specialOffer;
   };
 
   return (
@@ -96,7 +98,7 @@ export const PriceCheckModal: React.FC<PriceCheckModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label={t.closeLabel}
-            className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
           >
             <X className="w-5 h-5" />
           </button>

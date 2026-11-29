@@ -23,9 +23,14 @@ import {
   AiUsageRecord,
   ScanTelemetryEvent,
   SecurityTelemetryEvent,
+  ProductIssueRecord,
 } from '../types';
 
 const DB_FILE = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.resolve(process.cwd(), 'smartcart_db.json');
+
+export function getDbFilePath(): string {
+  return DB_FILE;
+}
 
 export interface ResetCodeRecord {
   codeHash?: string;
@@ -63,6 +68,7 @@ export interface DatabaseSchema {
   favourites: Record<string, string[]>; // userId -> array of barcodes
   scanEvents: ScanTelemetryEvent[];
   securityEvents: SecurityTelemetryEvent[];
+  productIssues: ProductIssueRecord[];
 }
 
 export function createDefaultLoyaltySettings(): LoyaltySettings {
@@ -177,6 +183,7 @@ export function createInitialDatabase(): DatabaseSchema {
     favourites: {},
     scanEvents: [],
     securityEvents: [],
+    productIssues: [],
   };
 }
 
@@ -267,6 +274,10 @@ export class Database {
         }
         if (!Array.isArray(parsed.securityEvents)) {
           parsed.securityEvents = [];
+          needsSave = true;
+        }
+        if (!Array.isArray(parsed.productIssues)) {
+          parsed.productIssues = [];
           needsSave = true;
         }
         if (!parsed.passwords) parsed.passwords = {};
@@ -376,6 +387,90 @@ export class Database {
   public hasAdmin(): boolean {
     return this.data.users.some((u) => u.role === 'admin');
   }
+
+  public restoreDatabaseData(validated: DatabaseSchema): void {
+    this.saveDirect(validated);
+    this.data = validated;
+  }
+}
+
+export function validateDatabaseBackupPayload(
+  raw: unknown
+): { valid: true; data: DatabaseSchema } | { valid: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, error: 'Backup payload must be a JSON object.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const requiredArrays = [
+    'users',
+    'supermarkets',
+    'branches',
+    'products',
+    'branchProducts',
+    'promotions',
+    'carts',
+    'auditLogs',
+    'announcements',
+    'supportTickets',
+  ];
+  for (const key of requiredArrays) {
+    if (!Array.isArray(obj[key])) {
+      return { valid: false, error: `Invalid or missing array field "${key}" in backup.` };
+    }
+  }
+  if (!obj.passwords || typeof obj.passwords !== 'object' || Array.isArray(obj.passwords)) {
+    return { valid: false, error: 'Invalid or missing "passwords" map in backup.' };
+  }
+
+  const users = obj.users as User[];
+  const admins = users.filter((u) => u && typeof u === 'object' && u.role === 'admin');
+  if (admins.length > 1) {
+    return { valid: false, error: 'Backup violates the single-admin platform rule (multiple admins found).' };
+  }
+
+  const normalized: DatabaseSchema = {
+    users,
+    passwords: obj.passwords as Record<string, { hash: string; salt: string }>,
+    resetCodes:
+      obj.resetCodes && typeof obj.resetCodes === 'object' && !Array.isArray(obj.resetCodes)
+        ? (obj.resetCodes as Record<string, ResetCodeRecord>)
+        : {},
+    aiUsageLogs: Array.isArray(obj.aiUsageLogs) ? (obj.aiUsageLogs as AiUsageRecord[]) : [],
+    supermarkets: obj.supermarkets as Supermarket[],
+    branches: obj.branches as Branch[],
+    products: obj.products as Product[],
+    branchProducts: obj.branchProducts as BranchProduct[],
+    promotions: obj.promotions as Promotion[],
+    carts: obj.carts as Cart[],
+    auditLogs: obj.auditLogs as AuditLog[],
+    announcements: obj.announcements as Announcement[],
+    supportTickets: obj.supportTickets as SupportTicket[],
+    shoppingLists: Array.isArray(obj.shoppingLists) ? (obj.shoppingLists as ShoppingList[]) : [],
+    loyaltyTransactions: Array.isArray(obj.loyaltyTransactions) ? (obj.loyaltyTransactions as LoyaltyTransaction[]) : [],
+    loyaltySettings:
+      obj.loyaltySettings && typeof obj.loyaltySettings === 'object' && !Array.isArray(obj.loyaltySettings)
+        ? (obj.loyaltySettings as LoyaltySettings)
+        : createDefaultLoyaltySettings(),
+    loyaltyLedger: Array.isArray(obj.loyaltyLedger) ? (obj.loyaltyLedger as LoyaltyLedgerEntry[]) : [],
+    loyaltyBalances:
+      obj.loyaltyBalances && typeof obj.loyaltyBalances === 'object' && !Array.isArray(obj.loyaltyBalances)
+        ? (obj.loyaltyBalances as Record<string, number>)
+        : {},
+    rewards:
+      Array.isArray(obj.rewards) && obj.rewards.length > 0
+        ? (obj.rewards as RewardItem[])
+        : createSeedRewards(),
+    rewardRedemptions: Array.isArray(obj.rewardRedemptions) ? (obj.rewardRedemptions as RewardRedemptionOrder[]) : [],
+    favourites:
+      obj.favourites && typeof obj.favourites === 'object' && !Array.isArray(obj.favourites)
+        ? (obj.favourites as Record<string, string[]>)
+        : {},
+    scanEvents: Array.isArray(obj.scanEvents) ? (obj.scanEvents as ScanTelemetryEvent[]) : [],
+    securityEvents: Array.isArray(obj.securityEvents) ? (obj.securityEvents as SecurityTelemetryEvent[]) : [],
+    productIssues: Array.isArray(obj.productIssues) ? (obj.productIssues as ProductIssueRecord[]) : [],
+  };
+
+  return { valid: true, data: normalized };
 }
 
 const MAX_TELEMETRY_EVENTS = 20000;
