@@ -113,6 +113,60 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // Track server uptime and 5xx errors in the past 24h (health telemetry, zero secrets)
 const SERVER_STARTED_AT = Date.now();
 const serverErrorTimestamps: number[] = [];
+
+function recordServerErrorTimestamp() {
+  const now = Date.now();
+  serverErrorTimestamps.push(now);
+  const cutoff = now - 24 * 60 * 60 * 1000;
+  while (serverErrorTimestamps.length > 0 && serverErrorTimestamps[0] < cutoff) {
+    serverErrorTimestamps.shift();
+  }
+}
+
+function sanitizeErrorForLog(err: unknown): string {
+  const rawMsg =
+    err instanceof Error
+      ? `${err.name}: ${err.message}`
+      : typeof err === 'string'
+        ? err
+        : 'Non-error rejection or exception';
+
+  let safe = rawMsg
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\bSc![A-Za-z0-9]{8,}\b/g, '[redacted]');
+
+  const secretEnvVars = [
+    process.env.ADMIN_SETUP_KEY,
+    process.env.ADMIN_PASSWORD,
+    process.env.GEMINI_API_KEY,
+    process.env.SMTP_PASS,
+    process.env.RESEND_API_KEY,
+  ];
+  for (const secret of secretEnvVars) {
+    if (secret && secret.length >= 4 && safe.includes(secret)) {
+      safe = safe.split(secret).join('[redacted]');
+    }
+  }
+  return safe;
+}
+
+if (!(globalThis as any).__smartcartProcessSafetyHandlersRegistered) {
+  (globalThis as any).__smartcartProcessSafetyHandlersRegistered = true;
+
+  process.on('unhandledRejection', (reason) => {
+    recordServerErrorTimestamp();
+    console.error('[Process] Unhandled promise rejection (kept running):', sanitizeErrorForLog(reason));
+  });
+
+  process.on('uncaughtException', (err: any) => {
+    recordServerErrorTimestamp();
+    console.error('[Process] Uncaught exception:', sanitizeErrorForLog(err));
+    if (err?.syscall === 'listen' && (err?.code === 'EADDRINUSE' || err?.code === 'EACCES')) {
+      process.exit(1);
+    }
+  });
+}
+
 let cachedPackageVersion = '1.0.0';
 try {
   const pkgPath = path.resolve(process.cwd(), 'package.json');
@@ -7028,18 +7082,16 @@ app.get('/api/admin/feedback/export', requireAuth, requireRole(['admin']), (req,
 app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) => {
   const data = db.getRaw();
   const dbPath = getDbFilePath();
+  const dbStorage = db.getStorageStatus();
   let dbSizeBytes = 0;
-  let isDbWritable = false;
   let freeDiskBytes: number | null = null;
 
   try {
     if (fs.existsSync(dbPath)) {
       dbSizeBytes = fs.statSync(dbPath).size;
     }
-    fs.accessSync(path.dirname(dbPath), fs.constants.W_OK);
-    isDbWritable = true;
   } catch {
-    isDbWritable = false;
+    dbSizeBytes = 0;
   }
 
   try {
@@ -7055,12 +7107,17 @@ app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) =>
 
   const normalizedPath = dbPath.replace(/\\/g, '/');
   const isTempDir = normalizedPath.startsWith('/tmp/') || normalizedPath.startsWith('/var/tmp/');
-  const isPersistentStorageLikely = isDbWritable && !isTempDir;
-  const storageWarning = !isDbWritable
-    ? 'Database directory is not writable.'
-    : isTempDir
-      ? 'Database is stored in a temporary directory; mount a persistent disk volume for production.'
-      : null;
+  const isDbWritable = dbStorage.isDbWritable;
+  const inMemoryOnly = dbStorage.inMemoryOnly;
+  const isPersistentStorageLikely = isDbWritable && !inMemoryOnly && !isTempDir;
+  const storageStatusLabel = isPersistentStorageLikely ? 'Persistent storage' : 'Storage not persistent';
+  const storageWarning =
+    !isDbWritable || inMemoryOnly
+      ? dbStorage.storageWarning ||
+        'Storage not persistent: DB_PATH is not writable. Running with an in-memory database; attach a persistent disk or change DB_PATH.'
+      : isTempDir
+        ? 'Storage not persistent: Database is stored in a temporary directory; mount a persistent disk volume for production.'
+        : null;
 
   const now = Date.now();
   const cutoff24h = now - 24 * 60 * 60 * 1000;
@@ -7082,11 +7139,14 @@ app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) =>
     dbSizeBytes,
     freeDiskBytes,
     isDbWritable,
+    inMemoryOnly,
     isPersistentStorageLikely,
+    storageStatusLabel,
     storageWarning,
     lastBackupAt: backupTelemetry.lastBackupAt,
     lastBackupStatus: backupTelemetry.lastBackupStatus,
-    lastBackupMessage: backupTelemetry.lastBackupMessage,
+    backupsEnabled: backupTelemetry.backupsEnabled,
+    lastBackupMessage: backupTelemetry.lastBackupMessage || null,
     backupCount: backupsList.length,
     backupKeepCount: getBackupKeepCount(),
     backupIntervalHours: getBackupIntervalHours(),
@@ -7113,6 +7173,14 @@ app.post('/api/admin/backups', requireAuth, requireRole(['admin']), (req, res) =
   const adminUser = (req as any).user as User;
   try {
     const metadata = createBackup('manual');
+    if (!metadata) {
+      const tel = getBackupTelemetry();
+      return res.status(tel.lastBackupStatus === 'disabled' ? 503 : 500).json({
+        error: tel.lastBackupMessage || 'Backups are disabled because backup storage is not writable.',
+        status: tel.lastBackupStatus,
+        backups: listBackups(),
+      });
+    }
     logAudit(
       adminUser,
       'ADMIN_BACKUP_CREATED',
@@ -7186,13 +7254,12 @@ app.post('/api/admin/backups/restore', requireAuth, requireRole(['admin']), (req
     return res.status(400).json({ error: 'error' in validation ? validation.error : 'Invalid backup format.' });
   }
 
-  // Save a safety pre-restore backup before replacing live database state
-  let preRestoreMeta = null;
-  try {
-    preRestoreMeta = createBackup('pre-restore');
-  } catch (err: any) {
+  // Save a safety pre-restore backup before replacing live database state (skip gracefully if backups disabled)
+  const preRestoreMeta = createBackup('pre-restore');
+  const backupTel = getBackupTelemetry();
+  if (!preRestoreMeta && backupTel.lastBackupStatus !== 'disabled') {
     return res.status(500).json({
-      error: `Unable to save safety pre-restore backup before restoring: ${err?.message || 'unknown error'}`,
+      error: `Unable to save safety pre-restore backup before restoring: ${backupTel.lastBackupMessage || 'unknown error'}`,
     });
   }
 
@@ -7203,7 +7270,7 @@ app.post('/api/admin/backups/restore', requireAuth, requireRole(['admin']), (req
     'ADMIN_BACKUP_RESTORED',
     'security',
     adminUser.id,
-    `Admin ${adminUser.name} restored database from backup (pre-restore snapshot: ${preRestoreMeta.filename}). All active sessions cleared.`
+    `Admin ${adminUser.name} restored database from backup (pre-restore snapshot: ${preRestoreMeta ? preRestoreMeta.filename : 'disabled - non-writable storage'}). All active sessions cleared.`
   );
   db.save();
 

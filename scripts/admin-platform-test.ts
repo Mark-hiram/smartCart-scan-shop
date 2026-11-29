@@ -335,7 +335,116 @@ async function runTests() {
     });
   } finally {
     killProc(serverProc);
+    serverProc = null;
+  }
+
+  // PART 2: Non-writable DB_PATH & Backups Disabled Resilience Tests
+  const roDir = path.join(TMP_DIR, 'readonly_storage');
+  const roDbPath = path.join(roDir, 'smartcart_readonly_db.json');
+  const RO_PORT = TEST_PORT + 1;
+  const RO_BASE_URL = `http://127.0.0.1:${RO_PORT}`;
+  const RO_ADMIN_SETUP_KEY = `RoAdminKey_${crypto.randomBytes(12).toString('hex')}`;
+  let roProc: ChildProcess | null = null;
+  let roLogs = '';
+
+  const roApi = async (
+    pathname: string,
+    options: Omit<RequestInit, 'headers'> & { token?: string; headers?: Record<string, string> } = {}
+  ) => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    };
+    if (options.token) headers['Authorization'] = `Bearer ${options.token}`;
+    const res = await fetch(`${RO_BASE_URL}${pathname}`, { ...options, headers });
+    const rawText = await res.text();
+    let data: any = rawText;
     try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      // non-json
+    }
+    return { status: res.status, data, rawText };
+  };
+
+  try {
+    fs.mkdirSync(roDir, { recursive: true });
+    fs.chmodSync(roDir, 0o555);
+
+    console.log(`\n[admin-platform-test] Starting read-only DB_PATH test server on port ${RO_PORT}...`);
+    roProc = spawn('npx', ['tsx', 'server.ts'], {
+      cwd: process.cwd(),
+      detached: true,
+      env: {
+        ...process.env,
+        PORT: String(RO_PORT),
+        DB_PATH: roDbPath,
+        ADMIN_SETUP_KEY: RO_ADMIN_SETUP_KEY,
+        DEMO_MODE: 'false',
+        TRUST_PROXY: 'true',
+        NODE_ENV: 'production',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    roProc.stdout?.on('data', (chunk) => { roLogs += chunk.toString(); });
+    roProc.stderr?.on('data', (chunk) => { roLogs += chunk.toString(); });
+
+    await waitForServer(RO_BASE_URL);
+
+    await check('4. Server starts and /healthz returns ok when DB_PATH is in a non-writable folder', async () => {
+      const hz = await roApi('/healthz');
+      assert.equal(hz.status, 200);
+      assert.equal(hz.data?.ok, true);
+      assert.ok(roLogs.includes('Storage not persistent'));
+      assert.ok(roLogs.includes('Backups disabled:'));
+    });
+
+    const roAdminEmail = 'admin-ro@smartcart.local';
+    const roSetup = await roApi('/api/admin/setup', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.21' },
+      body: JSON.stringify({ email: roAdminEmail, name: 'RO Admin', setupKey: RO_ADMIN_SETUP_KEY }),
+    });
+    assert.equal(roSetup.status, 200);
+    const roLogin = await roApi('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier: roAdminEmail, password: roSetup.data.tempPassword, portal: 'admin' }),
+    });
+    const roAdminToken = roLogin.data.token;
+    const roAdminPass = makeSecret('RoAdmin');
+    await roApi('/api/admin/change-first-password', {
+      method: 'POST',
+      token: roAdminToken,
+      body: JSON.stringify({ currentPassword: roSetup.data.tempPassword, newPassword: roAdminPass }),
+    });
+
+    await check('5. Backups report "disabled" without crashing when backup directory is non-writable', async () => {
+      const listRes = await roApi('/api/admin/backups', { token: roAdminToken });
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.data.telemetry?.lastBackupStatus, 'disabled');
+      assert.equal(listRes.data.telemetry?.backupsEnabled, false);
+
+      const createRes = await roApi('/api/admin/backups', { method: 'POST', token: roAdminToken });
+      assert.equal(createRes.status, 503);
+      assert.equal(createRes.data.status, 'disabled');
+      assert.ok(String(createRes.data.error || '').includes('Backups disabled'));
+    });
+
+    await check('6. Admin health endpoint reports "Storage not persistent" warning for non-writable DB_PATH', async () => {
+      const health = await roApi('/api/admin/health', { token: roAdminToken });
+      assert.equal(health.status, 200);
+      assert.equal(health.data.isDbWritable, false);
+      assert.equal(health.data.inMemoryOnly, true);
+      assert.equal(health.data.isPersistentStorageLikely, false);
+      assert.equal(health.data.storageStatusLabel, 'Storage not persistent');
+      assert.ok(String(health.data.storageWarning || '').includes('Storage not persistent'));
+      assert.equal(health.data.lastBackupStatus, 'disabled');
+      assert.equal(health.data.backupsEnabled, false);
+    });
+  } finally {
+    killProc(roProc);
+    try {
+      if (fs.existsSync(roDir)) fs.chmodSync(roDir, 0o755);
       fs.rmSync(TMP_DIR, { recursive: true, force: true });
     } catch {
       // ignore cleanup

@@ -207,11 +207,64 @@ const LEGACY_DEMO_ANNOUNCEMENT_IDS = new Set(['anc_1', 'anc_2']);
 const LEGACY_DEMO_TICKET_IDS = new Set(['tkt_1', 'tkt_2', 'tkt_3']);
 const LEGACY_DEMO_LOG_IDS = new Set(['log_1', 'log_2', 'log_3']);
 
+function findNearestExistingDir(startPath: string): string | null {
+  let current = path.resolve(startPath);
+  while (true) {
+    if (fs.existsSync(current)) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+function isPathWritableSafe(targetDir: string, targetFile?: string): boolean {
+  try {
+    const checkDir = fs.existsSync(targetDir) ? targetDir : findNearestExistingDir(targetDir);
+    if (!checkDir) return false;
+    const dirStat = fs.statSync(checkDir);
+    if (!dirStat.isDirectory() || (dirStat.mode & 0o222) === 0) {
+      return false;
+    }
+    fs.accessSync(checkDir, fs.constants.W_OK);
+    if (targetFile && fs.existsSync(targetFile)) {
+      const fileStat = fs.statSync(targetFile);
+      if ((fileStat.mode & 0o222) === 0) {
+        return false;
+      }
+      fs.accessSync(targetFile, fs.constants.W_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class Database {
   private data: DatabaseSchema;
+  private storageWritable = true;
+  private inMemoryOnly = false;
+  private storageWarningLogged = false;
+  private storageWarningMessage: string | null = null;
 
   constructor() {
     this.data = this.load();
+  }
+
+  private markStorageNotWritable(phase: 'load' | 'save' | 'restore', err?: unknown): void {
+    this.storageWritable = false;
+    this.inMemoryOnly = true;
+    this.storageWarningMessage = `Storage not persistent: DB_PATH (${DB_FILE}) is not writable. Running with an in-memory database; attach a persistent disk or change DB_PATH.`;
+    if (!this.storageWarningLogged) {
+      this.storageWarningLogged = true;
+      const reason = err instanceof Error ? ` (${err.message})` : '';
+      console.warn(
+        `[Database] Storage not persistent during ${phase}: ${DB_FILE} is not writable${reason}. Running with an in-memory database; changes will not persist across restarts.`
+      );
+    }
   }
 
   private load(): DatabaseSchema {
@@ -345,39 +398,78 @@ export class Database {
           needsSave = true;
         }
 
-        if (needsSave) {
+        if (!isPathWritableSafe(dir, DB_FILE)) {
+          this.markStorageNotWritable('load');
+        } else if (needsSave) {
           this.saveDirect(parsed);
         }
         return parsed;
       }
     } catch (e) {
-      console.warn('Failed to load DB file, initializing fresh DB:', e);
+      this.markStorageNotWritable('load', e);
+      return createInitialDatabase();
     }
+
     const fresh = createInitialDatabase();
-    this.saveDirect(fresh);
+    if (!isPathWritableSafe(path.dirname(DB_FILE), DB_FILE)) {
+      this.markStorageNotWritable('load');
+    } else {
+      this.saveDirect(fresh);
+    }
     return fresh;
   }
 
-  private saveDirect(data: DatabaseSchema) {
+  private saveDirect(data: DatabaseSchema, phase: 'load' | 'save' | 'restore' = 'save') {
+    const dir = path.dirname(DB_FILE);
+    const tempFile = `${DB_FILE}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     try {
-      const dir = path.dirname(DB_FILE);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      const tempFile = `${DB_FILE}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      if (!isPathWritableSafe(dir, DB_FILE)) {
+        this.markStorageNotWritable(phase);
+        return;
+      }
       fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf-8');
       fs.renameSync(tempFile, DB_FILE);
+      this.storageWritable = true;
+      this.inMemoryOnly = false;
+      this.storageWarningMessage = null;
     } catch (e) {
-      console.error('Failed to save DB file atomically:', e);
+      try {
+        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+      } catch {
+        // Ignore cleanup failure
+      }
+      this.markStorageNotWritable(phase, e);
     }
   }
 
   public save() {
-    this.saveDirect(this.data);
+    this.saveDirect(this.data, 'save');
   }
 
   public getRaw(): DatabaseSchema {
     return this.data;
+  }
+
+  public getStorageStatus(): {
+    isDbWritable: boolean;
+    inMemoryOnly: boolean;
+    storageWarning: string | null;
+  } {
+    const dir = path.dirname(DB_FILE);
+    const currentlyWritable = fs.existsSync(dir) && isPathWritableSafe(dir, DB_FILE);
+    const isDbWritable = this.storageWritable && !this.inMemoryOnly && currentlyWritable;
+    const storageWarning = isDbWritable
+      ? null
+      : this.storageWarningMessage ||
+        `Storage not persistent: DB_PATH (${DB_FILE}) is not writable. Running with an in-memory database; attach a persistent disk or change DB_PATH.`;
+    return {
+      isDbWritable,
+      inMemoryOnly: this.inMemoryOnly || !isDbWritable,
+      storageWarning,
+    };
   }
 
   public getAdmin(): User | null {
@@ -389,8 +481,8 @@ export class Database {
   }
 
   public restoreDatabaseData(validated: DatabaseSchema): void {
-    this.saveDirect(validated);
     this.data = validated;
+    this.saveDirect(validated, 'restore');
   }
 }
 

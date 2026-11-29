@@ -320,6 +320,13 @@ export const AdminView: React.FC = () => {
         const d = await anRes.json();
         if (Array.isArray(d?.activityOverTime)) setOverviewActivity(d.activityOverTime);
       }
+
+      fetch('/api/admin/health', { headers: { Authorization: `Bearer ${token}` } })
+        .then((hRes) => (hRes.ok ? hRes.json() : null))
+        .then((hData) => {
+          if (hData) setHealthReport(hData);
+        })
+        .catch(() => {});
     } catch (e) {
       console.error(e);
     }
@@ -1110,6 +1117,41 @@ export const AdminView: React.FC = () => {
           <span>Admin Credentials</span>
         </button>
       </div>
+
+      {/* Global Admin Storage Warning Banner when DB_PATH is non-writable or temporary */}
+      {healthReport &&
+        (healthReport.storageWarning ||
+          !healthReport.isPersistentStorageLikely ||
+          !healthReport.isDbWritable ||
+          healthReport.inMemoryOnly) && (
+          <div
+            role="alert"
+            className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">
+                  {healthReport.storageStatusLabel || t.storageWarningTitle}
+                  {healthReport.lastBackupStatus === 'disabled' ? ' · Backups disabled' : ''}
+                </p>
+                <p className="mt-0.5 text-amber-900 dark:text-amber-200">
+                  {healthReport.storageWarning ||
+                    'Storage not persistent: Running without writable persistent disk storage.'}
+                </p>
+              </div>
+            </div>
+            {activeTab !== 'health' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('health')}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 transition"
+              >
+                {t.adminTabHealth}
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Admin Navigation Tabs + Unified Date Range Filter Dropdown */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -2934,12 +2976,14 @@ export const AdminView: React.FC = () => {
 
           {healthReport && (
             <>
-              {(healthReport.storageWarning || !healthReport.isPersistentStorageLikely) && (
+              {(healthReport.storageWarning || !healthReport.isPersistentStorageLikely || !healthReport.isDbWritable) && (
                 <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div>
-                    <p className="font-bold">{t.storageWarningTitle}</p>
-                    <p className="mt-0.5">{healthReport.storageWarning}</p>
+                    <p className="font-bold">{healthReport.storageStatusLabel || t.storageWarningTitle}</p>
+                    <p className="mt-0.5">
+                      {healthReport.storageWarning || 'Storage not persistent: Attach a persistent disk or change DB_PATH.'}
+                    </p>
                   </div>
                 </div>
               )}
@@ -2968,14 +3012,18 @@ export const AdminView: React.FC = () => {
                         ? `${(healthReport.freeDiskBytes / (1024 * 1024)).toFixed(0)} MB`
                         : '—'}
                     </span>{' '}
-                    · {healthReport.isDbWritable ? 'Writable' : 'Read-only'}
+                    · {healthReport.storageStatusLabel || (healthReport.isPersistentStorageLikely ? 'Persistent storage' : 'Storage not persistent')} ({healthReport.isDbWritable ? 'Writable' : 'In-memory'})
                   </p>
                 </div>
 
                 <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
                   <span className="text-xs text-slate-500">{t.lastBackupLabel}</span>
                   <p className="text-sm font-black text-slate-900 dark:text-white">
-                    {healthReport.lastBackupAt ? new Date(healthReport.lastBackupAt).toLocaleString() : 'Never'}
+                    {healthReport.lastBackupStatus === 'disabled'
+                      ? 'Disabled'
+                      : healthReport.lastBackupAt
+                        ? new Date(healthReport.lastBackupAt).toLocaleString()
+                        : 'Never'}
                   </p>
                   <p className="text-[11px] text-slate-400">
                     Status: <strong className="uppercase">{healthReport.lastBackupStatus}</strong> · Stored:{' '}

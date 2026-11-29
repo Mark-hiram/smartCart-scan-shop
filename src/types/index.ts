@@ -1014,10 +1014,13 @@ export interface SystemHealthReport {
   dbSizeBytes: number;
   freeDiskBytes: number | null;
   isDbWritable: boolean;
+  inMemoryOnly?: boolean;
   isPersistentStorageLikely: boolean;
+  storageStatusLabel?: string;
   storageWarning: string | null;
   lastBackupAt: string | null;
-  lastBackupStatus: 'success' | 'failed' | 'never';
+  lastBackupStatus: 'ok' | 'success' | 'failed' | 'disabled' | 'never';
+  backupsEnabled?: boolean;
   lastBackupMessage: string | null;
   backupCount: number;
   backupKeepCount: number;
