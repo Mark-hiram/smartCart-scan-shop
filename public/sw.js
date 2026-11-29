@@ -1,5 +1,5 @@
 // Smart Cart Service Worker — Offline & Flaky-Network Caching for Critical Assets, Images, and Fonts
-const CACHE_VERSION = 'v11';
+const CACHE_VERSION = 'v12';
 const STATIC_CACHE = `smartcart-static-${CACHE_VERSION}`;
 const FONTS_CACHE = `smartcart-fonts-${CACHE_VERSION}`;
 const IMAGES_CACHE = `smartcart-images-${CACHE_VERSION}`;
@@ -21,6 +21,8 @@ const CORE_ASSETS = [
   '/',
   '/login',
   '/about',
+  '/privacy',
+  '/terms',
   '/index.html',
   '/offline.html',
   '/manifest.json',

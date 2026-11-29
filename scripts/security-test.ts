@@ -229,6 +229,8 @@ async function runTests() {
           email: shopperAEmail,
           phone: '+254700000001',
           password: shopperAPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regA.status, 200);
@@ -243,6 +245,8 @@ async function runTests() {
           email: shopperBEmail,
           phone: '+254700000002',
           password: shopperBPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regB.status, 200);
@@ -315,6 +319,8 @@ async function runTests() {
           firstBranchName: 'Alpha Branch X',
           ownerName: 'Owner Alpha',
           password: ownerAPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(applyA.status, 200);
@@ -332,6 +338,8 @@ async function runTests() {
           firstBranchName: 'Beta Branch Z',
           ownerName: 'Owner Beta',
           password: ownerBPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(applyB.status, 200);
@@ -978,6 +986,8 @@ async function runTests() {
             email: 'expiry@example.com',
             phone: '+254788111222',
             password: makeTestSecret('Exp'),
+            acceptedTerms: true,
+            acceptedPrivacy: true,
           }),
         });
         assert.equal(regExp.status, 200);
@@ -1177,6 +1187,8 @@ async function runTests() {
           firstBranchName: 'Gamma Central',
           ownerName: 'Owner Gamma',
           password: ownerCPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(applyC.status, 200);
@@ -1193,6 +1205,8 @@ async function runTests() {
           email: shopperCEmail,
           phone: '+254700000003',
           password: shopperCPass,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regC.status, 200);
@@ -1360,6 +1374,8 @@ async function runTests() {
           email: 'loyalty-tester@example.com',
           phone: '+254700000019',
           password: makeTestSecret('LoyTest'),
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regLoy.status, 200);
@@ -1502,6 +1518,8 @@ async function runTests() {
           email: 'cap-tester@example.com',
           phone: '+254700000020',
           password: makeTestSecret('CapTest'),
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regCap.status, 200);
@@ -1654,6 +1672,8 @@ async function runTests() {
           email: 'double-spend@example.com',
           phone: '+254700000021',
           password: makeTestSecret('DblSpend'),
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regDbl.status, 200);
@@ -1762,6 +1782,8 @@ async function runTests() {
           email: 'limit-shopper@example.com',
           phone: '+254700000022',
           password: makeTestSecret('LimShop'),
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(regLim.status, 200);

@@ -69,6 +69,12 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
+
+  const navigateLegal = (path: '/privacy' | '/terms') => {
+    window.history.pushState({}, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
 
   // Portal metadata styling
   const portalMeta = {
@@ -120,6 +126,10 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (!acceptedLegal) {
+      setErrorMsg(t.acceptLegalRequiredError);
+      return;
+    }
     setIsSubmitting(true);
     try {
       const res = await fetch('/api/supermarket/apply', {
@@ -136,12 +146,15 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
           password: ownerPassword,
           ownerName: applicantName,
           language,
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       const data = await res.json();
       setIsSubmitting(false);
       if (res.ok) {
         setSuccessMsg(data.message || 'Application submitted. The Smart Cart team will review your application. Once approved, you will be able to sign in.');
+        setAcceptedLegal(false);
         setMode('login');
       } else {
         setErrorMsg(data.error || 'Failed to submit application.');
@@ -155,8 +168,15 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    if (!acceptedLegal) {
+      setErrorMsg(t.acceptLegalRequiredError);
+      return;
+    }
     setIsSubmitting(true);
-    const res = await register(name, email, phone, password);
+    const res = await register(name, email, phone, password, {
+      acceptedTerms: true,
+      acceptedPrivacy: true,
+    });
     setIsSubmitting(false);
 
     if (!res.success) {
@@ -498,6 +518,43 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                 />
               </div>
 
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={acceptedLegal}
+                  onChange={(e) => setAcceptedLegal(e.target.checked)}
+                  required
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                />
+                <span className="leading-relaxed">
+                  {t.acceptLegalCheckboxBefore}{' '}
+                  <a
+                    href="/terms"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      navigateLegal('/terms');
+                    }}
+                    className="font-bold text-emerald-700 dark:text-emerald-400 underline"
+                  >
+                    {t.termsOfUseLink}
+                  </a>{' '}
+                  {t.acceptLegalAndWord}{' '}
+                  <a
+                    href="/privacy"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      navigateLegal('/privacy');
+                    }}
+                    className="font-bold text-emerald-700 dark:text-emerald-400 underline"
+                  >
+                    {t.privacyNoticeLink}
+                  </a>
+                  .
+                </span>
+              </label>
+
               <button
                 type="submit"
                 disabled={isSubmitting}
@@ -759,6 +816,43 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                     className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
                   />
                 </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acceptedLegal}
+                    onChange={(e) => setAcceptedLegal(e.target.checked)}
+                    required
+                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                  />
+                  <span className="leading-relaxed">
+                    {t.acceptLegalCheckboxBefore}{' '}
+                    <a
+                      href="/terms"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        navigateLegal('/terms');
+                      }}
+                      className="font-bold text-indigo-700 dark:text-indigo-400 underline"
+                    >
+                      {t.termsOfUseLink}
+                    </a>{' '}
+                    {t.acceptLegalAndWord}{' '}
+                    <a
+                      href="/privacy"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        navigateLegal('/privacy');
+                      }}
+                      className="font-bold text-indigo-700 dark:text-indigo-400 underline"
+                    >
+                      {t.privacyNoticeLink}
+                    </a>
+                    .
+                  </span>
+                </label>
 
                 <button
                   type="submit"

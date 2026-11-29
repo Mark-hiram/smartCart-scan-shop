@@ -141,6 +141,8 @@ async function runTests() {
         firstBranchName: 'Savannah Westlands',
         ownerName: 'Owner SecretName',
         password: ownerPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyActive.status, 200);
@@ -158,6 +160,8 @@ async function runTests() {
         firstBranchName: 'Horizon Main',
         ownerName: 'Pending Owner',
         password: makeTestSecret('PendAn'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyPending.status, 200);
@@ -225,6 +229,8 @@ async function runTests() {
         email: shopperAEmail,
         phone: shopperAPhone,
         password: shopperAPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regA.status, 200);
@@ -241,6 +247,8 @@ async function runTests() {
         email: shopperBEmail,
         phone: shopperBPhone,
         password: makeTestSecret('BobAn'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regB.status, 200);

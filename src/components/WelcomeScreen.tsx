@@ -20,12 +20,16 @@ interface WelcomeScreenProps {
   onGetStarted: () => void;
   onSelectOwnerPortal: () => void;
   onSelectStaffPortal: () => void;
+  onOpenPrivacy?: () => void;
+  onOpenTerms?: () => void;
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onGetStarted,
   onSelectOwnerPortal,
   onSelectStaffPortal,
+  onOpenPrivacy,
+  onOpenTerms,
 }) => {
   const { t } = useTranslation();
   const [showWorkplaceChoices, setShowWorkplaceChoices] = useState(false);
@@ -180,11 +184,42 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             )}
           </div>
 
-          {/* Discreet No-Payment Note & Copyright Badge (never any admin link) */}
+          {/* Discreet No-Payment Note, Legal Links & Copyright Badge (never any admin link) */}
           <div className="pt-3 border-t border-white/12 flex flex-col items-center gap-1.5 text-slate-200">
             <p className="text-[11px] text-slate-300 text-center">
               {t.noPaymentFooterNote}
             </p>
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px]">
+              <a
+                href="/privacy"
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (onOpenPrivacy) onOpenPrivacy();
+                  else {
+                    window.history.pushState({}, '', '/privacy');
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                  }
+                }}
+                className="font-semibold text-emerald-300 hover:text-white underline underline-offset-2"
+              >
+                {t.privacyNoticeLink}
+              </a>
+              <span aria-hidden="true" className="text-white/30">·</span>
+              <a
+                href="/terms"
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (onOpenTerms) onOpenTerms();
+                  else {
+                    window.history.pushState({}, '', '/terms');
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                  }
+                }}
+                className="font-semibold text-emerald-300 hover:text-white underline underline-offset-2"
+              >
+                {t.termsOfUseLink}
+              </a>
+            </div>
             <CopyrightBadge />
           </div>
         </div>

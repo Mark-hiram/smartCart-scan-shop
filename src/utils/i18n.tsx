@@ -614,6 +614,38 @@ export const translations = {
     addToListBtn: 'Add to list',
     addedToListNotice: 'Added to your shopping list:',
     closeLabel: 'Close',
+
+    // Owner Analytics
+    ownerTabAnalytics: 'Analytics',
+    ownerAnalyticsTitle: 'Store Chain Analytics',
+    ownerAnalyticsSubtitle: 'Aggregated cart, branch, scan, and loyalty trends for your supermarket only. Values show shopper cart totals — Smart Cart does not process payments.',
+
+    // Privacy Notice, Terms of Use & Shopper Data Rights
+    privacyNoticeLink: 'Privacy Notice',
+    termsOfUseLink: 'Terms of Use',
+    legalLastUpdatedLabel: 'Last updated',
+    legalVersionLabel: 'Version',
+    legalDraftReviewNote: 'Notice: Legal text pending final review by a qualified Kenyan lawyer prior to public launch.',
+    acceptLegalCheckboxBefore: 'I have read and accept the',
+    acceptLegalAndWord: 'and',
+    acceptLegalRequiredError: 'Please accept the Terms of Use and Privacy Notice to continue.',
+    accountPrivacyBtn: 'Account & Privacy',
+    accountPrivacyTitle: 'My Account & Privacy (KDPA 2019)',
+    accountPrivacyDesc: 'Download a copy of your Smart Cart data or permanently delete your account under the Kenya Data Protection Act, 2019.',
+    downloadMyDataBtn: 'Download my data (JSON)',
+    downloadingDataBtn: 'Preparing download...',
+    deleteAccountSectionTitle: 'Delete my account',
+    deleteAccountWarning: 'This permanently removes your name, email, phone, saved lists, and login credentials, ends all active sessions, and anonymises past store receipts. Deleted accounts cannot sign in again.',
+    deleteAccountPasswordLabel: 'Confirm with your current password',
+    deleteAccountTriggerBtn: 'Delete my account',
+    deleteAccountConfirmBtn: 'Confirm permanent deletion',
+    deleteAccountCancelBtn: 'Keep my account',
+
+    // Recent Scans
+    recentScansTitle: 'Recent Scans',
+    recentScansSubtitle: 'Last 5 scanned items at this branch for quick re-add or price check',
+    recentScansClear: 'Clear',
+    reAddBtn: 'Add to cart',
   },
   sw: {
     // App
@@ -1225,6 +1257,38 @@ export const translations = {
     addToListBtn: 'Weka kwenye orodha',
     addedToListNotice: 'Imeongezwa kwenye orodha yako:',
     closeLabel: 'Funga',
+
+    // Owner Analytics (Swahili)
+    ownerTabAnalytics: 'Takwimu',
+    ownerAnalyticsTitle: 'Takwimu za Duka Lako',
+    ownerAnalyticsSubtitle: 'Muhtasari wa jumla wa matoroli, matawi, uchanganuzi na pointi kwa duka lako pekee. Jumla zinaonyesha thamani ya matoroli — Smart Cart haipokei malipo.',
+
+    // Privacy Notice, Terms of Use & Shopper Data Rights (Swahili)
+    privacyNoticeLink: 'Ilani ya Faragha',
+    termsOfUseLink: 'Masharti ya Matumizi',
+    legalLastUpdatedLabel: 'Ilisasishwa mwisho',
+    legalVersionLabel: 'Toleo',
+    legalDraftReviewNote: 'Taarifa: Maandishi haya ya kisheria yanasubiri uhakiki wa wakili aliyehitimu nchini Kenya kabla ya uzinduzi rasmi.',
+    acceptLegalCheckboxBefore: 'Nimesoma na kukubali',
+    acceptLegalAndWord: 'na',
+    acceptLegalRequiredError: 'Tafadhali kubali Masharti ya Matumizi na Ilani ya Faragha ili kuendelea.',
+    accountPrivacyBtn: 'Akaunti na Faragha',
+    accountPrivacyTitle: 'Akaunti Yangu na Faragha (KDPA 2019)',
+    accountPrivacyDesc: 'Pakua nakala ya data yako ya Smart Cart au futa akaunti yako kabisa chini ya Sheria ya Ulinzi wa Data ya Kenya, 2019.',
+    downloadMyDataBtn: 'Pakua data yangu (JSON)',
+    downloadingDataBtn: 'Inaandaa faili...',
+    deleteAccountSectionTitle: 'Futa akaunti yangu',
+    deleteAccountWarning: 'Hatua hii huondoa kabisa jina lako, barua pepe, nambari ya simu, orodha na nywila, hufunga vikao vyote vya kuingia, na kuficha utambulisho kwenye risiti za zamani. Akaunti iliyofutwa haiwezi kuingia tena.',
+    deleteAccountPasswordLabel: 'Thibitisha kwa nenosiri lako la sasa',
+    deleteAccountTriggerBtn: 'Futa akaunti yangu',
+    deleteAccountConfirmBtn: 'Thibitisha kufuta kabisa',
+    deleteAccountCancelBtn: 'Baki na akaunti yangu',
+
+    // Recent Scans (Swahili)
+    recentScansTitle: 'Bidhaa Zilizochanganuliwa Hivi Karibuni',
+    recentScansSubtitle: 'Bidhaa 5 za mwisho zilizochanganuliwa tawi hili kwa kuongeza haraka au kuangalia bei',
+    recentScansClear: 'Futa',
+    reAddBtn: 'Weka kwenye toroli',
   },
 };
 

@@ -62,6 +62,10 @@ export interface User {
   tempPasswordConsumed?: boolean;
   isPermanentAdmin?: boolean;
   defaultBudgetKes?: number | null;
+  acceptedTermsAt?: string | null;
+  acceptedTermsVersion?: string | null;
+  acceptedPrivacyAt?: string | null;
+  acceptedPrivacyVersion?: string | null;
   createdAt: string;
 }
 
@@ -79,6 +83,10 @@ export interface Supermarket {
   applicationDate?: string;
   logo?: string;
   currency: string;
+  acceptedTermsAt?: string | null;
+  acceptedTermsVersion?: string | null;
+  acceptedPrivacyAt?: string | null;
+  acceptedPrivacyVersion?: string | null;
   createdAt: string;
 }
 
@@ -754,4 +762,109 @@ export interface AdminAnalyticsPayload {
       lockouts: number;
     }>;
   };
+}
+
+export interface OwnerAnalyticsBranchMetric {
+  branchId: string;
+  branchName: string;
+  isActive: boolean;
+  cartsStarted: number;
+  cartsFinished: number;
+  itemsScanned: number;
+  avgCartValueKes: number;
+  totalCartValueKes: number;
+}
+
+export interface OwnerAnalyticsPayload {
+  meta: {
+    range: AnalyticsRange;
+    supermarketId: string;
+    supermarketName: string;
+    branchId: string | null;
+    startIso: string;
+    endIso: string;
+  };
+  filterOptions: {
+    branches: Array<{
+      id: string;
+      name: string;
+      isActive: boolean;
+    }>;
+  };
+  kpis: {
+    cartsStarted: AnalyticsKpiMetric;
+    cartsFinished: AnalyticsKpiMetric;
+    itemsScanned: AnalyticsKpiMetric;
+    averageCartValueKes: AnalyticsKpiMetric;
+    loyaltyPointsIssued: AnalyticsKpiMetric;
+    loyaltyPointsRedeemed: AnalyticsKpiMetric;
+    scanSuccessRatePct: AnalyticsKpiMetric & {
+      successes: number;
+      failures: number;
+    };
+  };
+  cartCompletionSeries: Array<{
+    key: 'finished' | 'in_progress';
+    label: string;
+    count: number;
+  }>;
+  activityOverTime: Array<{
+    bucketKey: string;
+    label: string;
+    cartsStarted: number;
+    cartsFinished: number;
+    itemsScanned: number;
+    avgCartValueKes: number;
+  }>;
+  branchComparison: OwnerAnalyticsBranchMetric[];
+  busiestHours: Array<{
+    hour: number;
+    label: string;
+    cartsCount: number;
+  }>;
+  busiestDays: Array<{
+    dayIndex: number;
+    dayName: string;
+    shortDay: string;
+    cartsCount: number;
+  }>;
+  activityHeatmap: Array<{
+    dayIndex: number;
+    dayName: string;
+    shortDay: string;
+    hours: Array<{
+      hour: number;
+      count: number;
+    }>;
+  }>;
+  mostScannedProducts: Array<{
+    productName: string;
+    unitsScanned: number;
+    cartAppearances: number;
+  }>;
+  scanOutcomes: {
+    successes: number;
+    failures: number;
+    overTime: Array<{
+      bucketKey: string;
+      label: string;
+      successes: number;
+      failures: number;
+    }>;
+  };
+  loyaltyOverTime: Array<{
+    bucketKey: string;
+    label: string;
+    issued: number;
+    redeemed: number;
+  }>;
+}
+
+export interface RecentScanItem {
+  barcode: string;
+  name: string;
+  price: number;
+  category?: string;
+  aisle?: string;
+  scannedAt: string;
 }

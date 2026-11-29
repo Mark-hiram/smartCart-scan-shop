@@ -41,13 +41,14 @@ import {
   Copy,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import { OwnerAnalyticsSection } from '../components/OwnerAnalyticsSection';
 
 export const OwnerView: React.FC = () => {
   const { user, supermarket, token } = useAuth();
   const { t } = useTranslation();
 
   const [activeTab, setActiveTab] = useState<
-    'branches' | 'staff' | 'catalogue' | 'promotions' | 'reports' | 'audit'
+    'branches' | 'staff' | 'catalogue' | 'promotions' | 'analytics' | 'reports' | 'audit'
   >('branches');
 
   const [branches, setBranches] = useState<Branch[]>([]);
@@ -600,6 +601,7 @@ export const OwnerView: React.FC = () => {
           { id: 'staff', label: t.staffManagement, icon: <Users className="w-4 h-4" /> },
           { id: 'catalogue', label: t.catalogue, icon: <Package className="w-4 h-4" /> },
           { id: 'promotions', label: t.promotions, icon: <Tag className="w-4 h-4" /> },
+          { id: 'analytics', label: t.ownerTabAnalytics, icon: <TrendingUp className="w-4 h-4" /> },
           { id: 'reports', label: t.reports, icon: <BarChart3 className="w-4 h-4" /> },
           { id: 'audit', label: t.auditLog, icon: <History className="w-4 h-4" /> },
         ].map((tab) => (
@@ -1048,6 +1050,9 @@ export const OwnerView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* OWNER ANALYTICS TAB */}
+      {activeTab === 'analytics' && <OwnerAnalyticsSection token={token} />}
 
       {/* 5. REPORTS TAB (PHASE 2 COMPREHENSIVE SUITE) */}
       {activeTab === 'reports' && (

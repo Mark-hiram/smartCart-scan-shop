@@ -17,7 +17,9 @@
     "test:support-reset": "tsx scripts/support-reset-test.ts",
     "test:welcome-goodbye": "tsx scripts/welcome-goodbye-test.ts",
     "test:analytics": "tsx scripts/analytics-test.ts",
-    "test:shopper-features": "tsx scripts/shopper-features-test.ts"
+    "test:shopper-features": "tsx scripts/shopper-features-test.ts",
+    "test:owner-analytics": "tsx scripts/owner-analytics-test.ts",
+    "test:terms-privacy": "tsx scripts/terms-privacy-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

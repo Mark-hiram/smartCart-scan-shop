@@ -332,6 +332,8 @@ async function runTests() {
         firstBranchName: 'FreshMart Main',
         ownerName: 'Owner WG',
         password: ownerPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyRes.status, 200);
@@ -398,6 +400,8 @@ async function runTests() {
         email: 'alice-wg@example.com',
         phone: '+254700000101',
         password: makeTestSecret('AliceWG'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regA.status, 200);
@@ -411,6 +415,8 @@ async function runTests() {
         email: 'bob-wg@example.com',
         phone: '+254700000102',
         password: makeTestSecret('BobWG'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regB.status, 200);

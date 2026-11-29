@@ -51,7 +51,7 @@ interface AdminAnalyticsSectionProps {
 }
 
 // Consistent semantic colors shared across all charts
-const COLORS = {
+export const COLORS = {
   signups: '#0ea5e9',       // Sky
   cartsStarted: '#6366f1',  // Indigo
   cartsFinished: '#10b981', // Emerald
@@ -72,7 +72,7 @@ const COLORS = {
   avgCartValue: '#0ea5e9',  // Sky
 };
 
-const TOOLTIP_STYLE: React.CSSProperties = {
+export const TOOLTIP_STYLE: React.CSSProperties = {
   borderRadius: '12px',
   border: '1px solid rgba(148, 163, 184, 0.3)',
   backgroundColor: 'rgba(15, 23, 42, 0.96)',
@@ -82,12 +82,12 @@ const TOOLTIP_STYLE: React.CSSProperties = {
   boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.4)',
 };
 
-const TOOLTIP_ITEM_STYLE: React.CSSProperties = {
+export const TOOLTIP_ITEM_STYLE: React.CSSProperties = {
   color: '#f8fafc',
   padding: '1px 0',
 };
 
-const TOOLTIP_LABEL_STYLE: React.CSSProperties = {
+export const TOOLTIP_LABEL_STYLE: React.CSSProperties = {
   color: '#cbd5e1',
   fontWeight: 700,
   marginBottom: '4px',
@@ -104,7 +104,7 @@ interface KpiCardProps {
   reducedMotion: boolean;
 }
 
-const AnimatedKpiCard: React.FC<KpiCardProps> = ({
+export const AnimatedKpiCard: React.FC<KpiCardProps> = ({
   title,
   metric,
   color,
@@ -229,7 +229,7 @@ interface ChartCardProps {
   children: (inView: boolean) => React.ReactNode;
 }
 
-const ChartCard: React.FC<ChartCardProps> = ({
+export const ChartCard: React.FC<ChartCardProps> = ({
   title,
   subtitle,
   heightClass = 'h-64',

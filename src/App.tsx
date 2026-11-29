@@ -12,6 +12,7 @@ import { CashierView } from './views/CashierView';
 import { OwnerView } from './views/OwnerView';
 import { AdminView } from './views/AdminView';
 import { AboutView } from './views/AboutView';
+import { LegalDocumentView } from './views/LegalDocumentView';
 import { AdminLoginView } from './components/AdminLoginView';
 import { PortalLoginView } from './components/PortalLoginView';
 import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
@@ -95,7 +96,7 @@ function AppContent() {
       setCurrentPath(p);
       if (p.startsWith('/staff')) setActivePortal('staff');
       else if (p.startsWith('/store')) setActivePortal('management');
-      else if (p.startsWith('/login') || p === '/' || p === '/receipts' || p === '/about') {
+      else if (p.startsWith('/login') || p === '/' || p === '/receipts' || p === '/about' || p === '/privacy' || p === '/terms') {
         setActivePortal('shopper');
       }
     };
@@ -375,13 +376,16 @@ function AppContent() {
 
   const isAdminRoute = currentPath.startsWith('/admin');
   const isAboutRoute = currentPath === '/about';
+  const isPrivacyRoute = currentPath === '/privacy';
+  const isTermsRoute = currentPath === '/terms';
+  const isPublicLegalRoute = isAboutRoute || isPrivacyRoute || isTermsRoute;
   const isShopperLoginRoute = currentPath === '/login';
   const isReceiptsRoute = currentPath === '/receipts';
 
   const resolvedThemePortal =
     isAdminRoute || user?.role === 'admin'
       ? 'admin'
-      : isAboutRoute
+      : isPublicLegalRoute
       ? 'shopper'
       : activePortal;
 
@@ -395,7 +399,11 @@ function AppContent() {
 
   // Portal-specific page titles
   useEffect(() => {
-    if (isAboutRoute) {
+    if (isPrivacyRoute) {
+      document.title = 'Smart Cart — Privacy Notice';
+    } else if (isTermsRoute) {
+      document.title = 'Smart Cart — Terms of Use';
+    } else if (isAboutRoute) {
       document.title = 'Smart Cart — About & Legal';
     } else if (isAdminRoute) {
       document.title =
@@ -413,7 +421,7 @@ function AppContent() {
     } else {
       document.title = 'Smart Cart';
     }
-  }, [isAboutRoute, isAdminRoute, isShopperLoginRoute, isReceiptsRoute, activePortal, currentPath, user]);
+  }, [isPrivacyRoute, isTermsRoute, isAboutRoute, isAdminRoute, isShopperLoginRoute, isReceiptsRoute, activePortal, currentPath, user]);
 
   if (isLoading) {
     return (
@@ -443,7 +451,7 @@ function AppContent() {
     !showWelcome &&
     !goodbyeData &&
     !isAdminRoute &&
-    !isAboutRoute &&
+    !isPublicLegalRoute &&
     !isReceiptsRoute &&
     !isShopperLoginRoute &&
     activePortal === 'shopper';
@@ -453,7 +461,7 @@ function AppContent() {
     !showWelcome &&
     !showReturningShopperLogin &&
     !isAdminRoute &&
-    !isAboutRoute &&
+    !isPublicLegalRoute &&
     !(isShopperLoginRoute && user?.role !== 'shopper') &&
     !(user?.role === 'admin' && user.mustChangePassword) &&
     activePortal === 'shopper';
@@ -462,7 +470,7 @@ function AppContent() {
     <div className="min-h-dvh app-shell-root portal-shell-bg text-slate-900 dark:text-slate-100 flex flex-col antialiased transition-colors">
       {/* Top Bar Header with 3-portal switcher, light/dark toggle, and store info */}
       <Header
-        activePortal={isAdminRoute ? 'management' : isAboutRoute ? 'shopper' : activePortal}
+        activePortal={isAdminRoute ? 'management' : isPublicLegalRoute ? 'shopper' : activePortal}
         onNavigateHome={() => {
           setGoodbyeData(null);
           setForceWelcomeOpen(false);
@@ -487,7 +495,7 @@ function AppContent() {
         }}
         onOpenStoreModal={() => setIsStoreModalOpen(true)}
         onOpenAuthModal={() => {
-          if (activePortal === 'shopper' || isAboutRoute) {
+          if (activePortal === 'shopper' || isPublicLegalRoute) {
             setForceWelcomeOpen(false);
             setGoodbyeData(null);
             navigateTo('/login');
@@ -517,6 +525,17 @@ function AppContent() {
             onGetStarted={() => handleDismissWelcomeToLogin('shopper', '/login')}
             onSelectOwnerPortal={() => handleDismissWelcomeToLogin('management', '/store/login')}
             onSelectStaffPortal={() => handleDismissWelcomeToLogin('staff', '/staff/login')}
+            onOpenPrivacy={() => navigateTo('/privacy')}
+            onOpenTerms={() => navigateTo('/terms')}
+          />
+        ) : isPrivacyRoute || isTermsRoute ? (
+          <LegalDocumentView
+            mode={isPrivacyRoute ? 'privacy' : 'terms'}
+            onBackHome={() => {
+              navigateTo('/');
+              setActivePortal('shopper');
+            }}
+            onSwitchDocument={(doc) => navigateTo(doc === 'privacy' ? '/privacy' : '/terms')}
           />
         ) : isAboutRoute ? (
           <AboutView
@@ -570,6 +589,8 @@ function AppContent() {
                 newCartNonce={newCartNonce}
                 onOpenStoreModal={() => setIsStoreModalOpen(true)}
                 onRequestSignIn={() => navigateTo('/login')}
+                onOpenPrivacy={() => navigateTo('/privacy')}
+                onOpenTerms={() => navigateTo('/terms')}
                 onShowGoodbye={(summary) => setGoodbyeData(summary)}
                 onOfflineFinishSynced={(summary) =>
                   setGoodbyeData((prev) => (prev ? { ...summary, signedOutAfterShopping: prev.signedOutAfterShopping, source: prev.source } : prev))
@@ -629,6 +650,8 @@ function AppContent() {
       <LegalFooter
         hasFixedBottomBar={showingShopperShell}
         onNavigateAbout={() => navigateTo('/about')}
+        onNavigatePrivacy={() => navigateTo('/privacy')}
+        onNavigateTerms={() => navigateTo('/terms')}
       />
 
       {/* Store and Branch Selector Modal */}

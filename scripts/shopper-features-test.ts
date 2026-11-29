@@ -263,6 +263,8 @@ async function runTests() {
         firstBranchName: 'Alpha Westlands',
         ownerName: 'Alpha Owner',
         password: ownerAPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyA.status, 200);
@@ -282,6 +284,8 @@ async function runTests() {
         firstBranchName: 'Beta Nyali',
         ownerName: 'Beta Owner',
         password: ownerBPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyB.status, 200);
@@ -418,6 +422,8 @@ async function runTests() {
         email: 'amina-sf@example.com',
         phone: '+254700111222',
         password: shopper1Pass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regS1.status, 200);
@@ -432,6 +438,8 @@ async function runTests() {
         email: 'brian-sf@example.com',
         phone: '+254700333444',
         password: shopper2Pass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regS2.status, 200);

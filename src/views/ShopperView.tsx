@@ -16,6 +16,8 @@ import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { EmptyCartIllustration, EmptySearchIllustration } from '../components/Illustrations';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import { ShopperRewardsView } from '../components/ShopperRewardsView';
+import { RecentScans } from '../components/RecentScans';
+import { ShopperAccountModal } from '../components/ShopperAccountModal';
 import { ParsedVoiceCommand } from '../utils/voiceCommands';
 import { triggerPriceCheckHaptic, triggerScanSuccessHaptic } from '../utils/haptics';
 import {
@@ -53,6 +55,7 @@ import {
   PriceCheckProductInfo,
   PriceCheckBranchCompareItem,
   BudgetAlertLevel,
+  RecentScanItem,
 } from '../types';
 import {
   ShoppingBag,
@@ -96,6 +99,8 @@ import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 interface ShopperViewProps {
   onOpenStoreModal: () => void;
   onRequestSignIn?: () => void;
+  onOpenPrivacy?: () => void;
+  onOpenTerms?: () => void;
   initialTab?: ShopperTab;
   requestedTabNonce?: { tab: ShopperTab; nonce: number } | null;
   newCartNonce?: number;
@@ -107,6 +112,8 @@ interface ShopperViewProps {
 export const ShopperView: React.FC<ShopperViewProps> = ({
   onOpenStoreModal,
   onRequestSignIn,
+  onOpenPrivacy,
+  onOpenTerms,
   initialTab = 'scan',
   requestedTabNonce,
   newCartNonce = 0,
@@ -139,6 +146,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     promotion: Promotion | null;
     compareBranches: PriceCheckBranchCompareItem[];
   } | null>(null);
+  const [recentScans, setRecentScans] = useState<RecentScanItem[]>([]);
+  const [isAccountPrivacyOpen, setIsAccountPrivacyOpen] = useState(false);
 
   // Budget limit & default budget state
   const [budgetInput, setBudgetInput] = useState<string>('');
@@ -198,7 +207,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   useBodyScrollLock(
     showCreateListModal ||
       (showImportHistoryModal && Boolean(selectedList)) ||
-      showFinishConfirmModal
+      showFinishConfirmModal ||
+      isAccountPrivacyOpen
   );
 
   useEffect(() => {
@@ -246,6 +256,61 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   };
 
   const currentCallerId = user?.id || `guest_${getGuestId()}`;
+
+  const recentScansStorageKey = branch
+    ? `smartcart_recent_scans_${branch.id}_${currentCallerId}`
+    : null;
+
+  useEffect(() => {
+    if (!recentScansStorageKey) {
+      setRecentScans([]);
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(recentScansStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setRecentScans(parsed.slice(0, 5));
+          return;
+        }
+      }
+    } catch {}
+    setRecentScans([]);
+  }, [recentScansStorageKey]);
+
+  const recordRecentScan = useCallback(
+    (barcode: string, name: string, price: number) => {
+      if (!barcode || !name || !Number.isFinite(price)) return;
+      setRecentScans((prev) => {
+        const next: RecentScanItem[] = [
+          {
+            barcode,
+            name,
+            price,
+            scannedAt: new Date().toISOString(),
+          },
+          ...prev.filter((item) => item.barcode !== barcode),
+        ].slice(0, 5);
+        if (recentScansStorageKey) {
+          try {
+            localStorage.setItem(recentScansStorageKey, JSON.stringify(next));
+          } catch {}
+        }
+        return next;
+      });
+    },
+    [recentScansStorageKey]
+  );
+
+  const clearRecentScans = useCallback(() => {
+    setRecentScans([]);
+    if (recentScansStorageKey) {
+      try {
+        localStorage.removeItem(recentScansStorageKey);
+      } catch {}
+    }
+  }, [recentScansStorageKey]);
 
   const getGuestHeaders = (): Record<string, string> => {
     const gid = getGuestId();
@@ -1073,6 +1138,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     const nextQueue = await getOfflineQueue(activeBranch.id, currentCallerId);
     setQueuedOps(nextQueue);
     setSyncStatus('queued');
+    recordRecentScan(product.barcode, product.name, product.effectivePrice);
     await autoTickMatchingListItems(product.barcode, product.name, true);
     triggerScanSuccessHaptic();
     return baseCart;
@@ -1106,7 +1172,14 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       if (res.ok) {
         setCart(updatedCart);
         await saveOfflineCartSnapshot(branch.id, currentCallerId, updatedCart);
-        await autoTickMatchingListItems(barcode, localProd?.name || '', false);
+        const matchedCartItem = updatedCart?.items?.find((it: CartItem) => it.barcode === barcode);
+        const resolvedName = localProd?.name || matchedCartItem?.name || barcode;
+        const resolvedPrice =
+          typeof matchedCartItem?.lockedPrice === 'number'
+            ? matchedCartItem.lockedPrice
+            : localProd?.effectivePrice ?? 0;
+        recordRecentScan(barcode, resolvedName, resolvedPrice);
+        await autoTickMatchingListItems(barcode, resolvedName, false);
         triggerScanSuccessHaptic();
       } else {
         showScanError(updatedCart.error || t.noProductFound);
@@ -1154,6 +1227,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             promotion: data.activePromotion || null,
             compareBranches: Array.isArray(data.compareBranches) ? data.compareBranches : [],
           });
+          recordRecentScan(data.product.barcode, data.product.name, data.finalPrice);
           setIsPriceCheckModalOpen(true);
           triggerPriceCheckHaptic();
           return;
@@ -1187,6 +1261,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         promotion: localProd.activePromotion || null,
         compareBranches: [],
       });
+      recordRecentScan(localProd.barcode, localProd.name, localProd.effectivePrice);
       setIsPriceCheckModalOpen(true);
       triggerPriceCheckHaptic();
       return;
@@ -1281,6 +1356,11 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       if (res.ok) {
         setCart(updatedCart);
         await saveOfflineCartSnapshot(branch.id, currentCallerId, updatedCart);
+        recordRecentScan(
+          matchedProduct.barcode,
+          matchedProduct.name,
+          matchedProduct.effectivePrice
+        );
         await autoTickMatchingListItems(matchedProduct.barcode, matchedProduct.name, false);
         triggerScanSuccessHaptic();
         return {
@@ -2603,6 +2683,20 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         );
       })()}
 
+      {/* Signed-in Shopper Account & Privacy (KDPA Data Export & Account Deletion) */}
+      {user?.role === 'shopper' && (
+        <div className="mb-3 flex justify-end">
+          <button
+            type="button"
+            onClick={() => setIsAccountPrivacyOpen(true)}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-400 inline-flex items-center gap-1.5 shadow-xs transition"
+          >
+            <UserCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <span>{t.accountPrivacyBtn}</span>
+          </button>
+        </div>
+      )}
+
       {/* TAB 1: SCAN VIEW */}
       {branch && activeTab === 'scan' && (
         <div className="space-y-4">
@@ -2622,6 +2716,13 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             products={products}
             language={language}
             onExecuteCommand={handleVoiceCommand}
+          />
+
+          <RecentScans
+            items={recentScans}
+            onAddToCart={(bc) => void addBarcodeToCart(bc, 1)}
+            onPriceCheck={(bc) => void runPriceCheckLookup(bc)}
+            onClear={clearRecentScans}
           />
 
           {/* Quick Mini Running Total Bar with Budget Threshold Colors & Non-Color Labels */}
@@ -2928,17 +3029,26 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               )}
             </div>
           ) : (
-            <BarcodeScanner
-              onScan={handleBarcodeScanned}
-              isPriceCheckMode={true}
-              onTogglePriceCheckMode={() => setActiveTab('scan')}
-              onOpenManualInput={() => setIsManualModalOpen(true)}
-              sampleBarcodes={products.map((p) => ({
-                name: p.name,
-                barcode: p.barcode,
-                price: p.effectivePrice,
-              }))}
-            />
+            <>
+              <BarcodeScanner
+                onScan={handleBarcodeScanned}
+                isPriceCheckMode={true}
+                onTogglePriceCheckMode={() => setActiveTab('scan')}
+                onOpenManualInput={() => setIsManualModalOpen(true)}
+                sampleBarcodes={products.map((p) => ({
+                  name: p.name,
+                  barcode: p.barcode,
+                  price: p.effectivePrice,
+                }))}
+              />
+
+              <RecentScans
+                items={recentScans}
+                onAddToCart={(bc) => void addBarcodeToCart(bc, 1)}
+                onPriceCheck={(bc) => void runPriceCheckLookup(bc)}
+                onClear={clearRecentScans}
+              />
+            </>
           )}
         </div>
       )}
@@ -4420,6 +4530,29 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           </div>
         </div>
       )}
+      {/* Shopper Account & Privacy Modal (Download Data JSON / Delete Account) */}
+      <ShopperAccountModal
+        isOpen={isAccountPrivacyOpen}
+        onClose={() => setIsAccountPrivacyOpen(false)}
+        onOpenPrivacy={() => {
+          if (onOpenPrivacy) onOpenPrivacy();
+          else {
+            window.history.pushState({}, '', '/privacy');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }
+        }}
+        onOpenTerms={() => {
+          if (onOpenTerms) onOpenTerms();
+          else {
+            window.history.pushState({}, '', '/terms');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }
+        }}
+        onAccountDeleted={() => {
+          clearRecentScans();
+          setCart(null);
+        }}
+      />
     </div>
   );
 };

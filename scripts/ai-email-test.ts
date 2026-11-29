@@ -264,6 +264,8 @@ async function runTests() {
         email: shopperEmail,
         phone: '+254701000101',
         password: shopperPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regShopper1.status, 200);
@@ -315,6 +317,8 @@ async function runTests() {
         email: 'ai-u1@smartcart.test',
         phone: '+254702000101',
         password: makeTestSecret('AiUser1'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regAi1.status, 200);
@@ -328,6 +332,8 @@ async function runTests() {
         email: 'ai-u2@smartcart.test',
         phone: '+254702000102',
         password: makeTestSecret('AiUser2'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regAi2.status, 200);
@@ -341,6 +347,8 @@ async function runTests() {
         email: 'ai-u3@smartcart.test',
         phone: '+254702000103',
         password: makeTestSecret('AiUser3'),
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regAi3.status, 200);
@@ -746,6 +754,8 @@ async function runTests() {
           ownerName: 'Wanjiku Owner',
           password: ownerAPass,
           language: 'en',
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(applyA.status, 200);
@@ -766,6 +776,8 @@ async function runTests() {
           ownerName: 'Otieno Owner',
           password: ownerBPass,
           language: 'sw',
+          acceptedTerms: true,
+          acceptedPrivacy: true,
         }),
       });
       assert.equal(applyB.status, 200);

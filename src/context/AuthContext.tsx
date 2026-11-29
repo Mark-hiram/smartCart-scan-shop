@@ -17,7 +17,13 @@ interface AuthContextType {
   setupStatus: SetupStatus | null;
   checkSetupStatus: () => Promise<SetupStatus | null>;
   login: (identifier: string, pass: string, portal?: string) => Promise<{ success: boolean; error?: string; remainingAttempts?: number; lockedUntil?: number; mustChangePassword?: boolean }>;
-  register: (name: string, email: string, phone: string, pass: string) => Promise<{ success: boolean; error?: string }>;
+  register: (
+    name: string,
+    email: string,
+    phone: string,
+    pass: string,
+    consent?: { acceptedTerms: boolean; acceptedPrivacy: boolean }
+  ) => Promise<{ success: boolean; error?: string }>;
   setupAdmin: (email: string, name?: string, phone?: string, setupKey?: string, password?: string) => Promise<{ success: boolean; tempPassword?: string; requiresPasswordChange?: boolean; error?: string }>;
   changeFirstPassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string; message?: string }>;
   changeRequiredPassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string; message?: string }>;
@@ -165,12 +171,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const register = async (name: string, email: string, phone: string, pass: string) => {
+  const register = async (
+    name: string,
+    email: string,
+    phone: string,
+    pass: string,
+    consent?: { acceptedTerms: boolean; acceptedPrivacy: boolean }
+  ) => {
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, phone, password: pass }),
+        body: JSON.stringify({
+          name,
+          email,
+          phone,
+          password: pass,
+          acceptedTerms: Boolean(consent?.acceptedTerms),
+          acceptedPrivacy: Boolean(consent?.acceptedPrivacy),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {

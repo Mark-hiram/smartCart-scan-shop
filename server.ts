@@ -14,8 +14,12 @@ import {
 import {
   getAdminAnalytics,
   buildAnalyticsCsv,
+  getOwnerAnalytics,
+  buildOwnerAnalyticsCsv,
+  clearAnalyticsCache,
   normalizeAnalyticsRange,
 } from './src/server/analytics';
+import { LEGAL_DOCUMENTS_VERSION } from './src/config/legal';
 import {
   sendEmail,
   normalizeAndValidateEmail,
@@ -181,6 +185,8 @@ const passwordResetRequestIpRateLimiter = createIpRateLimiter(3, 60 * 60 * 1000,
 const redemptionRateLimiter = createIpRateLimiter(12, 15 * 60 * 1000, 'redemption');
 // Admin analytics endpoints: max 60 requests per 5 minutes per IP
 const adminAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'admin_analytics');
+// Owner analytics endpoints: max 60 requests per 5 minutes per IP
+const ownerAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'owner_analytics');
 // Shopper price check & compare endpoint: max 25 requests per minute per IP
 const priceCheckRateLimiter = createIpRateLimiter(25, 60 * 1000, 'price_check');
 
@@ -1086,7 +1092,7 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
 // Self-register for shoppers ONLY
 // Strictly blocks any attempt to create an admin account and logs it
 app.post('/api/auth/register', sensitiveOpsRateLimiter, (req, res) => {
-  const { name, email, phone, password, role } = req.body;
+  const { name, email, phone, password, role, acceptedTerms, acceptedPrivacy, acceptLegal } = req.body;
 
   // Strict backend rule: reject any attempt to register an admin account
   if (role === 'admin' || req.body.isAdmin) {
@@ -1104,6 +1110,13 @@ app.post('/api/auth/register', sensitiveOpsRateLimiter, (req, res) => {
 
   if (!name || !email || !phone || !password) {
     return res.status(400).json({ error: 'Name, email, phone, and password are required' });
+  }
+
+  const legalAccepted = acceptLegal === true || (acceptedTerms === true && acceptedPrivacy === true);
+  if (!legalAccepted) {
+    return res.status(400).json({
+      error: 'You must read and accept the Privacy Notice and Terms of Use before creating an account.',
+    });
   }
 
   if (typeof password !== 'string' || password.length < 8) {
@@ -1133,6 +1146,10 @@ app.post('/api/auth/register', sensitiveOpsRateLimiter, (req, res) => {
     status: 'active',
     failedAttempts: 0,
     lockedUntil: null,
+    acceptedTermsAt: now,
+    acceptedTermsVersion: LEGAL_DOCUMENTS_VERSION,
+    acceptedPrivacyAt: now,
+    acceptedPrivacyVersion: LEGAL_DOCUMENTS_VERSION,
     createdAt: now,
   };
 
@@ -1625,11 +1642,21 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     password,
     ownerName,
     language,
+    acceptedTerms,
+    acceptedPrivacy,
+    acceptLegal,
   } = req.body || {};
   const emailLang: EmailLanguage = language === 'sw' ? 'sw' : 'en';
 
   if (!chainName || !contactEmail || !contactPhone || !password) {
     return res.status(400).json({ error: 'Chain name, contact email, contact phone, and password are required.' });
+  }
+
+  const legalAccepted = acceptLegal === true || (acceptedTerms === true && acceptedPrivacy === true);
+  if (!legalAccepted) {
+    return res.status(400).json({
+      error: 'You must read and accept the Privacy Notice and Terms of Use before submitting an application.',
+    });
   }
 
   if (typeof password !== 'string' || password.length < 8) {
@@ -1670,6 +1697,10 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     initialProductCount: Number(initialProductCount) || 0,
     applicationDate: now,
     currency: 'KES',
+    acceptedTermsAt: now,
+    acceptedTermsVersion: LEGAL_DOCUMENTS_VERSION,
+    acceptedPrivacyAt: now,
+    acceptedPrivacyVersion: LEGAL_DOCUMENTS_VERSION,
     createdAt: now,
   };
 
@@ -1683,6 +1714,10 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     status: 'active',
     failedAttempts: 0,
     lockedUntil: null,
+    acceptedTermsAt: now,
+    acceptedTermsVersion: LEGAL_DOCUMENTS_VERSION,
+    acceptedPrivacyAt: now,
+    acceptedPrivacyVersion: LEGAL_DOCUMENTS_VERSION,
     createdAt: now,
   };
 
@@ -2485,6 +2520,221 @@ app.put('/api/shopper/default-budget', requireAuth, requireRole(['shopper']), (r
   dbUser.defaultBudgetKes = normalizedBudget;
   db.save();
   res.json({ defaultBudgetKes: normalizedBudget });
+});
+
+// Download Shopper's Own Personal & Shopping Data (JSON, KDPA 2019 right of access)
+app.get('/api/shopper/account/export', requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+
+  const dbUser = data.users.find((u) => u.id === user.id);
+  if (!dbUser) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  const ownCarts = data.carts.filter((c) => c.shopperId === user.id);
+  const ownLists = data.shoppingLists
+    .filter((l) => l.userId === user.id)
+    .map((l) => ({
+      id: l.id,
+      title: l.title,
+      shareCode: l.shareCode,
+      canEdit: l.canEdit,
+      items: l.items,
+      createdAt: l.createdAt,
+      updatedAt: l.updatedAt || null,
+    }));
+  const ownLoyaltyTransactions = (data.loyaltyTransactions || []).filter(
+    (lt) => lt.userId === user.id || lt.ownerKey === user.id
+  );
+  const ownLoyaltyLedger = (data.loyaltyLedger || []).filter((le) => le.userId === user.id);
+  const ownRedemptions = (data.rewardRedemptions || []).filter((rr) => rr.shopperId === user.id);
+  const ownTickets = (data.supportTickets || []).filter((tk) => tk.userId === user.id);
+  const ownFavourites = (data.favourites?.[user.id] || []).slice();
+
+  const exportPayload = {
+    exportedAt: new Date().toISOString(),
+    legalVersion: LEGAL_DOCUMENTS_VERSION,
+    note: 'Smart Cart does not process payments. Totals shown represent scanned store cart values only.',
+    profile: {
+      id: dbUser.id,
+      name: dbUser.name,
+      email: dbUser.email,
+      phone: dbUser.phone,
+      role: dbUser.role,
+      status: dbUser.status,
+      defaultBudgetKes: dbUser.defaultBudgetKes ?? null,
+      acceptedTermsAt: dbUser.acceptedTermsAt ?? null,
+      acceptedTermsVersion: dbUser.acceptedTermsVersion ?? null,
+      acceptedPrivacyAt: dbUser.acceptedPrivacyAt ?? null,
+      acceptedPrivacyVersion: dbUser.acceptedPrivacyVersion ?? null,
+      createdAt: dbUser.createdAt,
+    },
+    carts: ownCarts,
+    shoppingLists: ownLists,
+    favourites: ownFavourites,
+    loyalty: {
+      balance: data.loyaltyBalances?.[user.id] ?? 0,
+      transactions: ownLoyaltyTransactions,
+      ledger: ownLoyaltyLedger,
+      rewardRedemptions: ownRedemptions,
+    },
+    supportTickets: ownTickets,
+  };
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="smartcart-my-data.json"');
+  return res.json(exportPayload);
+});
+
+// Self-Service Account Deletion (Password confirmation required; anonymises history; revokes all sessions; admin protected)
+app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (req, res) => {
+  const user = (req as any).user as User;
+
+  // Hard safeguard: admin and non-shoppers can never be deleted via this endpoint
+  if (user.role === 'admin' || user.isPermanentAdmin) {
+    return res.status(403).json({
+      error: 'The system administrator account cannot be deleted this way.',
+    });
+  }
+  if (user.role !== 'shopper') {
+    return res.status(403).json({
+      error: 'Only shopper accounts can be deleted through self-service privacy settings.',
+    });
+  }
+
+  const { password } = req.body || {};
+  if (typeof password !== 'string' || !password) {
+    return res.status(400).json({ error: 'Please enter your current password to confirm account deletion.' });
+  }
+
+  const data = db.getRaw();
+  const userIdx = data.users.findIndex((u) => u.id === user.id && u.role === 'shopper');
+  if (userIdx === -1) {
+    return res.status(404).json({ error: 'Shopper account not found.' });
+  }
+
+  const pwdRecord = data.passwords[user.id];
+  if (!pwdRecord || !verifyPassword(password, pwdRecord.hash, pwdRecord.salt)) {
+    return res.status(401).json({ error: 'Incorrect password. Account deletion cancelled.' });
+  }
+
+  const anonymizedId = `anon_${crypto.createHash('sha256').update(user.id).digest('hex').slice(0, 12)}`;
+  const targetEmailLower = user.email.trim().toLowerCase();
+  const targetPhoneClean = user.phone.replace(/[\s\-()]/g, '');
+
+  // 1. Remove authentication credentials, favourites, balances & password reset tokens
+  delete data.passwords[user.id];
+  if (data.favourites) delete data.favourites[user.id];
+  if (data.loyaltyBalances) delete data.loyaltyBalances[user.id];
+  if (data.resetCodes) {
+    for (const [key, rec] of Object.entries(data.resetCodes)) {
+      if (
+        rec.userId === user.id ||
+        (rec.email && rec.email.trim().toLowerCase() === targetEmailLower) ||
+        (rec.identifier && rec.identifier.trim().toLowerCase() === targetEmailLower)
+      ) {
+        delete data.resetCodes[key];
+      }
+    }
+  }
+  memoryFailedAttempts.delete(targetEmailLower);
+  if (targetPhoneClean) memoryFailedAttempts.delete(targetPhoneClean);
+
+  // 2. Delete shopper's own shopping lists and remove them from shared collaborator arrays
+  data.shoppingLists = (data.shoppingLists || [])
+    .filter((l) => l.userId !== user.id)
+    .map((l) =>
+      Array.isArray(l.collaboratorIds) && l.collaboratorIds.includes(user.id)
+        ? { ...l, collaboratorIds: l.collaboratorIds.filter((cid) => cid !== user.id) }
+        : l
+    );
+
+  // 3. Anonymise historical carts, loyalty records, reward redemptions, support tickets, and past audit names
+  for (const c of data.carts) {
+    if (c.shopperId === user.id) {
+      c.shopperId = anonymizedId;
+      c.shopperName = 'Deleted Shopper';
+      c.shopperPhone = '';
+    }
+  }
+
+  for (const lt of data.loyaltyTransactions || []) {
+    if (lt.userId === user.id || lt.ownerKey === user.id) {
+      lt.userId = null;
+      lt.ownerKey = anonymizedId;
+    }
+  }
+
+  for (const le of data.loyaltyLedger || []) {
+    if (le.userId === user.id) {
+      le.userId = anonymizedId;
+    }
+  }
+
+  for (const rr of data.rewardRedemptions || []) {
+    if (rr.shopperId === user.id) {
+      rr.shopperId = anonymizedId;
+      rr.shopperName = 'Deleted Shopper';
+      rr.shopperEmail = '';
+      rr.contactPhone = '';
+      if (rr.deliveryAddress) {
+        rr.deliveryAddress = '[Removed]';
+      }
+    }
+  }
+
+  for (const tk of data.supportTickets || []) {
+    if (tk.userId === user.id) {
+      tk.userId = anonymizedId;
+      tk.userName = 'Deleted Shopper';
+      tk.userEmail = '';
+      tk.userPhone = '';
+      if (tk.passwordResetDetails) {
+        tk.passwordResetDetails.requestedIdentifier = '[Removed]';
+        tk.passwordResetDetails.requestedFullName = 'Deleted Shopper';
+        tk.passwordResetDetails.maskedEmail = null;
+        tk.passwordResetDetails.maskedPhone = null;
+        tk.passwordResetDetails.matchedUserId = anonymizedId;
+      }
+    }
+  }
+
+  for (const log of data.auditLogs || []) {
+    if (log.userId === user.id) {
+      log.userId = anonymizedId;
+      log.userName = 'Deleted Shopper';
+    }
+  }
+
+  // 4. Remove user record completely so personal identifiers are erased and sign-in is impossible
+  data.users.splice(userIdx, 1);
+
+  // 5. Revoke all active sessions for this user
+  revokeUserSessions(user.id);
+
+  // 6. Write anonymized deletion audit event & invalidate analytics cache
+  data.auditLogs.unshift({
+    id: `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    supermarketId: null,
+    branchId: null,
+    userId: anonymizedId,
+    userName: 'Deleted Shopper',
+    userRole: 'shopper',
+    action: 'SHOPPER_ACCOUNT_DELETED',
+    entityType: 'user',
+    entityId: anonymizedId,
+    details: 'Shopper exercised self-service account deletion; personal data removed and historical records anonymised.',
+    timestamp: new Date().toISOString(),
+  });
+
+  db.save();
+  clearAnalyticsCache();
+
+  return res.json({
+    success: true,
+    message: 'Your account has been permanently deleted and your personal data has been removed.',
+  });
 });
 
 // Set daily budget limit with ownership verification, closed-cart guard, & server-computed budget summary
@@ -4810,6 +5060,94 @@ app.get('/api/reports/csv', requireAuth, (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.send(csvContent);
+});
+
+// Owner-only Aggregated Analytics Endpoint (scoped strictly to owner's own supermarket, 60s cache, zero PII, rate limited)
+app.get('/api/owner/analytics', ownerAnalyticsRateLimiter, requireAuth, requireRole(['owner']), (req, res) => {
+  const user = (req as any).user as User;
+  if (!user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: No supermarket associated with this owner account.' });
+  }
+
+  const range = normalizeAnalyticsRange(req.query.range);
+  if (!range) {
+    return res.status(400).json({ error: 'Invalid range. Allowed: today, 7d, 30d, 90d, year.' });
+  }
+
+  const requestedSmId =
+    typeof req.query.supermarketId === 'string' && req.query.supermarketId.trim()
+      ? req.query.supermarketId.trim()
+      : null;
+  if (requestedSmId && requestedSmId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot access analytics for another supermarket.' });
+  }
+
+  const branchId =
+    typeof req.query.branchId === 'string' && req.query.branchId.trim()
+      ? req.query.branchId.trim()
+      : null;
+
+  const data = db.getRaw();
+  if (branchId) {
+    const targetBranch = data.branches.find((b) => b.id === branchId);
+    if (!targetBranch || targetBranch.supermarketId !== user.supermarketId) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  const payload = getOwnerAnalytics(data, {
+    supermarketId: user.supermarketId,
+    range,
+    branchId,
+  });
+  return res.json(payload);
+});
+
+// Owner-only Aggregated Analytics CSV Export (strictly counts/totals only, formula-safe, zero PII)
+app.get('/api/owner/analytics/csv', ownerAnalyticsRateLimiter, requireAuth, requireRole(['owner']), (req, res) => {
+  const user = (req as any).user as User;
+  if (!user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: No supermarket associated with this owner account.' });
+  }
+
+  const range = normalizeAnalyticsRange(req.query.range);
+  if (!range) {
+    return res.status(400).json({ error: 'Invalid range. Allowed: today, 7d, 30d, 90d, year.' });
+  }
+
+  const requestedSmId =
+    typeof req.query.supermarketId === 'string' && req.query.supermarketId.trim()
+      ? req.query.supermarketId.trim()
+      : null;
+  if (requestedSmId && requestedSmId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot access analytics for another supermarket.' });
+  }
+
+  const branchId =
+    typeof req.query.branchId === 'string' && req.query.branchId.trim()
+      ? req.query.branchId.trim()
+      : null;
+
+  const data = db.getRaw();
+  if (branchId) {
+    const targetBranch = data.branches.find((b) => b.id === branchId);
+    if (!targetBranch || targetBranch.supermarketId !== user.supermarketId) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  const payload = getOwnerAnalytics(data, {
+    supermarketId: user.supermarketId,
+    range,
+    branchId,
+  });
+  const csv = buildOwnerAnalyticsCsv(payload);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="smartcart_owner_analytics_${range}.csv"`
+  );
+  return res.send(csv);
 });
 
 // ==========================================

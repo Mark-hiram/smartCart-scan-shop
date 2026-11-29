@@ -173,6 +173,8 @@ async function runTests() {
         email: shopperEmail,
         phone: shopperPhone,
         password: shopperPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(regShopper.status, 200);
@@ -192,6 +194,8 @@ async function runTests() {
         city: 'Nairobi',
         firstBranchName: 'Alpha CBD',
         password: ownerAPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyA.status, 200);
@@ -249,6 +253,8 @@ async function runTests() {
         city: 'Mombasa',
         firstBranchName: 'Beta Coast',
         password: ownerBPass,
+        acceptedTerms: true,
+        acceptedPrivacy: true,
       }),
     });
     assert.equal(applyB.status, 200);

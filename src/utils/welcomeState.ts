@@ -80,7 +80,14 @@ export function shouldShowWelcomeScreen({
   if (isLoading) return false;
   if (user) return false;
   if (hasActiveGoodbye) return false;
-  if (currentPath.startsWith('/admin') || currentPath === '/about') return false;
+  if (
+    currentPath.startsWith('/admin') ||
+    currentPath === '/about' ||
+    currentPath === '/privacy' ||
+    currentPath === '/terms'
+  ) {
+    return false;
+  }
   if (forceWelcomeOpen) return true;
   if (guestSessionActive) return false;
   if (welcomeDismissed) return false;

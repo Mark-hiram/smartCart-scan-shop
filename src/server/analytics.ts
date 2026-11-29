@@ -5,6 +5,8 @@ import {
   AnalyticsKpiMetric,
   AnalyticsRange,
   Cart,
+  OwnerAnalyticsBranchMetric,
+  OwnerAnalyticsPayload,
 } from '../types';
 import { DatabaseSchema } from './db';
 
@@ -24,8 +26,14 @@ const analyticsCache = new Map<
   { expiresAt: number; payload: AdminAnalyticsPayload }
 >();
 
+const ownerAnalyticsCache = new Map<
+  string,
+  { expiresAt: number; payload: OwnerAnalyticsPayload }
+>();
+
 export function clearAnalyticsCache(): void {
   analyticsCache.clear();
+  ownerAnalyticsCache.clear();
 }
 
 export function normalizeAnalyticsRange(raw?: unknown): AnalyticsRange | null {
@@ -1006,6 +1014,263 @@ export function buildAnalyticsCsv(payload: AdminAnalyticsPayload): string {
       pushRow('Security', 'Sign-In Failures', sec.date, sec.failures, 'events');
       pushRow('Security', 'Account Lockouts', sec.date, sec.lockouts, 'events');
     }
+  }
+
+  return rows.join('\n');
+}
+
+export function getOwnerAnalytics(
+  data: DatabaseSchema,
+  options: {
+    supermarketId: string;
+    range?: AnalyticsRange;
+    branchId?: string | null;
+    nowMs?: number;
+  }
+): OwnerAnalyticsPayload {
+  const supermarketId = options.supermarketId.trim();
+  const range: AnalyticsRange = options.range || '30d';
+  const branchId = options.branchId ? options.branchId.trim() : null;
+  const nowMs = options.nowMs ?? Date.now();
+  const cacheKey = `owner:${supermarketId}|${range}|${branchId || 'all'}`;
+
+  const cached = ownerAnalyticsCache.get(cacheKey);
+  if (cached && cached.expiresAt > nowMs && options.nowMs === undefined) {
+    return cached.payload;
+  }
+
+  // Reuse core aggregation engine strictly scoped to the owner's supermarket
+  const base = getAdminAnalytics(data, {
+    range,
+    supermarketId,
+    branchId,
+    nowMs,
+  });
+
+  const sm = data.supermarkets.find((s) => s.id === supermarketId);
+  const ownerBranches = data.branches.filter((b) => b.supermarketId === supermarketId);
+  const { currentStart, currentEnd } = getTimeWindow(range, nowMs);
+
+  // Branch comparison across owner's own branches (filtered by branchId if selected)
+  const targetBranches = branchId
+    ? ownerBranches.filter((b) => b.id === branchId)
+    : ownerBranches;
+
+  const branchStatsMap = new Map<
+    string,
+    {
+      branchId: string;
+      branchName: string;
+      isActive: boolean;
+      cartsStarted: number;
+      cartsFinished: number;
+      itemsScanned: number;
+      totalCartValueKes: number;
+      cartsWithItems: number;
+    }
+  >();
+
+  for (const br of targetBranches) {
+    branchStatsMap.set(br.id, {
+      branchId: br.id,
+      branchName: br.name,
+      isActive: br.isActive,
+      cartsStarted: 0,
+      cartsFinished: 0,
+      itemsScanned: 0,
+      totalCartValueKes: 0,
+      cartsWithItems: 0,
+    });
+  }
+
+  for (const c of data.carts) {
+    if (c.supermarketId !== supermarketId) continue;
+    if (branchId && c.branchId !== branchId) continue;
+    const stats = branchStatsMap.get(c.branchId);
+    if (!stats) continue;
+    const ts = Date.parse(c.createdAt);
+    if (!Number.isFinite(ts) || ts < currentStart || ts > currentEnd) continue;
+
+    stats.cartsStarted += 1;
+    if (isCartFinished(c)) {
+      stats.cartsFinished += 1;
+    }
+    const itemsInCart = Array.isArray(c.items)
+      ? c.items.reduce((sum, it) => sum + (it.quantity || 0), 0)
+      : 0;
+    const cartVal = typeof c.finalTotal === 'number' && c.finalTotal > 0 ? c.finalTotal : 0;
+    stats.itemsScanned += itemsInCart;
+    if (itemsInCart > 0 || cartVal > 0) {
+      stats.totalCartValueKes += cartVal;
+      stats.cartsWithItems += 1;
+    }
+  }
+
+  const branchComparison: OwnerAnalyticsBranchMetric[] = Array.from(branchStatsMap.values())
+    .map((entry) => ({
+      branchId: entry.branchId,
+      branchName: entry.branchName,
+      isActive: entry.isActive,
+      cartsStarted: entry.cartsStarted,
+      cartsFinished: entry.cartsFinished,
+      itemsScanned: entry.itemsScanned,
+      avgCartValueKes:
+        entry.cartsWithItems > 0
+          ? Math.round(entry.totalCartValueKes / entry.cartsWithItems)
+          : 0,
+      totalCartValueKes: Math.round(entry.totalCartValueKes),
+    }))
+    .sort((a, b) => b.cartsStarted - a.cartsStarted || b.itemsScanned - a.itemsScanned);
+
+  const payload: OwnerAnalyticsPayload = {
+    meta: {
+      range,
+      supermarketId,
+      supermarketName: sm?.name || 'Your Supermarket',
+      branchId,
+      startIso: base.meta.startIso,
+      endIso: base.meta.endIso,
+    },
+    filterOptions: {
+      branches: ownerBranches.map((b) => ({
+        id: b.id,
+        name: b.name,
+        isActive: b.isActive,
+      })),
+    },
+    kpis: {
+      cartsStarted: base.kpis.cartsStarted,
+      cartsFinished: base.kpis.cartsFinished,
+      itemsScanned: base.kpis.itemsScanned,
+      averageCartValueKes: base.kpis.averageCartValueKes,
+      loyaltyPointsIssued: base.kpis.loyaltyPointsIssued,
+      loyaltyPointsRedeemed: base.kpis.loyaltyPointsRedeemed,
+      scanSuccessRatePct: base.kpis.scanSuccessRatePct,
+    },
+    cartCompletionSeries: base.cartCompletionSeries,
+    activityOverTime: base.activityOverTime.map((pt) => ({
+      bucketKey: pt.bucketKey,
+      label: pt.label,
+      cartsStarted: pt.cartsStarted,
+      cartsFinished: pt.cartsFinished,
+      itemsScanned: pt.itemsScanned,
+      avgCartValueKes: pt.avgCartValueKes,
+    })),
+    branchComparison,
+    busiestHours: base.busiestHours,
+    busiestDays: base.busiestDays,
+    activityHeatmap: base.activityHeatmap,
+    mostScannedProducts: base.mostScannedProducts,
+    scanOutcomes: base.scanOutcomes,
+    loyaltyOverTime: base.loyaltyOverTime,
+  };
+
+  if (options.nowMs === undefined) {
+    if (ownerAnalyticsCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = ownerAnalyticsCache.keys().next().value;
+      if (oldestKey) ownerAnalyticsCache.delete(oldestKey);
+    }
+    ownerAnalyticsCache.set(cacheKey, {
+      expiresAt: nowMs + CACHE_TTL_MS,
+      payload,
+    });
+  }
+
+  return payload;
+}
+
+export function buildOwnerAnalyticsCsv(payload: OwnerAnalyticsPayload): string {
+  const rows: string[] = ['section,metric,period_or_category,value,unit'];
+  const pushRow = (
+    section: string,
+    metric: string,
+    category: string,
+    value: string | number,
+    unit: string
+  ) => {
+    rows.push(
+      [
+        sanitizeCsvCell(section),
+        sanitizeCsvCell(metric),
+        sanitizeCsvCell(category),
+        sanitizeCsvCell(value),
+        sanitizeCsvCell(unit),
+      ].join(',')
+    );
+  };
+
+  pushRow('KPIs', 'Carts Started', payload.meta.range, payload.kpis.cartsStarted.value, 'carts');
+  pushRow('KPIs', 'Carts Finished', payload.meta.range, payload.kpis.cartsFinished.value, 'carts');
+  pushRow('KPIs', 'Items Scanned', payload.meta.range, payload.kpis.itemsScanned.value, 'items');
+  pushRow(
+    'KPIs',
+    'Average Cart Value',
+    payload.meta.range,
+    payload.kpis.averageCartValueKes.value,
+    'KES (cart value)'
+  );
+  pushRow(
+    'KPIs',
+    'Loyalty Points Issued',
+    payload.meta.range,
+    payload.kpis.loyaltyPointsIssued.value,
+    'points'
+  );
+  pushRow(
+    'KPIs',
+    'Loyalty Points Redeemed',
+    payload.meta.range,
+    payload.kpis.loyaltyPointsRedeemed.value,
+    'points'
+  );
+  pushRow(
+    'KPIs',
+    'Barcode Scan Successes',
+    payload.meta.range,
+    payload.scanOutcomes.successes,
+    'scans'
+  );
+  pushRow(
+    'KPIs',
+    'Barcode Scan Failures',
+    payload.meta.range,
+    payload.scanOutcomes.failures,
+    'scans'
+  );
+
+  for (const pt of payload.activityOverTime) {
+    pushRow('Activity Timeline', 'Carts Started', pt.label, pt.cartsStarted, 'carts');
+    pushRow('Activity Timeline', 'Carts Finished', pt.label, pt.cartsFinished, 'carts');
+    pushRow('Activity Timeline', 'Items Scanned', pt.label, pt.itemsScanned, 'items');
+    pushRow(
+      'Activity Timeline',
+      'Average Cart Value',
+      pt.label,
+      pt.avgCartValueKes,
+      'KES (cart value)'
+    );
+  }
+
+  for (const br of payload.branchComparison) {
+    pushRow('Branch Comparison', 'Carts Started', br.branchName, br.cartsStarted, 'carts');
+    pushRow('Branch Comparison', 'Carts Finished', br.branchName, br.cartsFinished, 'carts');
+    pushRow('Branch Comparison', 'Items Scanned', br.branchName, br.itemsScanned, 'items');
+    pushRow(
+      'Branch Comparison',
+      'Average Cart Value',
+      br.branchName,
+      br.avgCartValueKes,
+      'KES (cart value)'
+    );
+  }
+
+  for (const prod of payload.mostScannedProducts) {
+    pushRow('Most Scanned Products', 'Units Scanned', prod.productName, prod.unitsScanned, 'items');
+  }
+
+  for (const loy of payload.loyaltyOverTime) {
+    pushRow('Loyalty', 'Points Issued', loy.label, loy.issued, 'points');
+    pushRow('Loyalty', 'Points Redeemed', loy.label, loy.redeemed, 'points');
   }
 
   return rows.join('\n');
