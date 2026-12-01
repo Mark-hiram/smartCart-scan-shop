@@ -22,6 +22,7 @@ import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal'
 import { SmartCartChat } from './components/SmartCartChat';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { GoodbyeScreen } from './components/GoodbyeScreen';
+import { PortalBackgroundImage } from './components/PortalBackgroundImage';
 import { ShopperTab } from './components/BottomNav';
 import {
   readWelcomeDismissed,
@@ -430,10 +431,13 @@ function AppContent() {
 
   if (isLoading) {
     return (
-      <div className="min-h-dvh app-shell-root flex items-center justify-center portal-shell-bg">
-        <div className="flex flex-col items-center gap-3">
+      <div className="relative min-h-dvh app-shell-root flex items-center justify-center portal-shell-bg">
+        <div className="fixed inset-0 z-0 pointer-events-none">
+          <PortalBackgroundImage portal={resolvedThemePortal} variant="backdrop" ambient priority />
+        </div>
+        <div className="relative z-10 flex flex-col items-center gap-3">
           <div className="w-10 h-10 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Loading Smart Cart...</p>
+          <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">Loading Smart Cart...</p>
         </div>
       </div>
     );
@@ -472,7 +476,12 @@ function AppContent() {
     activePortal === 'shopper';
 
   return (
-    <div className="min-h-dvh app-shell-root portal-shell-bg text-slate-900 dark:text-slate-100 flex flex-col antialiased transition-colors">
+    <div className="relative min-h-dvh app-shell-root portal-shell-bg text-slate-900 dark:text-slate-100 flex flex-col antialiased transition-colors">
+      {/* Subtle fixed real-photo ambient backdrop for all portal workspaces */}
+      <div className="fixed inset-0 z-0 pointer-events-none">
+        <PortalBackgroundImage portal={resolvedThemePortal} variant="backdrop" ambient />
+      </div>
+
       {/* Top Bar Header with 3-portal switcher, light/dark toggle, and store info */}
       <Header
         activePortal={isAdminRoute ? 'management' : isPublicLegalRoute ? 'shopper' : activePortal}
@@ -516,7 +525,7 @@ function AppContent() {
       />
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col">
+      <main className="relative z-10 flex-1 flex flex-col">
         {goodbyeData ? (
           <GoodbyeScreen
             summary={goodbyeData}
@@ -654,12 +663,14 @@ function AppContent() {
       </main>
 
       {/* Discreet Copyright & Legal Footer on Every Page & Portal (no link to /admin) */}
-      <LegalFooter
-        hasFixedBottomBar={showingShopperShell}
-        onNavigateAbout={() => navigateTo('/about')}
-        onNavigatePrivacy={() => navigateTo('/privacy')}
-        onNavigateTerms={() => navigateTo('/terms')}
-      />
+      <div className="relative z-10">
+        <LegalFooter
+          hasFixedBottomBar={showingShopperShell}
+          onNavigateAbout={() => navigateTo('/about')}
+          onNavigatePrivacy={() => navigateTo('/privacy')}
+          onNavigateTerms={() => navigateTo('/terms')}
+        />
+      </div>
 
       {/* Store and Branch Selector Modal */}
       <StoreModal

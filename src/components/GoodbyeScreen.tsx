@@ -51,11 +51,11 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
       aria-labelledby="goodbye-heading"
       className="relative flex-1 min-h-[calc(100dvh-3.5rem)] flex flex-col justify-between px-4 py-6 sm:py-10 safe-x safe-bottom text-white"
     >
-      {/* Same Real-Photo Backdrop + Dark Overlay used on Welcome Screen */}
+      {/* Real Supermarket Produce Photo Backdrop + Subtle Edge Vignette */}
       <PortalBackgroundImage portal="shopper" variant="backdrop" priority />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-gradient-to-br from-slate-950/85 via-emerald-950/80 to-slate-950/90"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-slate-950/25 via-transparent to-slate-950/45"
       />
 
       <div className="relative z-10 w-full max-w-xl mx-auto my-auto welcome-fade-in">

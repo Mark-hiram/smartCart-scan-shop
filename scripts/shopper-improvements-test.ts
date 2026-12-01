@@ -6,6 +6,194 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { calculateEAN13CheckDigit } from '../src/utils/barcode';
 import { translations } from '../src/utils/i18n';
+import {
+  enqueueBarcodeScan,
+  getOfflineQueue,
+  getPendingQueueCount,
+  isIndexedDBAvailable,
+  isNetworkOfflineError,
+  isRetryableHttpStatus,
+  syncOfflineQueue,
+} from '../src/utils/offlineQueue';
+
+function installMockIndexedDB(): () => void {
+  type StoreDef = { keyPath: string; rows: Map<string, any>; indexes: Map<string, string | string[]> };
+  const databases = new Map<string, { version: number; stores: Map<string, StoreDef> }>();
+
+  const prevIdb = (globalThis as any).indexedDB;
+  const prevKeyRange = (globalThis as any).IDBKeyRange;
+
+  const MockKeyRange = {
+    only(value: unknown) {
+      return { __only: value };
+    },
+  };
+
+  function resolveKeyPath(obj: any, keyPath: string | string[]): string {
+    if (Array.isArray(keyPath)) {
+      return JSON.stringify(keyPath.map((k) => obj?.[k]));
+    }
+    return String(obj?.[keyPath] ?? '');
+  }
+
+  function makeRequest<T>(executor: () => T, onDone?: () => void) {
+    const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+    queueMicrotask(() => {
+      try {
+        req.result = executor();
+        req.onsuccess?.({ target: req });
+      } catch (err) {
+        req.error = err;
+        req.onerror?.({ target: req });
+      } finally {
+        onDone?.();
+      }
+    });
+    return req;
+  }
+
+  function makeDatabase(dbRecord: { version: number; stores: Map<string, StoreDef> }) {
+    return {
+      get objectStoreNames() {
+        const names = Array.from(dbRecord.stores.keys());
+        return {
+          contains: (name: string) => names.includes(name),
+        };
+      },
+      createObjectStore(name: string, opts: { keyPath: string }) {
+        const storeDef: StoreDef = { keyPath: opts.keyPath, rows: new Map(), indexes: new Map() };
+        dbRecord.stores.set(name, storeDef);
+        return wrapStore(storeDef, () => {});
+      },
+      transaction(storeName: string) {
+        const tx: any = {
+          oncomplete: null,
+          onerror: null,
+          objectStore(name = storeName) {
+            const def = dbRecord.stores.get(name);
+            if (!def) throw new Error(`Missing object store ${name}`);
+            return wrapStore(def, scheduleComplete);
+          },
+        };
+        let pendingOps = 0;
+        let scheduled = false;
+        function scheduleComplete() {
+          pendingOps += 1;
+          queueMicrotask(() => {
+            pendingOps -= 1;
+            if (pendingOps === 0 && !scheduled) {
+              scheduled = true;
+              queueMicrotask(() => tx.oncomplete?.({ target: tx }));
+            }
+          });
+        }
+        return tx;
+      },
+      close() {},
+      onversionchange: null,
+    };
+  }
+
+  function wrapStore(def: StoreDef, notifyOp: () => void) {
+    return {
+      get indexNames() {
+        const names = Array.from(def.indexes.keys());
+        return { contains: (name: string) => names.includes(name) };
+      },
+      createIndex(name: string, keyPath: string | string[]) {
+        def.indexes.set(name, keyPath);
+      },
+      index(name: string) {
+        const idxPath = def.indexes.get(name);
+        if (!idxPath) throw new Error(`Missing index ${name}`);
+        return {
+          getAll(range?: { __only?: unknown }) {
+            return makeRequest(() => {
+              const all = Array.from(def.rows.values()).map((r) => structuredClone(r));
+              if (!range || !('__only' in range)) return all;
+              const target = Array.isArray(idxPath)
+                ? JSON.stringify(range.__only)
+                : String(range.__only);
+              return all.filter((row) => resolveKeyPath(row, idxPath) === target);
+            }, notifyOp);
+          },
+        };
+      },
+      put(val: any) {
+        return makeRequest(() => {
+          const key = resolveKeyPath(val, def.keyPath);
+          def.rows.set(key, structuredClone(val));
+          return key;
+        }, notifyOp);
+      },
+      get(key: string) {
+        return makeRequest(() => {
+          const hit = def.rows.get(String(key));
+          return hit ? structuredClone(hit) : undefined;
+        }, notifyOp);
+      },
+      delete(key: string) {
+        return makeRequest(() => {
+          def.rows.delete(String(key));
+          return undefined;
+        }, notifyOp);
+      },
+      getAll() {
+        return makeRequest(
+          () => Array.from(def.rows.values()).map((r) => structuredClone(r)),
+          notifyOp
+        );
+      },
+    };
+  }
+
+  const mockIdb = {
+    open(name: string, version = 1) {
+      const req: any = {
+        result: null,
+        error: null,
+        transaction: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onblocked: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let record = databases.get(name);
+        const needsUpgrade = !record || record.version < version;
+        if (!record) {
+          record = { version, stores: new Map() };
+          databases.set(name, record);
+        } else if (record.version < version) {
+          record.version = version;
+        }
+        const db = makeDatabase(record);
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+
+  Object.defineProperty(globalThis, 'indexedDB', { value: mockIdb, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'IDBKeyRange', { value: MockKeyRange, configurable: true, writable: true });
+
+  return () => {
+    if (prevIdb === undefined) {
+      delete (globalThis as any).indexedDB;
+    } else {
+      Object.defineProperty(globalThis, 'indexedDB', { value: prevIdb, configurable: true, writable: true });
+    }
+    if (prevKeyRange === undefined) {
+      delete (globalThis as any).IDBKeyRange;
+    } else {
+      Object.defineProperty(globalThis, 'IDBKeyRange', { value: prevKeyRange, configurable: true, writable: true });
+    }
+  };
+}
 
 const TEST_PORT = 4400 + crypto.randomInt(0, 200);
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
@@ -469,6 +657,108 @@ async function runTests() {
       assert.ok(buyAgainBeta.data.shoppingList);
       assert.equal(buyAgainBeta.data.shoppingList.items.length, 1);
       assert.equal(buyAgainBeta.data.shoppingList.items[0].estimatedPrice, 122);
+    });
+
+    // TEST 4: IndexedDB barcode scan queue persists during unstable network & syncs cleanly when restored
+    await check('4. IndexedDB queue stores barcode scans when unstable and syncs FIFO on recovery', async () => {
+      const restoreIdb = installMockIndexedDB();
+      try {
+        assert.equal(isIndexedDBAvailable(), true);
+        assert.equal(isRetryableHttpStatus(503), true);
+        assert.equal(isRetryableHttpStatus(404), false);
+        assert.equal(isNetworkOfflineError(new TypeError('Failed to fetch')), true);
+
+        const shopperCallerId = regS1.data.user.id;
+        // Start from a clean cart on Alpha A1
+        const clearRes = await api('/api/shopper/cart/new', {
+          method: 'POST',
+          token: shopper1Token,
+          body: JSON.stringify({ branchId: branchA1Id }),
+        });
+        assert.equal(clearRes.status, 200);
+
+        const q1 = await enqueueBarcodeScan({
+          branchId: branchA1Id,
+          callerId: shopperCallerId,
+          barcode: milkBarcode,
+          productName: 'Alpha Milk 1L',
+          quantity: 2,
+        });
+        const q2 = await enqueueBarcodeScan({
+          branchId: branchA1Id,
+          callerId: shopperCallerId,
+          barcode: honeyBarcode,
+          productName: 'Organic Honey 500g',
+          quantity: 1,
+        });
+        assert.ok(q1.clientScanId);
+        assert.ok(q2.seq > q1.seq);
+        assert.equal(await getPendingQueueCount(branchA1Id, shopperCallerId), 2);
+
+        const getShopperHeaders = () => ({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${shopper1Token}`,
+        });
+
+        // Attempt 1: Gateway returns 503 Service Unavailable -> both scans stay queued, retryCount increments
+        const pass503 = await syncOfflineQueue({
+          branchId: branchA1Id,
+          callerId: shopperCallerId,
+          getHeaders: getShopperHeaders,
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ error: 'Upstream unavailable' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            })) as typeof fetch,
+        });
+        assert.equal(pass503.syncedCount, 0);
+        assert.equal(pass503.failedCount, 1);
+        assert.equal(pass503.remaining.length, 2);
+        assert.equal(pass503.remaining[0].retryCount, 1);
+        assert.equal(pass503.remaining[0].lastError, 'HTTP 503');
+
+        // Attempt 2: Transient TypeError drop -> both scans stay queued, retryCount increments to 2
+        const passDrop = await syncOfflineQueue({
+          branchId: branchA1Id,
+          callerId: shopperCallerId,
+          getHeaders: getShopperHeaders,
+          fetchImpl: (async () => {
+            throw new TypeError('Failed to fetch');
+          }) as typeof fetch,
+        });
+        assert.equal(passDrop.syncedCount, 0);
+        assert.equal(passDrop.failedCount, 1);
+        assert.equal(passDrop.connectivityLost, true);
+        assert.equal(passDrop.remaining.length, 2);
+        assert.equal(passDrop.remaining[0].retryCount, 2);
+
+        // Attempt 3: Connection restored -> replays FIFO to real backend
+        const passOnline = await syncOfflineQueue({
+          branchId: branchA1Id,
+          callerId: shopperCallerId,
+          getHeaders: getShopperHeaders,
+          fetchImpl: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const fullUrl = url.startsWith('http') ? url : `${BASE_URL}${url}`;
+            return fetch(fullUrl, init);
+          }) as typeof fetch,
+        });
+        assert.equal(passOnline.syncedCount, 2);
+        assert.equal(passOnline.failedCount, 0);
+        assert.equal(passOnline.remaining.length, 0);
+        assert.equal(await getPendingQueueCount(branchA1Id, shopperCallerId), 0);
+        assert.equal((await getOfflineQueue(branchA1Id, shopperCallerId)).length, 0);
+
+        // Verify server cart has authoritative locked promo prices (2 * 120 + 1 * 450 = 690)
+        const cartRes = await api(`/api/shopper/cart?branchId=${branchA1Id}`, {
+          token: shopper1Token,
+        });
+        assert.equal(cartRes.status, 200);
+        assert.equal(cartRes.data.items.length, 2);
+        assert.equal(cartRes.data.finalTotal, 690);
+      } finally {
+        restoreIdb();
+      }
     });
   } finally {
     killProc(serverProc);

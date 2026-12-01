@@ -23,8 +23,8 @@ import { triggerPriceCheckHaptic, triggerScanSuccessHaptic } from '../utils/hapt
 import {
   OfflineQueueOperation,
   enqueueOfflineOperation,
+  enqueueBarcodeScan,
   getOfflineQueue,
-  removeOfflineQueueItem,
   clearOfflineQueueForBranch,
   saveOfflineCartSnapshot,
   loadOfflineCartSnapshot,
@@ -33,6 +33,10 @@ import {
   saveOfflineShoppingLists,
   loadOfflineShoppingLists,
   isNetworkOfflineError,
+  isRetryableHttpStatus,
+  fetchWithTimeout,
+  syncOfflineQueue,
+  registerOfflineAutoSync,
 } from '../utils/offlineQueue';
 import {
   computeBudgetSummary,
@@ -635,16 +639,20 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         setSyncStatus('syncing');
         setSyncProgress({ completed: 0, total: 1 });
         try {
-          const res = await fetch('/api/shopper/cart/sync', {
-            method: 'POST',
-            headers: getGuestHeaders(),
-            body: JSON.stringify({
-              branchId: activeBranchId,
-              cartId: snapshot.id,
-              items: snapshot.items,
-              budgetLimit: snapshot.budgetLimit,
-            }),
-          });
+          const res = await fetchWithTimeout(
+            '/api/shopper/cart/sync',
+            {
+              method: 'POST',
+              headers: getGuestHeaders(),
+              body: JSON.stringify({
+                branchId: activeBranchId,
+                cartId: snapshot.id,
+                items: snapshot.items,
+                budgetLimit: snapshot.budgetLimit,
+              }),
+            },
+            8000
+          );
           if (res.ok) {
             const synced = await res.json();
             setCart(synced);
@@ -657,10 +665,10 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               setSyncStatus((prev) => (prev === 'synced' ? 'idle' : prev));
             }, 4000);
           } else {
-            setSyncStatus('error');
+            setSyncStatus(isRetryableHttpStatus(res.status) && !navigator.onLine ? 'queued' : 'error');
           }
-        } catch {
-          setSyncStatus(navigator.onLine ? 'error' : 'queued');
+        } catch (err) {
+          setSyncStatus(!navigator.onLine || isNetworkOfflineError(err) ? 'queued' : 'error');
         } finally {
           setIsSyncingCart(false);
           setSyncProgress(null);
@@ -672,192 +680,36 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       setSyncStatus('syncing');
       setSyncProgress({ completed: 0, total: queue.length });
 
-      let workingCart: Cart | null =
-        cartRef.current && !cartRef.current.id.startsWith('offline-cart-')
-          ? cartRef.current
-          : null;
-      let completedCount = 0;
-      let syncedAnyListOp = false;
-      const offlineListIdMap = new Map<string, string>();
-
-      const ensureServerCart = async (): Promise<Cart | null> => {
-        if (workingCart && !workingCart.id.startsWith('offline-cart-')) {
-          return workingCart;
-        }
-        const res = await fetch(`/api/shopper/cart?branchId=${activeBranchId}`, {
-          headers: getGuestHeaders(),
-        });
-        if (!res.ok) return null;
-        const serverCart: Cart = await res.json();
-        workingCart = serverCart;
-        return serverCart;
-      };
-
       try {
-        for (const op of queue) {
-          if (!navigator.onLine) {
-            throw new TypeError('Offline while syncing queue');
-          }
+        const result = await syncOfflineQueue({
+          branchId: activeBranchId,
+          callerId: callerIdSnapshot,
+          getHeaders: getGuestHeaders,
+          initialCart: cartRef.current,
+          timeoutMs: 8000,
+          onProgress: (progress) => setSyncProgress(progress),
+          onQueueChanged: (remaining) => setQueuedOps(remaining),
+          onCartUpdated: (updatedCart) => setCart(updatedCart),
+          onCartFinished: (closedCart, summary) => {
+            setLastClosedCartId(closedCart.id);
+            setCart(null);
+            if (summary && onOfflineFinishSynced) {
+              onOfflineFinishSynced(summary);
+            }
+          },
+          onListMutationSynced: () => {
+            void loadShoppingLists();
+          },
+        });
 
-          let res: Response | null = null;
-          let isListMutation = false;
+        setQueuedOps(result.remaining);
 
-          if (op.action === 'scan_add' && op.barcode) {
-            const serverCart = workingCart && !workingCart.id.startsWith('offline-cart-') ? workingCart : null;
-            res = await fetch('/api/shopper/cart/add', {
-              method: 'POST',
-              headers: getGuestHeaders(),
-              body: JSON.stringify({
-                branchId: activeBranchId,
-                barcode: op.barcode,
-                quantity: op.quantity ?? 1,
-                cartId: serverCart?.id,
-              }),
-            });
-          } else if (op.action === 'update_qty') {
-            const serverCart = await ensureServerCart();
-            if (serverCart) {
-              const matchedItem = serverCart.items.find(
-                (it) => it.id === op.itemId || (op.barcode && it.barcode === op.barcode)
-              );
-              if (matchedItem) {
-                res = await fetch('/api/shopper/cart/quantity', {
-                  method: 'PUT',
-                  headers: getGuestHeaders(),
-                  body: JSON.stringify({
-                    cartId: serverCart.id,
-                    itemId: matchedItem.id,
-                    quantity: op.quantity ?? 0,
-                  }),
-                });
-              } else {
-                // Item no longer exists on server; mark op resolved
-                await removeOfflineQueueItem(op.id);
-              }
-            }
-          } else if (op.action === 'set_budget') {
-            const serverCart = await ensureServerCart();
-            if (serverCart) {
-              res = await fetch('/api/shopper/cart/budget', {
-                method: 'POST',
-                headers: getGuestHeaders(),
-                body: JSON.stringify({
-                  cartId: serverCart.id,
-                  budgetLimit: op.budgetLimit ?? null,
-                }),
-              });
-            }
-          } else if (op.action === 'clear_cart') {
-            const serverCart = await ensureServerCart();
-            if (serverCart) {
-              res = await fetch(`/api/shopper/cart/${serverCart.id}`, {
-                method: 'DELETE',
-                headers: getGuestHeaders(),
-              });
-            }
-          } else if (op.action === 'lock_cart') {
-            const serverCart = await ensureServerCart();
-            if (serverCart) {
-              res = await fetch('/api/shopper/cart/lock', {
-                method: 'POST',
-                headers: getGuestHeaders(),
-                body: JSON.stringify({ cartId: serverCart.id }),
-              });
-            }
-          } else if (op.action === 'finish_cart') {
-            const serverCart = await ensureServerCart();
-            if (serverCart) {
-              res = await fetch('/api/shopper/cart/finish', {
-                method: 'POST',
-                headers: getGuestHeaders(),
-                body: JSON.stringify({ cartId: serverCart.id }),
-              });
-            }
-          } else if (op.action === 'list_create') {
-            isListMutation = true;
-            res = await fetch('/api/shopper/shopping-lists', {
-              method: 'POST',
-              headers: getGuestHeaders(),
-              body: JSON.stringify({
-                title: op.listTitle || 'Shopping List',
-                canEdit: op.listCanEdit ?? true,
-                branchId: activeBranchId,
-                sourceType: 'blank',
-                items: op.listItems || [],
-              }),
-            });
-          } else if (op.action === 'list_update') {
-            isListMutation = true;
-            const resolvedListId = (op.listId && offlineListIdMap.get(op.listId)) || op.listId;
-            if (resolvedListId && !resolvedListId.startsWith('offline-list-')) {
-              res = await fetch(`/api/shopper/shopping-lists/${resolvedListId}`, {
-                method: 'PUT',
-                headers: getGuestHeaders(),
-                body: JSON.stringify({
-                  items: op.listItems,
-                  canEdit: op.listCanEdit,
-                  title: op.listTitle,
-                }),
-              });
-            } else {
-              await removeOfflineQueueItem(op.id);
-            }
-          }
-
-          if (res) {
-            if (res.ok) {
-              const payload = await res.json();
-              if (isListMutation) {
-                syncedAnyListOp = true;
-                if (op.action === 'list_create' && op.listId && payload?.id) {
-                  offlineListIdMap.set(op.listId, payload.id);
-                }
-                await removeOfflineQueueItem(op.id);
-              } else {
-                const updatedCart: Cart = payload?.cart ? payload.cart : payload;
-                workingCart = updatedCart;
-                if (op.action === 'finish_cart') {
-                  setLastClosedCartId(updatedCart.id);
-                  if (payload?.summary && onOfflineFinishSynced) {
-                    onOfflineFinishSynced({
-                      ...payload.summary,
-                      pendingOfflineFinish: false,
-                      source: 'finish_button',
-                    });
-                  }
-                  setCart(null);
-                } else {
-                  setCart(updatedCart);
-                }
-                await saveOfflineCartSnapshot(activeBranchId, callerIdSnapshot, updatedCart);
-                await removeOfflineQueueItem(op.id);
-              }
-            } else if (res.status >= 400 && res.status < 500) {
-              // Remove permanently invalid queued operation so queue does not stall
-              await removeOfflineQueueItem(op.id);
-            } else {
-              throw new Error(`Server error ${res.status}`);
-            }
-          }
-
-          completedCount += 1;
-          setSyncProgress({ completed: completedCount, total: queue.length });
-          const remaining = await getOfflineQueue(activeBranchId, callerIdSnapshot);
-          setQueuedOps(remaining);
-        }
-
-        const remainingAfter = await getOfflineQueue(activeBranchId, callerIdSnapshot);
-        setQueuedOps(remainingAfter);
-
-        if (remainingAfter.length === 0) {
-          if (workingCart) {
-            setCart(workingCart);
-            await saveOfflineCartSnapshot(activeBranchId, callerIdSnapshot, workingCart);
-          } else {
+        if (result.remaining.length === 0) {
+          if (result.workingCart && !result.finishedCartSummary) {
+            setCart(result.workingCart);
+            await saveOfflineCartSnapshot(activeBranchId, callerIdSnapshot, result.workingCart);
+          } else if (!result.finishedCartSummary) {
             await loadCart();
-          }
-          if (syncedAnyListOp) {
-            await loadShoppingLists();
           }
           setSyncStatus('synced');
           setSyncNotice(t.cartSyncSuccess);
@@ -866,7 +718,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             setSyncStatus((prev) => (prev === 'synced' ? 'idle' : prev));
           }, 4000);
         } else {
-          setSyncStatus(navigator.onLine ? 'error' : 'queued');
+          setSyncStatus(!navigator.onLine || result.connectivityLost ? 'queued' : 'error');
         }
       } catch (err) {
         console.warn('Offline queue sync interrupted:', err);
@@ -886,22 +738,28 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     return promise;
   }, [branch?.id, currentCallerId, token, t.cartSyncSuccess]);
 
-  // Offline / Online listeners & auto-sync when connectivity returns
+  // Offline / Online listeners, unstable-network backoff retries & auto-sync when connectivity returns
   useEffect(() => {
-    const handleOnline = () => {
-      setIsOffline(false);
-      void syncOfflineCartToServer();
-    };
-    const handleOffline = () => {
-      setIsOffline(true);
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, [syncOfflineCartToServer]);
+    if (!branch) {
+      const handleOnline = () => setIsOffline(false);
+      const handleOffline = () => setIsOffline(true);
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
+      return () => {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+      };
+    }
+
+    return registerOfflineAutoSync({
+      branchId: branch.id,
+      callerId: currentCallerId,
+      onConnectivityChange: (online) => {
+        setIsOffline(!online);
+      },
+      onSyncNeeded: () => syncOfflineCartToServer(),
+    });
+  }, [branch?.id, currentCallerId, syncOfflineCartToServer]);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -1176,10 +1034,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
     setCart(baseCart);
     await saveOfflineCartSnapshot(activeBranch.id, currentCallerId, baseCart);
-    await enqueueOfflineOperation({
+    await enqueueBarcodeScan({
       branchId: activeBranch.id,
       callerId: currentCallerId,
-      action: 'scan_add',
       barcode: product.barcode,
       productName: product.name,
       quantity: quantityToAdd,
@@ -1193,7 +1050,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     return baseCart;
   };
 
-  // Dedicated Add-to-Cart action by barcode (works online & offline regardless of activeTab)
+  // Dedicated Add-to-Cart action by barcode (works online & queues in IndexedDB when offline/unstable)
   const addBarcodeToCart = async (barcode: string, quantity = 1) => {
     if (!branch) {
       onOpenStoreModal();
@@ -1204,7 +1061,15 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
     if (isOffline || !navigator.onLine || queuedOps.length > 0) {
       if (!localProd) {
-        showScanError(t.noProductFound);
+        await enqueueBarcodeScan({
+          branchId: branch.id,
+          callerId: currentCallerId,
+          barcode,
+          quantity,
+        });
+        setQueuedOps(await getOfflineQueue(branch.id, currentCallerId));
+        setSyncStatus('queued');
+        triggerScanSuccessHaptic();
         return;
       }
       await queueOfflineProductAdd(localProd, quantity);
@@ -1212,11 +1077,33 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
 
     try {
-      const res = await fetch('/api/shopper/cart/add', {
-        method: 'POST',
-        headers: getGuestHeaders(),
-        body: JSON.stringify({ branchId: branch.id, barcode, quantity, cartId: cart?.id }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/shopper/cart/add',
+        {
+          method: 'POST',
+          headers: getGuestHeaders(),
+          body: JSON.stringify({ branchId: branch.id, barcode, quantity, cartId: cart?.id }),
+        },
+        7000
+      );
+
+      if (isRetryableHttpStatus(res.status)) {
+        if (localProd) {
+          await queueOfflineProductAdd(localProd, quantity);
+        } else {
+          await enqueueBarcodeScan({
+            branchId: branch.id,
+            callerId: currentCallerId,
+            barcode,
+            quantity,
+          });
+          setQueuedOps(await getOfflineQueue(branch.id, currentCallerId));
+          setSyncStatus('queued');
+          triggerScanSuccessHaptic();
+        }
+        return;
+      }
+
       const updatedCart = await res.json();
       if (res.ok) {
         setCart(updatedCart);
@@ -1234,9 +1121,21 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         showScanError(updatedCart.error || t.noProductFound);
       }
     } catch (err: any) {
-      if (isNetworkOfflineError(err) && localProd) {
-        setIsOffline(true);
-        await queueOfflineProductAdd(localProd, quantity);
+      if (isNetworkOfflineError(err)) {
+        if (!navigator.onLine) setIsOffline(true);
+        if (localProd) {
+          await queueOfflineProductAdd(localProd, quantity);
+        } else {
+          await enqueueBarcodeScan({
+            branchId: branch.id,
+            callerId: currentCallerId,
+            barcode,
+            quantity,
+          });
+          setQueuedOps(await getOfflineQueue(branch.id, currentCallerId));
+          setSyncStatus('queued');
+          triggerScanSuccessHaptic();
+        }
       } else {
         showScanError(err?.message || t.noProductFound);
       }
@@ -1391,16 +1290,27 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
 
     try {
-      const res = await fetch('/api/shopper/cart/add', {
-        method: 'POST',
-        headers: getGuestHeaders(),
-        body: JSON.stringify({
-          branchId: branch.id,
-          barcode: matchedProduct.barcode,
-          quantity: command.quantity,
-          cartId: cart?.id,
-        }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/shopper/cart/add',
+        {
+          method: 'POST',
+          headers: getGuestHeaders(),
+          body: JSON.stringify({
+            branchId: branch.id,
+            barcode: matchedProduct.barcode,
+            quantity: command.quantity,
+            cartId: cart?.id,
+          }),
+        },
+        7000
+      );
+      if (isRetryableHttpStatus(res.status)) {
+        await queueOfflineProductAdd(matchedProduct, command.quantity);
+        return {
+          ok: true,
+          message: `${t.voiceAddedPrefix} ${command.quantity} × ${matchedProduct.name} ${t.voiceToCartSuffix}`,
+        };
+      }
       const updatedCart = await res.json();
       if (res.ok) {
         setCart(updatedCart);
@@ -1420,7 +1330,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       return { ok: false, message: updatedCart.error || t.noProductFound };
     } catch (err: any) {
       if (isNetworkOfflineError(err)) {
-        setIsOffline(true);
+        if (!navigator.onLine) setIsOffline(true);
         await queueOfflineProductAdd(matchedProduct, command.quantity);
         return {
           ok: true,
@@ -1493,11 +1403,19 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
 
     try {
-      const res = await fetch('/api/shopper/cart/quantity', {
-        method: 'PUT',
-        headers: getGuestHeaders(),
-        body: JSON.stringify({ cartId: cart.id, itemId, quantity: newQty }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/shopper/cart/quantity',
+        {
+          method: 'PUT',
+          headers: getGuestHeaders(),
+          body: JSON.stringify({ cartId: cart.id, itemId, quantity: newQty }),
+        },
+        7000
+      );
+      if (isRetryableHttpStatus(res.status)) {
+        await applyOfflineQuantityUpdate(cart, itemId, newQty);
+        return;
+      }
       if (res.ok) {
         const updated = await res.json();
         setCart(updated);
@@ -1506,7 +1424,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       }
     } catch (err) {
       if (isNetworkOfflineError(err)) {
-        setIsOffline(true);
+        if (!navigator.onLine) setIsOffline(true);
         await applyOfflineQuantityUpdate(cart, itemId, newQty);
       }
     }

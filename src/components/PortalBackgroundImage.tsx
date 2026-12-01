@@ -12,18 +12,17 @@ export type { VisualPortal };
 
 const SCRIM_BY_PORTAL: Record<VisualPortal, string> = {
   shopper:
-    'bg-gradient-to-br from-emerald-950/75 via-teal-950/60 to-slate-950/78 dark:from-emerald-950/86 dark:via-slate-950/82 dark:to-teal-950/88',
+    'bg-gradient-to-br from-emerald-950/68 via-slate-950/58 to-slate-950/76 dark:from-emerald-950/80 dark:via-slate-950/76 dark:to-slate-950/86',
   staff:
-    'bg-gradient-to-br from-slate-950/82 via-blue-950/72 to-slate-950/84',
+    'bg-gradient-to-br from-slate-950/72 via-blue-950/62 to-slate-950/78',
   management:
-    'bg-gradient-to-br from-slate-950/82 via-blue-950/72 to-slate-950/84',
+    'bg-gradient-to-br from-slate-950/72 via-blue-950/62 to-slate-950/78',
   admin:
-    'bg-gradient-to-br from-slate-950/86 via-indigo-950/78 to-slate-950/90',
+    'bg-gradient-to-br from-slate-950/76 via-indigo-950/66 to-slate-950/82',
 };
 
 /**
- * Conditionally preloads a single responsive WebP sign-in backdrop ONLY if real user photos exist
- * in src/assets/images/photos/. Never issues network requests for nonexistent assets.
+ * Preloads the portal sign-in backdrop photograph so the login/welcome screen paints immediately.
  */
 export function usePreloadPortalSignInImage(portal: VisualPortal): void {
   useEffect(() => {
@@ -36,9 +35,13 @@ export function usePreloadPortalSignInImage(portal: VisualPortal): void {
     const link = document.createElement('link');
     link.rel = 'preload';
     link.as = 'image';
-    link.type = 'image/webp';
-    link.setAttribute('imagesrcset', `${picked.mobileUrl} 800w, ${picked.desktopUrl} 1600w`);
-    link.setAttribute('imagesizes', '100vw');
+    if (picked.isResponsiveWebp) {
+      link.type = 'image/webp';
+      link.setAttribute('imagesrcset', `${picked.mobileUrl} 800w, ${picked.desktopUrl} 1600w`);
+      link.setAttribute('imagesizes', '100vw');
+    } else {
+      link.href = picked.desktopUrl;
+    }
     link.setAttribute('data-smartcart-portal-preload', 'true');
     document.head.appendChild(link);
 
@@ -52,18 +55,19 @@ interface PortalBackgroundImageProps {
   portal: VisualPortal;
   variant: PortalPhotoVariant;
   priority?: boolean;
+  ambient?: boolean;
   sizes?: string;
 }
 
 /**
- * Renders a user-supplied responsive WebP photo (selected once per mount) from
- * src/assets/images/photos/ with WCAG AA gradient scrim, or falls back cleanly to
- * the plain portal gradient when no photo files exist yet.
+ * Renders a real bundled retail/workspace photograph (or user-supplied WebP override)
+ * with WCAG AA measured contrast scrims, falling back to the CSS portal gradient on load error.
  */
 export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
   portal,
   variant,
   priority = false,
+  ambient = false,
   sizes = variant === 'banner' ? '(max-width: 768px) 100vw, 1280px' : '100vw',
 }) => {
   const { language } = useTranslation();
@@ -78,6 +82,11 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
 
   const showPhoto = Boolean(selectedPhoto && !hasError);
   const altText = selectedPhoto ? (language === 'sw' ? selectedPhoto.altSw : selectedPhoto.altEn) : '';
+  const scrimClass = selectedPhoto
+    ? ambient
+      ? selectedPhoto.ambientScrimClass
+      : selectedPhoto.scrimClass || SCRIM_BY_PORTAL[portal]
+    : SCRIM_BY_PORTAL[portal];
 
   return (
     <div
@@ -92,14 +101,30 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
     >
       {showPhoto && selectedPhoto && (
         <>
-          <picture>
-            <source
-              type="image/webp"
-              srcSet={`${selectedPhoto.mobileUrl} 800w, ${selectedPhoto.desktopUrl} 1600w`}
-              sizes={sizes}
-            />
+          {selectedPhoto.isResponsiveWebp ? (
+            <picture>
+              <source
+                type="image/webp"
+                srcSet={`${selectedPhoto.mobileUrl} 800w, ${selectedPhoto.desktopUrl} 1600w`}
+                sizes={sizes}
+              />
+              <img
+                src={selectedPhoto.mobileUrl}
+                alt={altText}
+                width={selectedPhoto.width}
+                height={selectedPhoto.height}
+                loading={priority ? 'eager' : 'lazy'}
+                decoding="async"
+                fetchPriority={priority ? 'high' : 'auto'}
+                referrerPolicy="no-referrer"
+                onError={() => setHasError(true)}
+                style={{ objectPosition: selectedPhoto.objectPosition }}
+                className="w-full h-full object-cover"
+              />
+            </picture>
+          ) : (
             <img
-              src={selectedPhoto.mobileUrl}
+              src={selectedPhoto.desktopUrl}
               alt={altText}
               width={selectedPhoto.width}
               height={selectedPhoto.height}
@@ -111,8 +136,8 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
               style={{ objectPosition: selectedPhoto.objectPosition }}
               className="w-full h-full object-cover"
             />
-          </picture>
-          <div className={`absolute inset-0 ${selectedPhoto.scrimClass || SCRIM_BY_PORTAL[portal]}`} />
+          )}
+          <div className={`absolute inset-0 ${scrimClass}`} />
         </>
       )}
     </div>

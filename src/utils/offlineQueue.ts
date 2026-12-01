@@ -1,6 +1,6 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
-import { Cart, EnrichedProduct, ShoppingList, ShoppingListItem } from '../types';
+import { Cart, EnrichedProduct, GoodbyeSummaryData, ShoppingList, ShoppingListItem } from '../types';
 
 export type OfflineQueueActionType =
   | 'scan_add'
@@ -27,10 +27,51 @@ export interface OfflineQueueOperation {
   listTitle?: string;
   listCanEdit?: boolean;
   listItems?: ShoppingListItem[];
+  retryCount?: number;
+  lastError?: string | null;
+  lastAttemptAt?: string | null;
+  clientScanId?: string;
   createdAt: string;
 }
 
-export type NewOfflineQueueOperation = Omit<OfflineQueueOperation, 'id' | 'seq' | 'createdAt'>;
+export type NewOfflineQueueOperation = Omit<
+  OfflineQueueOperation,
+  'id' | 'seq' | 'createdAt' | 'retryCount' | 'lastError' | 'lastAttemptAt'
+>;
+
+export interface EnqueueBarcodeScanParams {
+  branchId: string;
+  callerId: string;
+  barcode: string;
+  quantity?: number;
+  productName?: string;
+  clientScanId?: string;
+}
+
+export interface OfflineQueueSyncOptions {
+  branchId: string;
+  callerId: string;
+  getHeaders: () => Record<string, string>;
+  initialCart?: Cart | null;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  onProgress?: (progress: { completed: number; total: number }) => void;
+  onQueueChanged?: (remaining: OfflineQueueOperation[]) => void;
+  onCartUpdated?: (cart: Cart) => void;
+  onCartFinished?: (cart: Cart, summary?: GoodbyeSummaryData) => void;
+  onListMutationSynced?: () => void;
+}
+
+export interface OfflineQueueSyncResult {
+  syncedCount: number;
+  failedCount: number;
+  remaining: OfflineQueueOperation[];
+  workingCart: Cart | null;
+  finishedCartSummary?: GoodbyeSummaryData;
+  syncedAnyListOp: boolean;
+  connectivityLost: boolean;
+  lastError?: string;
+}
 
 interface CartSnapshotRecord {
   key: string;
@@ -53,7 +94,7 @@ interface ShoppingListsCacheRecord {
 }
 
 const DB_NAME = 'smartcart_offline_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_QUEUE = 'scan_queue';
 const STORE_CARTS = 'cart_snapshots';
 const STORE_PRODUCTS = 'product_cache';
@@ -65,31 +106,79 @@ const FALLBACK_PRODUCTS_KEY = 'smartcart_idb_fallback_products';
 const FALLBACK_LISTS_KEY = 'smartcart_idb_fallback_lists';
 
 let seqCounter = 0;
+const activeSyncLocks = new Map<string, Promise<OfflineQueueSyncResult>>();
 
-function hasIndexedDB(): boolean {
+function getIndexedDBFactory(): IDBFactory | null {
   try {
-    return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+    if (typeof globalThis !== 'undefined' && 'indexedDB' in globalThis && globalThis.indexedDB) {
+      return globalThis.indexedDB;
+    }
+    if (typeof window !== 'undefined' && window.indexedDB) {
+      return window.indexedDB;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+export function isIndexedDBAvailable(): boolean {
+  return getIndexedDBFactory() !== null;
+}
+
+function isBrowserNavigatorOnline(): boolean {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+      return navigator.onLine;
+    }
+    return true;
+  } catch {
+    return true;
   }
 }
 
 function openOfflineDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (!hasIndexedDB()) {
+    const idb = getIndexedDBFactory();
+    if (!idb) {
       reject(new Error('IndexedDB is not supported'));
       return;
     }
 
-    const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+    let request: IDBOpenDBRequest;
+    try {
+      request = idb.open(DB_NAME, DB_VERSION);
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('Failed to open IndexedDB'));
+      return;
+    }
 
     request.onupgradeneeded = () => {
       const db = request.result;
+      const tx = request.transaction;
+
+      let queueStore: IDBObjectStore;
       if (!db.objectStoreNames.contains(STORE_QUEUE)) {
-        const queueStore = db.createObjectStore(STORE_QUEUE, { keyPath: 'id' });
+        queueStore = db.createObjectStore(STORE_QUEUE, { keyPath: 'id' });
+      } else if (tx) {
+        queueStore = tx.objectStore(STORE_QUEUE);
+      } else {
+        return;
+      }
+
+      if (!queueStore.indexNames.contains('by_branch')) {
         queueStore.createIndex('by_branch', 'branchId', { unique: false });
+      }
+      if (!queueStore.indexNames.contains('by_caller')) {
         queueStore.createIndex('by_caller', 'callerId', { unique: false });
       }
+      if (!queueStore.indexNames.contains('by_branch_caller')) {
+        queueStore.createIndex('by_branch_caller', ['branchId', 'callerId'], { unique: false });
+      }
+      if (!queueStore.indexNames.contains('by_seq')) {
+        queueStore.createIndex('by_seq', 'seq', { unique: false });
+      }
+
       if (!db.objectStoreNames.contains(STORE_CARTS)) {
         db.createObjectStore(STORE_CARTS, { keyPath: 'key' });
       }
@@ -101,13 +190,27 @@ function openOfflineDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore close error
+        }
+      };
+      resolve(db);
+    };
+    request.onblocked = () => {
+      reject(new Error('IndexedDB upgrade blocked'));
+    };
     request.onerror = () => reject(request.error || new Error('Failed to open IndexedDB'));
   });
 }
 
 function readFallbackJson<T>(key: string, fallback: T): T {
   try {
+    if (typeof localStorage === 'undefined') return fallback;
     const raw = localStorage.getItem(key);
     return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
@@ -117,14 +220,19 @@ function readFallbackJson<T>(key: string, fallback: T): T {
 
 function writeFallbackJson(key: string, value: unknown): void {
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // Ignore storage quota errors
   }
 }
 
+export function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
 export function isNetworkOfflineError(err: unknown): boolean {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isBrowserNavigatorOnline()) {
     return true;
   }
   if (err instanceof TypeError) {
@@ -132,7 +240,9 @@ export function isNetworkOfflineError(err: unknown): boolean {
   }
   if (err && typeof err === 'object' && 'name' in err) {
     const name = String((err as { name?: unknown }).name || '');
-    if (name === 'AbortError' || name === 'TypeError') return true;
+    if (name === 'AbortError' || name === 'TimeoutError' || name === 'TypeError') {
+      return true;
+    }
   }
   const msg =
     err && typeof err === 'object' && 'message' in err
@@ -142,19 +252,85 @@ export function isNetworkOfflineError(err: unknown): boolean {
     msg.includes('failed to fetch') ||
     msg.includes('network') ||
     msg.includes('load failed') ||
-    msg.includes('offline')
+    msg.includes('offline') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed')
   );
+}
+
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 7000,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, Math.max(250, timeoutMs));
+
+  try {
+    return await fetchImpl(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function checkServerConnectivity(
+  timeoutMs = 4000,
+  fetchImpl: typeof fetch = fetch
+): Promise<boolean> {
+  if (!isBrowserNavigatorOnline()) {
+    return false;
+  }
+  try {
+    const res = await fetchWithTimeout('/healthz', { cache: 'no-store' }, timeoutMs, fetchImpl);
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function enqueueOfflineOperation(
   op: NewOfflineQueueOperation
 ): Promise<OfflineQueueOperation> {
   seqCounter += 1;
+  const nowIso = new Date().toISOString();
   const entry: OfflineQueueOperation = {
     ...op,
     id: `q_${Date.now()}_${seqCounter}_${Math.random().toString(36).slice(2, 7)}`,
     seq: Date.now() * 1000 + (seqCounter % 1000),
-    createdAt: new Date().toISOString(),
+    retryCount: 0,
+    lastError: null,
+    lastAttemptAt: null,
+    clientScanId:
+      op.clientScanId ||
+      (op.action === 'scan_add'
+        ? `scan_${Date.now()}_${seqCounter}_${Math.random().toString(36).slice(2, 6)}`
+        : undefined),
+    createdAt: nowIso,
   };
 
   try {
@@ -175,6 +351,54 @@ export async function enqueueOfflineOperation(
   return entry;
 }
 
+export async function enqueueBarcodeScan(
+  params: EnqueueBarcodeScanParams
+): Promise<OfflineQueueOperation> {
+  const cleanBarcode = params.barcode.trim();
+  const qty =
+    typeof params.quantity === 'number' && Number.isFinite(params.quantity) && params.quantity > 0
+      ? Math.round(params.quantity)
+      : 1;
+
+  return enqueueOfflineOperation({
+    branchId: params.branchId,
+    callerId: params.callerId,
+    action: 'scan_add',
+    barcode: cleanBarcode,
+    productName: params.productName || cleanBarcode,
+    quantity: qty,
+    clientScanId: params.clientScanId,
+  });
+}
+
+export async function updateOfflineQueueOperation(
+  id: string,
+  patch: Partial<OfflineQueueOperation>
+): Promise<void> {
+  try {
+    const db = await openOfflineDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_QUEUE, 'readwrite');
+      const store = tx.objectStore(STORE_QUEUE);
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const current = getReq.result as OfflineQueueOperation | undefined;
+        if (current) {
+          store.put({ ...current, ...patch, id: current.id });
+        }
+      };
+      getReq.onerror = () => reject(getReq.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    const list = readFallbackJson<OfflineQueueOperation[]>(FALLBACK_QUEUE_KEY, []);
+    const next = list.map((item) => (item.id === id ? { ...item, ...patch, id: item.id } : item));
+    writeFallbackJson(FALLBACK_QUEUE_KEY, next);
+  }
+}
+
 export async function getOfflineQueue(
   branchId: string,
   callerId: string
@@ -183,7 +407,17 @@ export async function getOfflineQueue(
     const db = await openOfflineDB();
     const rows = await new Promise<OfflineQueueOperation[]>((resolve, reject) => {
       const tx = db.transaction(STORE_QUEUE, 'readonly');
-      const req = tx.objectStore(STORE_QUEUE).getAll();
+      const store = tx.objectStore(STORE_QUEUE);
+
+      if (store.indexNames.contains('by_branch_caller')) {
+        const idx = store.index('by_branch_caller');
+        const req = idx.getAll(IDBKeyRange.only([branchId, callerId]));
+        req.onsuccess = () => resolve((req.result || []) as OfflineQueueOperation[]);
+        req.onerror = () => reject(req.error);
+        return;
+      }
+
+      const req = store.getAll();
       req.onsuccess = () => resolve((req.result || []) as OfflineQueueOperation[]);
       req.onerror = () => reject(req.error);
     });
@@ -197,6 +431,41 @@ export async function getOfflineQueue(
       .filter((item) => item.branchId === branchId && item.callerId === callerId)
       .sort((a, b) => a.seq - b.seq);
   }
+}
+
+export async function getAllPendingOfflineOperations(
+  callerId?: string
+): Promise<OfflineQueueOperation[]> {
+  try {
+    const db = await openOfflineDB();
+    const rows = await new Promise<OfflineQueueOperation[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_QUEUE, 'readonly');
+      const store = tx.objectStore(STORE_QUEUE);
+      if (callerId && store.indexNames.contains('by_caller')) {
+        const req = store.index('by_caller').getAll(IDBKeyRange.only(callerId));
+        req.onsuccess = () => resolve((req.result || []) as OfflineQueueOperation[]);
+        req.onerror = () => reject(req.error);
+        return;
+      }
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result || []) as OfflineQueueOperation[]);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return rows
+      .filter((item) => (!callerId ? true : item.callerId === callerId))
+      .sort((a, b) => a.seq - b.seq);
+  } catch {
+    const list = readFallbackJson<OfflineQueueOperation[]>(FALLBACK_QUEUE_KEY, []);
+    return list
+      .filter((item) => (!callerId ? true : item.callerId === callerId))
+      .sort((a, b) => a.seq - b.seq);
+  }
+}
+
+export async function getPendingQueueCount(branchId: string, callerId: string): Promise<number> {
+  const rows = await getOfflineQueue(branchId, callerId);
+  return rows.length;
 }
 
 export async function removeOfflineQueueItem(id: string): Promise<void> {
@@ -226,6 +495,438 @@ export async function clearOfflineQueueForBranch(
   await Promise.all(existing.map((op) => removeOfflineQueueItem(op.id)));
 }
 
+export async function syncOfflineQueue(
+  options: OfflineQueueSyncOptions
+): Promise<OfflineQueueSyncResult> {
+  const lockKey = `${options.callerId}::${options.branchId}`;
+  const inFlight = activeSyncLocks.get(lockKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const run = (async (): Promise<OfflineQueueSyncResult> => {
+    const fetchFn = options.fetchImpl || fetch;
+    const timeoutMs = options.timeoutMs ?? 8000;
+    const initialQueue = await getOfflineQueue(options.branchId, options.callerId);
+    options.onQueueChanged?.(initialQueue);
+
+    let workingCart: Cart | null =
+      options.initialCart && !options.initialCart.id.startsWith('offline-cart-')
+        ? options.initialCart
+        : null;
+    let finishedCartSummary: GoodbyeSummaryData | undefined;
+    let syncedAnyListOp = false;
+    let syncedCount = 0;
+    let failedCount = 0;
+    let connectivityLost = !isBrowserNavigatorOnline();
+    let lastError: string | undefined;
+
+    if (initialQueue.length === 0 || connectivityLost) {
+      return {
+        syncedCount,
+        failedCount,
+        remaining: initialQueue,
+        workingCart,
+        syncedAnyListOp,
+        connectivityLost,
+      };
+    }
+
+    const offlineListIdMap = new Map<string, string>();
+    const headers = options.getHeaders();
+
+    const ensureServerCart = async (): Promise<Cart | null> => {
+      if (workingCart && !workingCart.id.startsWith('offline-cart-')) {
+        return workingCart;
+      }
+      const res = await fetchWithTimeout(
+        `/api/shopper/cart?branchId=${encodeURIComponent(options.branchId)}`,
+        { headers },
+        timeoutMs,
+        fetchFn
+      );
+      if (!res.ok) {
+        if (isRetryableHttpStatus(res.status)) {
+          throw new Error(`Transient HTTP ${res.status} fetching cart`);
+        }
+        return null;
+      }
+      const serverCart: Cart = await res.json();
+      workingCart = serverCart;
+      return serverCart;
+    };
+
+    options.onProgress?.({ completed: 0, total: initialQueue.length });
+
+    for (let idx = 0; idx < initialQueue.length; idx += 1) {
+      const op = initialQueue[idx];
+
+      if (!isBrowserNavigatorOnline()) {
+        connectivityLost = true;
+        break;
+      }
+
+      try {
+        let res: Response | null = null;
+        let isListMutation = false;
+
+        if (op.action === 'scan_add' && op.barcode) {
+          const activeServerCart =
+            workingCart && !workingCart.id.startsWith('offline-cart-') ? workingCart : null;
+          res = await fetchWithTimeout(
+            '/api/shopper/cart/add',
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                branchId: options.branchId,
+                barcode: op.barcode,
+                quantity: op.quantity ?? 1,
+                cartId: activeServerCart?.id,
+              }),
+            },
+            timeoutMs,
+            fetchFn
+          );
+        } else if (op.action === 'update_qty') {
+          const serverCart = await ensureServerCart();
+          if (serverCart) {
+            const matchedItem = serverCart.items.find(
+              (it) => it.id === op.itemId || (op.barcode && it.barcode === op.barcode)
+            );
+            if (matchedItem) {
+              res = await fetchWithTimeout(
+                '/api/shopper/cart/quantity',
+                {
+                  method: 'PUT',
+                  headers,
+                  body: JSON.stringify({
+                    cartId: serverCart.id,
+                    itemId: matchedItem.id,
+                    quantity: op.quantity ?? 0,
+                  }),
+                },
+                timeoutMs,
+                fetchFn
+              );
+            } else {
+              await removeOfflineQueueItem(op.id);
+            }
+          }
+        } else if (op.action === 'set_budget') {
+          const serverCart = await ensureServerCart();
+          if (serverCart) {
+            res = await fetchWithTimeout(
+              '/api/shopper/cart/budget',
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  cartId: serverCart.id,
+                  budgetLimit: op.budgetLimit ?? null,
+                }),
+              },
+              timeoutMs,
+              fetchFn
+            );
+          }
+        } else if (op.action === 'clear_cart') {
+          const serverCart = await ensureServerCart();
+          if (serverCart) {
+            res = await fetchWithTimeout(
+              `/api/shopper/cart/${encodeURIComponent(serverCart.id)}`,
+              {
+                method: 'DELETE',
+                headers,
+              },
+              timeoutMs,
+              fetchFn
+            );
+          }
+        } else if (op.action === 'lock_cart') {
+          const serverCart = await ensureServerCart();
+          if (serverCart) {
+            res = await fetchWithTimeout(
+              '/api/shopper/cart/lock',
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ cartId: serverCart.id }),
+              },
+              timeoutMs,
+              fetchFn
+            );
+          }
+        } else if (op.action === 'finish_cart') {
+          const serverCart = await ensureServerCart();
+          if (serverCart) {
+            res = await fetchWithTimeout(
+              '/api/shopper/cart/finish',
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ cartId: serverCart.id }),
+              },
+              timeoutMs,
+              fetchFn
+            );
+          }
+        } else if (op.action === 'list_create') {
+          isListMutation = true;
+          res = await fetchWithTimeout(
+            '/api/shopper/shopping-lists',
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                title: op.listTitle || 'Shopping List',
+                canEdit: op.listCanEdit ?? true,
+                branchId: options.branchId,
+                sourceType: 'blank',
+                items: op.listItems || [],
+              }),
+            },
+            timeoutMs,
+            fetchFn
+          );
+        } else if (op.action === 'list_update') {
+          isListMutation = true;
+          const resolvedListId = (op.listId && offlineListIdMap.get(op.listId)) || op.listId;
+          if (resolvedListId && !resolvedListId.startsWith('offline-list-')) {
+            res = await fetchWithTimeout(
+              `/api/shopper/shopping-lists/${encodeURIComponent(resolvedListId)}`,
+              {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({
+                  items: op.listItems,
+                  canEdit: op.listCanEdit,
+                  title: op.listTitle,
+                }),
+              },
+              timeoutMs,
+              fetchFn
+            );
+          } else {
+            await removeOfflineQueueItem(op.id);
+          }
+        } else {
+          // Unknown/unusable entry -> remove so queue cannot wedge
+          await removeOfflineQueueItem(op.id);
+        }
+
+        if (res) {
+          if (res.ok) {
+            const payload = await res.json();
+            if (isListMutation) {
+              syncedAnyListOp = true;
+              if (op.action === 'list_create' && op.listId && payload?.id) {
+                offlineListIdMap.set(op.listId, payload.id);
+              }
+              await removeOfflineQueueItem(op.id);
+            } else {
+              const updatedCart: Cart = payload?.cart ? payload.cart : payload;
+              workingCart = updatedCart;
+              await saveOfflineCartSnapshot(options.branchId, options.callerId, updatedCart);
+              await removeOfflineQueueItem(op.id);
+
+              if (op.action === 'finish_cart') {
+                const summary = payload?.summary
+                  ? ({
+                      ...payload.summary,
+                      pendingOfflineFinish: false,
+                      source: 'finish_button',
+                    } as GoodbyeSummaryData)
+                  : undefined;
+                finishedCartSummary = summary;
+                options.onCartFinished?.(updatedCart, summary);
+              } else {
+                options.onCartUpdated?.(updatedCart);
+              }
+            }
+            syncedCount += 1;
+          } else if (!isRetryableHttpStatus(res.status)) {
+            // Permanent 4xx (e.g., unknown barcode 404 or already closed 400): drop so subsequent valid scans proceed
+            await removeOfflineQueueItem(op.id);
+          } else {
+            // Transient server/gateway/rate-limit error: preserve FIFO item in IndexedDB and stop current pass
+            const errMsg = `HTTP ${res.status}`;
+            lastError = errMsg;
+            failedCount += 1;
+            await updateOfflineQueueOperation(op.id, {
+              retryCount: (op.retryCount || 0) + 1,
+              lastAttemptAt: new Date().toISOString(),
+              lastError: errMsg,
+            });
+            connectivityLost = !isBrowserNavigatorOnline();
+            const remainingNow = await getOfflineQueue(options.branchId, options.callerId);
+            options.onQueueChanged?.(remainingNow);
+            break;
+          }
+        } else {
+          syncedCount += 1;
+        }
+
+        options.onProgress?.({ completed: idx + 1, total: initialQueue.length });
+        const remainingStep = await getOfflineQueue(options.branchId, options.callerId);
+        options.onQueueChanged?.(remainingStep);
+      } catch (err: any) {
+        const errMsg = err?.message || 'Network unavailable';
+        lastError = errMsg;
+        failedCount += 1;
+        connectivityLost = !isBrowserNavigatorOnline() || isNetworkOfflineError(err);
+        await updateOfflineQueueOperation(op.id, {
+          retryCount: (op.retryCount || 0) + 1,
+          lastAttemptAt: new Date().toISOString(),
+          lastError: errMsg,
+        });
+        const remainingNow = await getOfflineQueue(options.branchId, options.callerId);
+        options.onQueueChanged?.(remainingNow);
+        break;
+      }
+    }
+
+    if (syncedAnyListOp) {
+      options.onListMutationSynced?.();
+    }
+
+    const remaining = await getOfflineQueue(options.branchId, options.callerId);
+    options.onQueueChanged?.(remaining);
+
+    return {
+      syncedCount,
+      failedCount,
+      remaining,
+      workingCart,
+      finishedCartSummary,
+      syncedAnyListOp,
+      connectivityLost,
+      lastError,
+    };
+  })().finally(() => {
+    activeSyncLocks.delete(lockKey);
+  });
+
+  activeSyncLocks.set(lockKey, run);
+  return run;
+}
+
+export interface AutoSyncControllerOptions {
+  branchId: string;
+  callerId: string;
+  onSyncNeeded: () => Promise<void> | void;
+  onConnectivityChange?: (online: boolean) => void;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+}
+
+export function registerOfflineAutoSync(options: AutoSyncControllerOptions): () => void {
+  if (typeof window === 'undefined') {
+    return () => {};
+  }
+
+  let disposed = false;
+  let backoffMs = options.baseRetryDelayMs ?? 4000;
+  const maxDelayMs = options.maxRetryDelayMs ?? 30000;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const triggerSyncIfPending = async () => {
+    if (disposed || !isBrowserNavigatorOnline()) return;
+    try {
+      const pending = await getPendingQueueCount(options.branchId, options.callerId);
+      if (pending === 0) {
+        backoffMs = options.baseRetryDelayMs ?? 4000;
+        clearRetryTimer();
+        return;
+      }
+      const reachable = await checkServerConnectivity(3500);
+      if (reachable) {
+        options.onConnectivityChange?.(true);
+        await options.onSyncNeeded();
+        const remaining = await getPendingQueueCount(options.branchId, options.callerId);
+        if (remaining > 0 && !disposed) {
+          scheduleRetry();
+        } else {
+          backoffMs = options.baseRetryDelayMs ?? 4000;
+          clearRetryTimer();
+        }
+      } else {
+        scheduleRetry();
+      }
+    } catch {
+      scheduleRetry();
+    }
+  };
+
+  const scheduleRetry = () => {
+    if (disposed || retryTimer !== null) return;
+    const delay = backoffMs;
+    backoffMs = Math.min(maxDelayMs, Math.round(backoffMs * 1.6));
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void triggerSyncIfPending();
+    }, delay);
+  };
+
+  const handleOnline = () => {
+    backoffMs = options.baseRetryDelayMs ?? 4000;
+    clearRetryTimer();
+    options.onConnectivityChange?.(true);
+    void triggerSyncIfPending();
+  };
+
+  const handleOffline = () => {
+    clearRetryTimer();
+    options.onConnectivityChange?.(false);
+  };
+
+  const handleVisibilityOrFocus = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    if (isBrowserNavigatorOnline()) {
+      void triggerSyncIfPending();
+    }
+  };
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
+  window.addEventListener('focus', handleVisibilityOrFocus);
+  window.addEventListener('pageshow', handleVisibilityOrFocus);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+  }
+
+  // Kick off an initial check if items are already waiting in IndexedDB
+  void getPendingQueueCount(options.branchId, options.callerId).then((count) => {
+    if (!disposed && count > 0) {
+      if (isBrowserNavigatorOnline()) {
+        void triggerSyncIfPending();
+      }
+      scheduleRetry();
+    }
+  });
+
+  return () => {
+    disposed = true;
+    clearRetryTimer();
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener('offline', handleOffline);
+    window.removeEventListener('focus', handleVisibilityOrFocus);
+    window.removeEventListener('pageshow', handleVisibilityOrFocus);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+  };
+}
+
 export async function saveOfflineCartSnapshot(
   branchId: string,
   callerId: string,
@@ -241,7 +942,9 @@ export async function saveOfflineCartSnapshot(
   };
 
   try {
-    localStorage.setItem(`offline_cart_${branchId}`, JSON.stringify(cart));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`offline_cart_${branchId}`, JSON.stringify(cart));
+    }
   } catch {
     // Ignore localStorage quota failures; IndexedDB is primary
   }
@@ -283,10 +986,12 @@ export async function loadOfflineCartSnapshot(
   }
 
   try {
-    const legacyRaw = localStorage.getItem(`offline_cart_${branchId}`);
-    if (legacyRaw) {
-      const parsed = JSON.parse(legacyRaw) as Cart;
-      if (parsed && parsed.branchId === branchId) return parsed;
+    if (typeof localStorage !== 'undefined') {
+      const legacyRaw = localStorage.getItem(`offline_cart_${branchId}`);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Cart;
+        if (parsed && parsed.branchId === branchId) return parsed;
+      }
     }
   } catch {
     // Ignore parse errors
@@ -306,7 +1011,9 @@ export async function saveOfflineBranchProducts(
   };
 
   try {
-    localStorage.setItem(`offline_products_${branchId}`, JSON.stringify(products));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`offline_products_${branchId}`, JSON.stringify(products));
+    }
   } catch {
     // Ignore localStorage quota failures; IndexedDB is primary
   }
@@ -346,8 +1053,10 @@ export async function loadOfflineBranchProducts(
   }
 
   try {
-    const legacyRaw = localStorage.getItem(`offline_products_${branchId}`);
-    if (legacyRaw) return JSON.parse(legacyRaw) as EnrichedProduct[];
+    if (typeof localStorage !== 'undefined') {
+      const legacyRaw = localStorage.getItem(`offline_products_${branchId}`);
+      if (legacyRaw) return JSON.parse(legacyRaw) as EnrichedProduct[];
+    }
   } catch {
     // Ignore parse errors
   }
@@ -366,7 +1075,9 @@ export async function saveOfflineShoppingLists(
   };
 
   try {
-    localStorage.setItem(`offline_lists_${callerId}`, JSON.stringify(lists));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`offline_lists_${callerId}`, JSON.stringify(lists));
+    }
   } catch {
     // Ignore storage quota failures
   }
@@ -406,12 +1117,13 @@ export async function loadOfflineShoppingLists(
   }
 
   try {
-    const legacyRaw = localStorage.getItem(`offline_lists_${callerId}`);
-    if (legacyRaw) return JSON.parse(legacyRaw) as ShoppingList[];
+    if (typeof localStorage !== 'undefined') {
+      const legacyRaw = localStorage.getItem(`offline_lists_${callerId}`);
+      if (legacyRaw) return JSON.parse(legacyRaw) as ShoppingList[];
+    }
   } catch {
     // Ignore parse errors
   }
 
   return null;
 }
-
