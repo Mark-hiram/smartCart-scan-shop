@@ -31,6 +31,7 @@ interface AuthContextType {
   setBranch: (branch: Branch | null) => void;
   setSupermarket: (sm: Supermarket | null) => void;
   reloadUser: () => Promise<void>;
+  completeSessionLogin: (payload: { token: string; user: User; supermarket?: Supermarket | null; branch?: Branch | null }) => void;
 }
 
 const AuthContext = createContext<AuthContextType>({} as any);
@@ -298,6 +299,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const completeSessionLogin = (payload: {
+    token: string;
+    user: User;
+    supermarket?: Supermarket | null;
+    branch?: Branch | null;
+  }) => {
+    setToken(payload.token);
+    try {
+      localStorage.setItem('smartcart_token', payload.token);
+    } catch {
+      // ignore storage errors
+    }
+    setUser(payload.user);
+    if (payload.supermarket !== undefined) {
+      setSupermarket(payload.supermarket);
+    }
+    if (payload.branch) {
+      handleSetBranch(payload.branch);
+    }
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -318,6 +340,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setBranch: handleSetBranch,
         setSupermarket,
         reloadUser,
+        completeSessionLogin,
       }}
     >
       {children}

@@ -82,7 +82,16 @@ import {
   CsvImportPreviewError,
   FeedbackCategory,
   BarcodeFormat,
+  WebAuthnCredentialRecord,
 } from './src/types';
+import {
+  bufferToBase64Url,
+  resolveRequestRpIdAndOrigin,
+  verifyWebAuthnRegistration,
+  verifyWebAuthnAssertion,
+  validateVoicePassphrase,
+  extractVoiceTranscriptCandidates,
+} from './src/server/unlockAuth';
 import { computeBudgetSummary, doesProductMatchListItem } from './src/utils/shoppingHelpers';
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -1302,6 +1311,10 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
     branch = data.branches.find((b) => b.id === user!.branchId) || null;
   }
 
+  const hasFingerprintUnlock =
+    Array.isArray(data.biometricCredentials?.[user!.id]) && data.biometricCredentials[user!.id].length > 0;
+  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user!.id]?.phraseHash);
+
   res.json({
     token,
     user: {
@@ -1316,6 +1329,8 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
       status: user!.status,
       mustChangePassword: user!.mustChangePassword ?? false,
       isPermanentAdmin: user!.isPermanentAdmin ?? false,
+      hasFingerprintUnlock,
+      hasVoiceUnlock,
     },
     supermarket,
     branch,
@@ -1428,11 +1443,17 @@ app.get('/api/auth/me', (req, res) => {
   const supermarket = user.supermarketId ? data.supermarkets.find((s) => s.id === user.supermarketId) : null;
   const branch = user.branchId ? data.branches.find((b) => b.id === user.branchId) : null;
 
+  const hasFingerprintUnlock =
+    Array.isArray(data.biometricCredentials?.[user.id]) && data.biometricCredentials[user.id].length > 0;
+  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
+
   res.json({
     user: {
       ...user,
       mustChangePassword: user.mustChangePassword ?? false,
       isPermanentAdmin: user.isPermanentAdmin ?? false,
+      hasFingerprintUnlock,
+      hasVoiceUnlock,
     },
     supermarket,
     branch,
@@ -1855,6 +1876,639 @@ app.post('/api/auth/password-reset-request', passwordResetRequestIpRateLimiter, 
   res.json({
     success: true,
     message: 'If we find your account, support will contact you shortly.',
+  });
+});
+
+// ==========================================
+// 1B. FINGERPRINT (WEBAUTHN) & VOICE UNLOCK APIS
+// ==========================================
+
+interface WebAuthnChallengeEntry {
+  challenge: string;
+  userId: string;
+  portal: PortalType | 'admin';
+  rpId: string;
+  origin: string;
+  type: 'register' | 'auth';
+  expiresAt: number;
+}
+
+const webauthnChallenges = new Map<string, WebAuthnChallengeEntry>();
+
+function pruneExpiredWebAuthnChallenges() {
+  const now = Date.now();
+  for (const [k, entry] of webauthnChallenges.entries()) {
+    if (entry.expiresAt <= now) {
+      webauthnChallenges.delete(k);
+    }
+  }
+}
+
+function doesUserMatchPortal(user: User, selectedPortal: PortalType | 'admin'): boolean {
+  if (selectedPortal === 'shopper') return user.role === 'shopper';
+  if (selectedPortal === 'staff') return user.role === 'staff';
+  if (selectedPortal === 'management') return user.role === 'owner';
+  if (selectedPortal === 'admin') return user.role === 'admin';
+  return false;
+}
+
+function findUserByIdentifierForPortal(
+  data: ReturnType<typeof db.getRaw>,
+  identifier: string,
+  selectedPortal: PortalType | 'admin'
+): User | undefined {
+  const cleanIdentifier = identifier.trim().toLowerCase();
+  const cleanPhone = identifier.replace(/[\s\-()]/g, '');
+  return data.users.find((u) => {
+    if (selectedPortal === 'admin') {
+      return u.email.toLowerCase() === cleanIdentifier;
+    }
+    return (
+      u.email.toLowerCase() === cleanIdentifier ||
+      (cleanPhone && u.phone.replace(/[\s\-()]/g, '') === cleanPhone)
+    );
+  });
+}
+
+function issueUnlockSessionPayload(
+  user: User,
+  selectedPortal: PortalType | 'admin',
+  data: ReturnType<typeof db.getRaw>
+) {
+  const token = `tok_${crypto.randomBytes(24).toString('hex')}`;
+  const duration = getSessionDurationMs(selectedPortal, user.role);
+  sessions.set(token, {
+    token,
+    userId: user.id,
+    portal: selectedPortal,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + duration,
+  });
+
+  const supermarket = user.supermarketId
+    ? data.supermarkets.find((s) => s.id === user.supermarketId) || null
+    : null;
+  const branch = user.branchId
+    ? data.branches.find((b) => b.id === user.branchId) || null
+    : null;
+  const hasFingerprintUnlock =
+    Array.isArray(data.biometricCredentials?.[user.id]) && data.biometricCredentials[user.id].length > 0;
+  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
+
+  return {
+    token,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      supermarketId: user.supermarketId,
+      branchId: user.branchId,
+      permissions: user.permissions,
+      status: user.status,
+      mustChangePassword: user.mustChangePassword ?? false,
+      isPermanentAdmin: user.isPermanentAdmin ?? false,
+      hasFingerprintUnlock,
+      hasVoiceUnlock,
+    },
+    supermarket,
+    branch,
+  };
+}
+
+app.get('/api/auth/unlock/status', requireAuth, (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const creds = data.biometricCredentials?.[user.id] || [];
+  const voiceProfile = data.voiceUnlockProfiles?.[user.id] || null;
+  res.json({
+    hasFingerprintUnlock: creds.length > 0,
+    hasVoiceUnlock: Boolean(voiceProfile?.phraseHash),
+    credentialCount: creds.length,
+    credentials: creds.map((c) => ({
+      credentialId: c.credentialId,
+      deviceLabel: c.deviceLabel || 'Device passkey',
+      createdAt: c.createdAt,
+      lastUsedAt: c.lastUsedAt || null,
+    })),
+    voiceLanguage: voiceProfile?.language || null,
+    voiceUpdatedAt: voiceProfile?.updatedAt || null,
+  });
+});
+
+app.post('/api/auth/unlock/webauthn/register-options', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
+  const user = (req as any).user as User;
+  const session = (req as any).session as SessionRecord | undefined;
+  const portal = (session?.portal || PORTAL_BY_ROLE[user.role] || 'shopper') as PortalType | 'admin';
+
+  if (user.status === 'suspended' || user.mustChangePassword) {
+    return res.status(403).json({ error: 'Account is not eligible for biometric enrollment.' });
+  }
+
+  pruneExpiredWebAuthnChallenges();
+  const { rpId, origin } = resolveRequestRpIdAndOrigin(req);
+  const challenge = bufferToBase64Url(crypto.randomBytes(32));
+  webauthnChallenges.set(challenge, {
+    challenge,
+    userId: user.id,
+    portal,
+    rpId,
+    origin,
+    type: 'register',
+    expiresAt: Date.now() + 2 * 60 * 1000,
+  });
+
+  const data = db.getRaw();
+  const existingCreds = data.biometricCredentials?.[user.id] || [];
+
+  res.json({
+    challenge,
+    rp: {
+      name: 'Smart Cart',
+      id: rpId,
+    },
+    user: {
+      id: bufferToBase64Url(Buffer.from(user.id, 'utf8')),
+      name: user.email,
+      displayName: user.name,
+    },
+    pubKeyCredParams: [
+      { type: 'public-key', alg: -7 },
+      { type: 'public-key', alg: -257 },
+    ],
+    authenticatorSelection: {
+      authenticatorAttachment: 'platform',
+      residentKey: 'preferred',
+      userVerification: 'required',
+    },
+    timeout: 60000,
+    excludeCredentials: existingCreds.map((c) => ({
+      id: c.credentialId,
+      type: 'public-key',
+      transports: c.transports || ['internal'],
+    })),
+  });
+});
+
+app.post('/api/auth/unlock/webauthn/register-verify', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
+  const user = (req as any).user as User;
+  const { challenge, credential, deviceLabel } = req.body || {};
+
+  if (
+    !challenge ||
+    typeof challenge !== 'string' ||
+    !credential ||
+    typeof credential !== 'object' ||
+    !credential.response?.clientDataJSON ||
+    !credential.response?.attestationObject
+  ) {
+    return res.status(400).json({ error: 'Valid WebAuthn registration payload and challenge are required.' });
+  }
+
+  pruneExpiredWebAuthnChallenges();
+  const pending = webauthnChallenges.get(challenge);
+  webauthnChallenges.delete(challenge);
+
+  if (!pending || pending.type !== 'register' || pending.userId !== user.id || pending.expiresAt < Date.now()) {
+    return res.status(400).json({ error: 'Biometric setup challenge expired or invalid. Please try again.' });
+  }
+
+  try {
+    const parsed = verifyWebAuthnRegistration({
+      clientDataJSON: String(credential.response.clientDataJSON),
+      attestationObject: String(credential.response.attestationObject),
+      expectedChallenge: pending.challenge,
+      expectedRpId: pending.rpId,
+      expectedOrigin: pending.origin,
+    });
+
+    const data = db.getRaw();
+    if (!data.biometricCredentials) data.biometricCredentials = {};
+    const existing = data.biometricCredentials[user.id] || [];
+    if (existing.length >= 5) {
+      return res.status(400).json({ error: 'Maximum of 5 fingerprint/biometric devices already enrolled.' });
+    }
+    const cleanLabel =
+      typeof deviceLabel === 'string' && deviceLabel.trim()
+        ? deviceLabel.trim().slice(0, 60)
+        : 'Device Fingerprint / Passkey';
+
+    const nextRecord: WebAuthnCredentialRecord = {
+      credentialId: parsed.credentialId,
+      publicKeySpkiBase64: parsed.publicKeySpkiBase64,
+      alg: parsed.alg,
+      counter: parsed.counter,
+      deviceLabel: cleanLabel,
+      transports: Array.isArray(credential.response.transports)
+        ? credential.response.transports.slice(0, 6).map(String)
+        : ['internal'],
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+    };
+
+    const filtered = existing.filter((c) => c.credentialId !== parsed.credentialId);
+    filtered.push(nextRecord);
+    data.biometricCredentials[user.id] = filtered;
+
+    logAudit(
+      user,
+      'USER_BIOMETRIC_UNLOCK_ENROLLED',
+      'user',
+      user.id,
+      `${user.name} enabled fingerprint/biometric unlock (${cleanLabel}).`
+    );
+    db.save();
+
+    res.json({
+      success: true,
+      credentialId: parsed.credentialId,
+      hasFingerprintUnlock: true,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Could not verify fingerprint passkey registration.' });
+  }
+});
+
+app.post('/api/auth/unlock/webauthn/auth-options', loginRateLimiter, async (req, res) => {
+  const startTime = Date.now();
+  const { identifier, portal } = req.body || {};
+
+  if (!identifier || typeof identifier !== 'string') {
+    return res.status(400).json({ error: 'Identifier (email or phone) is required.' });
+  }
+  const validPortals = ['shopper', 'staff', 'management', 'admin'];
+  const selectedPortal = (portal && validPortals.includes(portal) ? portal : portal ? null : 'shopper') as
+    | PortalType
+    | 'admin'
+    | null;
+  if (!selectedPortal) {
+    return res.status(400).json({ error: 'Valid portal parameter is required.' });
+  }
+
+  const data = db.getRaw();
+  const user = findUserByIdentifierForPortal(data, identifier, selectedPortal);
+  const creds = user ? data.biometricCredentials?.[user.id] || [] : [];
+  const eligible =
+    Boolean(user) &&
+    doesUserMatchPortal(user!, selectedPortal) &&
+    user!.status !== 'suspended' &&
+    !user!.mustChangePassword &&
+    !(user!.lockedUntil && user!.lockedUntil > Date.now()) &&
+    creds.length > 0;
+
+  if (!eligible) {
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 180) await new Promise((r) => setTimeout(r, 180 - elapsed));
+    return res.status(401).json({ error: 'Fingerprint unlock is unavailable or not set up for this sign-in portal.' });
+  }
+
+  pruneExpiredWebAuthnChallenges();
+  const { rpId, origin } = resolveRequestRpIdAndOrigin(req);
+  const challenge = bufferToBase64Url(crypto.randomBytes(32));
+  webauthnChallenges.set(challenge, {
+    challenge,
+    userId: user!.id,
+    portal: selectedPortal,
+    rpId,
+    origin,
+    type: 'auth',
+    expiresAt: Date.now() + 2 * 60 * 1000,
+  });
+
+  res.json({
+    challenge,
+    rpId,
+    timeout: 60000,
+    userVerification: 'required',
+    allowCredentials: creds.map((c) => ({
+      id: c.credentialId,
+      type: 'public-key',
+      transports: c.transports || ['internal'],
+    })),
+  });
+});
+
+app.post('/api/auth/unlock/webauthn/verify', loginRateLimiter, async (req, res) => {
+  const startTime = Date.now();
+  const { identifier, portal, challenge, credential } = req.body || {};
+
+  if (!identifier || !challenge || !credential?.id || !credential?.response) {
+    return res.status(400).json({ error: 'Missing required fingerprint verification fields.' });
+  }
+
+  const validPortals = ['shopper', 'staff', 'management', 'admin'];
+  const selectedPortal = (portal && validPortals.includes(portal) ? portal : portal ? null : 'shopper') as
+    | PortalType
+    | 'admin'
+    | null;
+  if (!selectedPortal) {
+    return res.status(400).json({ error: 'Valid portal parameter is required.' });
+  }
+
+  pruneExpiredWebAuthnChallenges();
+  const pending = webauthnChallenges.get(String(challenge));
+  webauthnChallenges.delete(String(challenge));
+
+  const data = db.getRaw();
+  const user = findUserByIdentifierForPortal(data, String(identifier), selectedPortal);
+
+  if (user?.lockedUntil && user.lockedUntil > Date.now()) {
+    const remainingMinutes = Math.max(1, Math.ceil((user.lockedUntil - Date.now()) / 60000));
+    return res.status(429).json({
+      error: `Account is temporarily locked due to repeated failed attempts. Please try again in ${remainingMinutes} minute(s).`,
+      lockedUntil: user.lockedUntil,
+    });
+  }
+
+  const portalMatch = Boolean(user && doesUserMatchPortal(user, selectedPortal));
+  const creds = user ? data.biometricCredentials?.[user.id] || [] : [];
+  const credRecord = creds.find((c) => c.credentialId === String(credential.id));
+
+  let verified = false;
+  let nextCounter = credRecord?.counter || 0;
+
+  if (
+    pending &&
+    pending.type === 'auth' &&
+    pending.portal === selectedPortal &&
+    pending.expiresAt >= Date.now() &&
+    user &&
+    portalMatch &&
+    pending.userId === user.id &&
+    credRecord
+  ) {
+    try {
+      const checkRes = verifyWebAuthnAssertion({
+        credentialRecord: credRecord,
+        clientDataJSON: String(credential.response.clientDataJSON || ''),
+        authenticatorData: String(credential.response.authenticatorData || ''),
+        signature: String(credential.response.signature || ''),
+        expectedChallenge: pending.challenge,
+        expectedRpId: pending.rpId,
+        expectedOrigin: pending.origin,
+      });
+      verified = checkRes.verified;
+      nextCounter = checkRes.nextCounter;
+    } catch {
+      verified = false;
+    }
+  }
+
+  if (!verified || !user || !portalMatch || !credRecord) {
+    const nowIso = new Date().toISOString();
+    recordSecurityEvent(data, {
+      createdAt: nowIso,
+      type: 'login_failure',
+      portal: selectedPortal,
+    });
+    if (user) {
+      user.failedAttempts = (user.failedAttempts || 0) + 1;
+      if (user.failedAttempts >= 5) {
+        user.lockedUntil = Date.now() + 15 * 60 * 1000;
+        recordSecurityEvent(data, {
+          createdAt: nowIso,
+          type: 'lockout',
+          portal: selectedPortal,
+        });
+      }
+      db.save();
+    }
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 200) await new Promise((r) => setTimeout(r, 200 - elapsed));
+    return res.status(401).json({ error: 'Incorrect details or wrong sign-in page.' });
+  }
+
+  if (user.status === 'suspended') {
+    return res.status(403).json({ error: 'This account has been suspended by an administrator.' });
+  }
+  if (user.mustChangePassword) {
+    return res.status(403).json({
+      error: 'You must sign in with your password and update your temporary password before using quick unlock.',
+    });
+  }
+  if (user.supermarketId) {
+    const sm = data.supermarkets.find((s) => s.id === user.supermarketId);
+    if (sm && sm.status !== 'active') {
+      return res.status(403).json({ error: 'This supermarket account is not currently active.' });
+    }
+  }
+
+  credRecord.counter = nextCounter;
+  credRecord.lastUsedAt = new Date().toISOString();
+  user.failedAttempts = 0;
+  user.lockedUntil = null;
+  memoryFailedAttempts.delete(identifier.trim().toLowerCase());
+
+  if (user.role === 'admin') {
+    logAudit(user, 'ADMIN_LOGIN_SUCCESS', 'user', user.id, 'System Administrator unlocked session via WebAuthn fingerprint.');
+  } else {
+    logAudit(user, 'USER_BIOMETRIC_UNLOCK', 'user', user.id, `${user.name} signed in via fingerprint unlock.`);
+  }
+  db.save();
+
+  return res.json(issueUnlockSessionPayload(user, selectedPortal, data));
+});
+
+app.post('/api/auth/unlock/voice/enroll', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
+  const user = (req as any).user as User;
+  const { currentPassword, passphrase, language } = req.body || {};
+
+  if (user.status === 'suspended' || user.mustChangePassword) {
+    return res.status(403).json({ error: 'Account is not eligible for voice unlock setup.' });
+  }
+
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ error: 'Please enter your current password to confirm voice unlock setup.' });
+  }
+
+  const data = db.getRaw();
+  const pwdRecord = data.passwords[user.id];
+  if (!pwdRecord || !verifyPassword(currentPassword, pwdRecord.hash, pwdRecord.salt)) {
+    return res.status(401).json({ error: 'Incorrect current password.' });
+  }
+
+  const validation = validateVoicePassphrase(String(passphrase || ''));
+  if (!validation.valid) {
+    return res.status(400).json({ error: validation.error });
+  }
+
+  const { hash, salt } = hashPassword(validation.normalized);
+  if (!data.voiceUnlockProfiles) data.voiceUnlockProfiles = {};
+  data.voiceUnlockProfiles[user.id] = {
+    phraseHash: hash,
+    phraseSalt: salt,
+    language: language === 'sw' ? 'sw' : 'en',
+    updatedAt: new Date().toISOString(),
+  };
+
+  logAudit(user, 'USER_VOICE_UNLOCK_ENROLLED', 'user', user.id, `${user.name} set a personal voice unlock phrase.`);
+  db.save();
+
+  res.json({
+    success: true,
+    hasVoiceUnlock: true,
+    voiceLanguage: data.voiceUnlockProfiles[user.id].language,
+  });
+});
+
+app.post('/api/auth/unlock/voice/verify', loginRateLimiter, async (req, res) => {
+  const startTime = Date.now();
+  const { identifier, portal, spokenTranscript, alternatives } = req.body || {};
+
+  if (!identifier || typeof identifier !== 'string' || typeof spokenTranscript !== 'string' || !spokenTranscript.trim()) {
+    return res.status(400).json({ error: 'Identifier and spoken voice phrase are required.' });
+  }
+
+  const validPortals = ['shopper', 'staff', 'management', 'admin'];
+  const selectedPortal = (portal && validPortals.includes(portal) ? portal : portal ? null : 'shopper') as
+    | PortalType
+    | 'admin'
+    | null;
+  if (!selectedPortal) {
+    return res.status(400).json({ error: 'Valid portal parameter is required.' });
+  }
+
+  const cleanIdentifier = identifier.trim().toLowerCase();
+  const data = db.getRaw();
+  const user = findUserByIdentifierForPortal(data, identifier, selectedPortal);
+  const memRecord = memoryFailedAttempts.get(cleanIdentifier);
+
+  if (
+    (user?.lockedUntil && user.lockedUntil > Date.now()) ||
+    (memRecord?.lockedUntil && memRecord.lockedUntil > Date.now())
+  ) {
+    const lockedUntil = user?.lockedUntil && user.lockedUntil > Date.now() ? user.lockedUntil : memRecord!.lockedUntil!;
+    const remainingMinutes = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 60000));
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 200) await new Promise((r) => setTimeout(r, 200 - elapsed));
+    return res.status(429).json({
+      error: `Account is temporarily locked due to repeated failed attempts. Please try again in ${remainingMinutes} minute(s).`,
+      lockedUntil,
+    });
+  }
+
+  const portalMatch = Boolean(user && doesUserMatchPortal(user, selectedPortal));
+  const voiceProfile = user ? data.voiceUnlockProfiles?.[user.id] : null;
+  const candidates = extractVoiceTranscriptCandidates(
+    spokenTranscript,
+    Array.isArray(alternatives) ? alternatives : undefined
+  );
+
+  let phraseMatches = false;
+  if (portalMatch && voiceProfile && candidates.length > 0) {
+    for (const candidate of candidates) {
+      if (verifyPassword(candidate, voiceProfile.phraseHash, voiceProfile.phraseSalt)) {
+        phraseMatches = true;
+        break;
+      }
+    }
+  }
+
+  if (!user || !portalMatch || !voiceProfile || !phraseMatches) {
+    const nowIso = new Date().toISOString();
+    recordSecurityEvent(data, {
+      createdAt: nowIso,
+      type: 'login_failure',
+      portal: selectedPortal,
+    });
+    if (user) {
+      user.failedAttempts = (user.failedAttempts || 0) + 1;
+      if (user.failedAttempts >= 5) {
+        user.lockedUntil = Date.now() + 15 * 60 * 1000;
+        recordSecurityEvent(data, {
+          createdAt: nowIso,
+          type: 'lockout',
+          portal: selectedPortal,
+        });
+      }
+      db.save();
+    } else {
+      const rec = memRecord || { count: 0, lockedUntil: null };
+      rec.count += 1;
+      if (rec.count >= 5) {
+        rec.lockedUntil = Date.now() + 15 * 60 * 1000;
+        recordSecurityEvent(data, {
+          createdAt: nowIso,
+          type: 'lockout',
+          portal: selectedPortal,
+        });
+      }
+      memoryFailedAttempts.set(cleanIdentifier, rec);
+      db.save();
+    }
+
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 200) await new Promise((r) => setTimeout(r, 200 - elapsed));
+    return res.status(401).json({ error: 'Incorrect details or wrong sign-in page.' });
+  }
+
+  if (user.status === 'suspended') {
+    return res.status(403).json({ error: 'This account has been suspended by an administrator.' });
+  }
+  if (user.mustChangePassword) {
+    return res.status(403).json({
+      error: 'You must sign in with your password and update your temporary password before using quick unlock.',
+    });
+  }
+  if (user.supermarketId) {
+    const sm = data.supermarkets.find((s) => s.id === user.supermarketId);
+    if (sm && sm.status !== 'active') {
+      return res.status(403).json({ error: 'This supermarket account is not currently active.' });
+    }
+  }
+
+  user.failedAttempts = 0;
+  user.lockedUntil = null;
+  memoryFailedAttempts.delete(cleanIdentifier);
+
+  if (user.role === 'admin') {
+    logAudit(user, 'ADMIN_LOGIN_SUCCESS', 'user', user.id, 'System Administrator unlocked session via voice passphrase.');
+  } else {
+    logAudit(user, 'USER_VOICE_UNLOCK', 'user', user.id, `${user.name} signed in via voice unlock.`);
+  }
+  db.save();
+
+  return res.json(issueUnlockSessionPayload(user, selectedPortal, data));
+});
+
+app.delete('/api/auth/unlock/methods/:method', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
+  const user = (req as any).user as User;
+  const method = String(req.params.method || '').toLowerCase();
+  const credentialId = typeof req.query.credentialId === 'string' ? req.query.credentialId : '';
+
+  if (!['fingerprint', 'voice', 'all'].includes(method)) {
+    return res.status(400).json({ error: 'Invalid unlock method.' });
+  }
+
+  const data = db.getRaw();
+  if (method === 'fingerprint' || method === 'all') {
+    if (data.biometricCredentials?.[user.id]) {
+      if (credentialId && method === 'fingerprint') {
+        data.biometricCredentials[user.id] = data.biometricCredentials[user.id].filter(
+          (c) => c.credentialId !== credentialId
+        );
+        if (data.biometricCredentials[user.id].length === 0) {
+          delete data.biometricCredentials[user.id];
+        }
+      } else {
+        delete data.biometricCredentials[user.id];
+      }
+    }
+  }
+
+  if ((method === 'voice' || method === 'all') && data.voiceUnlockProfiles?.[user.id]) {
+    delete data.voiceUnlockProfiles[user.id];
+  }
+
+  logAudit(user, 'USER_UNLOCK_METHOD_REMOVED', 'user', user.id, `${user.name} removed ${method} unlock.`);
+  db.save();
+
+  res.json({
+    success: true,
+    hasFingerprintUnlock:
+      Array.isArray(data.biometricCredentials?.[user.id]) && data.biometricCredentials[user.id].length > 0,
+    hasVoiceUnlock: Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash),
   });
 });
 
@@ -2968,8 +3622,10 @@ app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (r
   const targetEmailLower = user.email.trim().toLowerCase();
   const targetPhoneClean = user.phone.replace(/[\s\-()]/g, '');
 
-  // 1. Remove authentication credentials, favourites, balances & password reset tokens
+  // 1. Remove authentication credentials, biometrics, voice unlock, favourites, balances & password reset tokens
   delete data.passwords[user.id];
+  if (data.biometricCredentials) delete data.biometricCredentials[user.id];
+  if (data.voiceUnlockProfiles) delete data.voiceUnlockProfiles[user.id];
   if (data.favourites) delete data.favourites[user.id];
   if (data.loyaltyBalances) delete data.loyaltyBalances[user.id];
   if (data.resetCodes) {

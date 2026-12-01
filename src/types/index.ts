@@ -45,6 +45,24 @@ export const STAFF_PRESETS: Record<Exclude<StaffPreset, 'custom'>, StaffPermissi
   },
 };
 
+export interface WebAuthnCredentialRecord {
+  credentialId: string;
+  publicKeySpkiBase64: string;
+  alg: number;
+  counter: number;
+  deviceLabel?: string;
+  transports?: string[];
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface VoiceUnlockProfileRecord {
+  phraseHash: string;
+  phraseSalt: string;
+  language: 'en' | 'sw';
+  updatedAt: string;
+}
+
 export interface User {
   id: string;
   name: string;
@@ -66,6 +84,8 @@ export interface User {
   acceptedTermsVersion?: string | null;
   acceptedPrivacyAt?: string | null;
   acceptedPrivacyVersion?: string | null;
+  hasFingerprintUnlock?: boolean;
+  hasVoiceUnlock?: boolean;
   createdAt: string;
 }
 

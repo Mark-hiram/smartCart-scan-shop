@@ -113,6 +113,7 @@ interface ShopperViewProps {
   onShowGoodbye?: (summary: GoodbyeSummaryData) => void;
   onOfflineFinishSynced?: (summary: GoodbyeSummaryData) => void;
   onShopperActivityChange?: (info: { cart: Cart | null; lastClosedCartId: string | null }) => void;
+  onOpenUnlockModal?: () => void;
 }
 
 export const ShopperView: React.FC<ShopperViewProps> = ({
@@ -126,6 +127,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   onShowGoodbye,
   onOfflineFinishSynced,
   onShopperActivityChange,
+  onOpenUnlockModal,
 }) => {
   const { branch, supermarket, user, token } = useAuth();
   const { t, language } = useTranslation();
@@ -5080,6 +5082,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           clearRecentScans();
           setCart(null);
         }}
+        onOpenUnlockModal={onOpenUnlockModal}
       />
     </div>
   );

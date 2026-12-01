@@ -17,6 +17,7 @@ import {
   Moon,
   Eye,
   MessageSquarePlus,
+  Fingerprint,
 } from 'lucide-react';
 import { PortalType } from '../types';
 
@@ -29,6 +30,7 @@ interface HeaderProps {
   onOpenSupportModal?: () => void;
   onOpenAccessibilityModal?: () => void;
   onOpenFeedbackModal?: () => void;
+  onOpenUnlockModal?: () => void;
   onLogoutRequest?: () => void;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
@@ -43,6 +45,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenSupportModal,
   onOpenAccessibilityModal,
   onOpenFeedbackModal,
+  onOpenUnlockModal,
   onLogoutRequest,
   isDarkMode = false,
   onToggleDarkMode,
@@ -222,9 +225,27 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="uppercase text-[11px] sm:text-xs">{language === 'en' ? 'SW' : 'EN'}</span>
           </button>
 
-          {/* User Profile / Login / Logout */}
+          {/* User Profile / Quick Unlock / Logout */}
           {user ? (
             <div className="flex items-center gap-1 sm:gap-2">
+              {onOpenUnlockModal && !user.mustChangePassword && (
+                <button
+                  type="button"
+                  onClick={onOpenUnlockModal}
+                  aria-label={t.quickUnlockBtnLabel}
+                  title={t.quickUnlockBtnLabel}
+                  className="flex items-center justify-center gap-1 min-w-[44px] min-h-[44px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-emerald-400 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold active:scale-95 transition"
+                >
+                  <Fingerprint
+                    className={`w-4 h-4 ${
+                      user.hasFingerprintUnlock || user.hasVoiceUnlock
+                        ? 'text-emerald-600'
+                        : 'text-slate-500 dark:text-slate-300'
+                    }`}
+                  />
+                  <span className="hidden xl:inline">{t.unlockWithFingerprintBtn}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => (onLogoutRequest ? onLogoutRequest() : logout())}

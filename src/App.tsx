@@ -23,6 +23,8 @@ import { SmartCartChat } from './components/SmartCartChat';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { GoodbyeScreen } from './components/GoodbyeScreen';
 import { PortalBackgroundImage } from './components/PortalBackgroundImage';
+import { UnlockSettingsModal } from './components/UnlockSettingsModal';
+import { QuickLockOverlay, LockedAccountContext } from './components/QuickLockOverlay';
 import { ShopperTab } from './components/BottomNav';
 import {
   readWelcomeDismissed,
@@ -45,6 +47,8 @@ function AppContent() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isAccessibilityModalOpen, setIsAccessibilityModalOpen] = useState(false);
   const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
+  const [isUnlockModalOpen, setIsUnlockModalOpen] = useState(false);
+  const [lockedAccount, setLockedAccount] = useState<LockedAccountContext | null>(null);
 
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     try {
@@ -203,6 +207,7 @@ function AppContent() {
   // Automatically align portal & URL when user logs in or logs out
   useEffect(() => {
     if (user) {
+      setLockedAccount(null);
       setForceWelcomeOpen(false);
       setGoodbyeData(null);
       if (user.role === 'staff') {
@@ -520,6 +525,7 @@ function AppContent() {
         onLogoutRequest={handleHeaderLogout}
         onOpenAccessibilityModal={() => setIsAccessibilityModalOpen(true)}
         onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+        onOpenUnlockModal={() => setIsUnlockModalOpen(true)}
         isDarkMode={isDarkMode}
         onToggleDarkMode={() => setIsDarkMode((prev) => !prev)}
       />
@@ -614,6 +620,7 @@ function AppContent() {
                 onShopperActivityChange={(info) => {
                   shopperActivityRef.current = info;
                 }}
+                onOpenUnlockModal={() => setIsUnlockModalOpen(true)}
               />
             ) : activePortal === 'staff' ? (
               user?.role === 'staff' ? (
@@ -701,6 +708,57 @@ function AppContent() {
         isOpen={isFeedbackModalOpen}
         onClose={() => setIsFeedbackModalOpen(false)}
       />
+
+      {/* Fingerprint & Voice Unlock Settings Modal */}
+      <UnlockSettingsModal
+        isOpen={isUnlockModalOpen}
+        portal={resolvedThemePortal}
+        onClose={() => setIsUnlockModalOpen(false)}
+        onLockScreenNow={() => {
+          if (!user) return;
+          const portalForUser: PortalType | 'admin' =
+            user.role === 'admin'
+              ? 'admin'
+              : user.role === 'owner'
+              ? 'management'
+              : user.role === 'staff'
+              ? 'staff'
+              : 'shopper';
+          const snapshot: LockedAccountContext = {
+            identifier: user.email,
+            displayName: user.name,
+            portal: portalForUser,
+            hasFingerprint: Boolean(user.hasFingerprintUnlock),
+            hasVoice: Boolean(user.hasVoiceUnlock),
+          };
+          setIsUnlockModalOpen(false);
+          logout();
+          setLockedAccount(snapshot);
+        }}
+      />
+
+      {/* Quick Lock Screen Overlay (requires cryptographic WebAuthn, voice phrase, or password verification) */}
+      {lockedAccount && !user && (
+        <QuickLockOverlay
+          lockedAccount={lockedAccount}
+          onUnlocked={() => setLockedAccount(null)}
+          onSwitchAccount={() => {
+            setLockedAccount(null);
+            if (lockedAccount.portal === 'admin') {
+              navigateTo('/admin/login');
+            } else if (lockedAccount.portal === 'staff') {
+              setActivePortal('staff');
+              navigateTo('/staff/login');
+            } else if (lockedAccount.portal === 'management') {
+              setActivePortal('management');
+              navigateTo('/store/login');
+            } else {
+              setActivePortal('shopper');
+              navigateTo('/login');
+            }
+          }}
+        />
+      )}
 
       {/* Service Worker Update Prompt */}
       {waitingWorker && (

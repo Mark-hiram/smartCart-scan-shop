@@ -24,6 +24,8 @@ import {
   ScanTelemetryEvent,
   SecurityTelemetryEvent,
   ProductIssueRecord,
+  WebAuthnCredentialRecord,
+  VoiceUnlockProfileRecord,
 } from '../types';
 
 const DB_FILE = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.resolve(process.cwd(), 'smartcart_db.json');
@@ -66,6 +68,8 @@ export interface DatabaseSchema {
   rewards: RewardItem[];
   rewardRedemptions: RewardRedemptionOrder[];
   favourites: Record<string, string[]>; // userId -> array of barcodes
+  biometricCredentials: Record<string, WebAuthnCredentialRecord[]>; // userId -> WebAuthn credentials
+  voiceUnlockProfiles: Record<string, VoiceUnlockProfileRecord>; // userId -> salted scrypt voice passphrase hash
   scanEvents: ScanTelemetryEvent[];
   securityEvents: SecurityTelemetryEvent[];
   productIssues: ProductIssueRecord[];
@@ -181,6 +185,8 @@ export function createInitialDatabase(): DatabaseSchema {
     rewards: createSeedRewards(),
     rewardRedemptions: [],
     favourites: {},
+    biometricCredentials: {},
+    voiceUnlockProfiles: {},
     scanEvents: [],
     securityEvents: [],
     productIssues: [],
@@ -331,6 +337,14 @@ export class Database {
         }
         if (!Array.isArray(parsed.productIssues)) {
           parsed.productIssues = [];
+          needsSave = true;
+        }
+        if (!parsed.biometricCredentials || typeof parsed.biometricCredentials !== 'object' || Array.isArray(parsed.biometricCredentials)) {
+          parsed.biometricCredentials = {};
+          needsSave = true;
+        }
+        if (!parsed.voiceUnlockProfiles || typeof parsed.voiceUnlockProfiles !== 'object' || Array.isArray(parsed.voiceUnlockProfiles)) {
+          parsed.voiceUnlockProfiles = {};
           needsSave = true;
         }
         if (!parsed.passwords) parsed.passwords = {};
@@ -556,6 +570,14 @@ export function validateDatabaseBackupPayload(
     favourites:
       obj.favourites && typeof obj.favourites === 'object' && !Array.isArray(obj.favourites)
         ? (obj.favourites as Record<string, string[]>)
+        : {},
+    biometricCredentials:
+      obj.biometricCredentials && typeof obj.biometricCredentials === 'object' && !Array.isArray(obj.biometricCredentials)
+        ? (obj.biometricCredentials as Record<string, WebAuthnCredentialRecord[]>)
+        : {},
+    voiceUnlockProfiles:
+      obj.voiceUnlockProfiles && typeof obj.voiceUnlockProfiles === 'object' && !Array.isArray(obj.voiceUnlockProfiles)
+        ? (obj.voiceUnlockProfiles as Record<string, VoiceUnlockProfileRecord>)
         : {},
     scanEvents: Array.isArray(obj.scanEvents) ? (obj.scanEvents as ScanTelemetryEvent[]) : [],
     securityEvents: Array.isArray(obj.securityEvents) ? (obj.securityEvents as SecurityTelemetryEvent[]) : [],

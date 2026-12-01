@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   Lock,
   ExternalLink,
+  Fingerprint,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
@@ -20,6 +21,7 @@ interface ShopperAccountModalProps {
   onOpenPrivacy: () => void;
   onOpenTerms: () => void;
   onAccountDeleted: () => void;
+  onOpenUnlockModal?: () => void;
 }
 
 export const ShopperAccountModal: React.FC<ShopperAccountModalProps> = ({
@@ -28,6 +30,7 @@ export const ShopperAccountModal: React.FC<ShopperAccountModalProps> = ({
   onOpenPrivacy,
   onOpenTerms,
   onAccountDeleted,
+  onOpenUnlockModal,
 }) => {
   const { user, token, logout } = useAuth();
   const { t } = useTranslation();
@@ -145,6 +148,21 @@ export const ShopperAccountModal: React.FC<ShopperAccountModalProps> = ({
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-medium">
               {errorMsg}
             </div>
+          )}
+
+          {/* Fingerprint & Voice Unlock shortcut */}
+          {onOpenUnlockModal && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenUnlockModal();
+              }}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:border-emerald-400 text-slate-900 dark:text-white font-bold flex items-center justify-center gap-2 transition"
+            >
+              <Fingerprint className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{t.quickUnlockBtnLabel}</span>
+            </button>
           )}
 
           {/* Download my data */}

@@ -7,6 +7,7 @@ import { PortalType } from '../types';
 import { SmartCartSignInLogo } from './SmartCartLogo';
 import { CopyrightBadge } from './CopyrightBadge';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
+import { QuickUnlockBar } from './QuickUnlockBar';
 import { LEGAL_CONFIG } from '../config/legal';
 import {
   ShoppingCart,
@@ -403,6 +404,13 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                 <span>{isSubmitting ? 'Verifying Credentials...' : `Sign In to ${portalMeta.title}`}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
+
+              <QuickUnlockBar
+                portal={portal}
+                identifier={identifier}
+                onPrefillIdentifier={(id) => setIdentifier(id)}
+                onError={(msg) => setErrorMsg(msg || null)}
+              />
 
               {/* Shopper Registration Link or Guest continue */}
               {portal === 'shopper' ? (

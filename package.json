@@ -22,7 +22,8 @@
     "test:terms-privacy": "tsx scripts/terms-privacy-test.ts",
     "test:shopper-improvements": "tsx scripts/shopper-improvements-test.ts",
     "test:owner-cashier": "tsx scripts/owner-cashier-test.ts",
-    "test:admin-platform": "tsx scripts/admin-platform-test.ts"
+    "test:admin-platform": "tsx scripts/admin-platform-test.ts",
+    "test:unlock": "tsx scripts/unlock-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

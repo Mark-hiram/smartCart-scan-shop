@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import { PortalType } from '../types';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import { QuickUnlockBar } from './QuickUnlockBar';
 import { LEGAL_CONFIG } from '../config/legal';
 
 interface AuthModalProps {
@@ -288,6 +289,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, portal = 
               >
                 {isSubmitting ? 'Authenticating...' : `${t.login} (${activePortalTab})`}
               </button>
+
+              <QuickUnlockBar
+                portal={activePortalTab}
+                identifier={identifier}
+                onPrefillIdentifier={(id) => setIdentifier(id)}
+                onError={(msg) => setErrorMsg(msg || null)}
+                onSuccess={onClose}
+              />
 
               {activePortalTab === 'shopper' ? (
                 <div className="text-center pt-2">

@@ -6,6 +6,7 @@ import { useTranslation } from '../utils/i18n';
 import { SmartCartSignInLogo } from './SmartCartLogo';
 import { CopyrightBadge } from './CopyrightBadge';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
+import { QuickUnlockBar } from './QuickUnlockBar';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import {
   Shield,
@@ -584,6 +585,14 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({ onSuccess, initi
                 <span>{isSubmitting ? 'Authenticating...' : t.login}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
+
+              <QuickUnlockBar
+                portal="admin"
+                identifier={email}
+                onPrefillIdentifier={(id) => setEmail(id)}
+                onError={(msg) => setErrorMsg(msg || null)}
+                onSuccess={onSuccess}
+              />
 
               {/* STRICT RULE NOTICE: No registration option */}
               <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 text-center space-y-1">
