@@ -54,28 +54,27 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
     }
   }, [isOpen]);
 
-  // Request GPS Location to calculate nearest branches
+  // Request GPS Location only when shopper taps "Find nearest branch" (never stored on server)
   const detectNearestBranch = () => {
     setGeoMessage(null);
     if (!navigator.geolocation) {
-      setGeoMessage('Geolocation is not supported by your browser.');
+      setGeoMessage(t.nearestBranchSkippedHint);
       return;
     }
     setIsLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setUserCoords({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
         });
         setIsLocating(false);
       },
-      (err) => {
-        console.warn('Geolocation denied or unavailable:', err);
-        setGeoMessage('Location permission denied or unavailable.');
+      () => {
+        setGeoMessage(t.nearestBranchSkippedHint);
         setIsLocating(false);
       },
-      { timeout: 8000 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   };
 
@@ -142,7 +141,7 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in motion-reduce:animate-none">
       <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[90dvh]">
         {/* Header */}
         <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
@@ -165,12 +164,13 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
         <div className="p-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0 space-y-4">
           {/* GPS Nearest Branch Action Button */}
           <button
+            type="button"
             onClick={detectNearestBranch}
             disabled={isLocating}
-            className="w-full py-2.5 px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-100 transition active:scale-98"
+            className="w-full min-h-11 py-2.5 px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-100 transition active:scale-98 motion-reduce:transition-none motion-reduce:active:scale-100"
           >
-            <Navigation className={`w-4 h-4 text-emerald-600 ${isLocating ? 'animate-spin' : ''}`} />
-            <span>{isLocating ? t.detectingLocation : t.nearestBranch}</span>
+            <Navigation className={`w-4 h-4 text-emerald-600 ${isLocating ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+            <span>{isLocating ? t.detectingLocation : t.findNearestBranchBtn}</span>
           </button>
 
           {/* Supermarket Chain Selector */}
@@ -189,6 +189,7 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
                 return (
                   <button
                     key={sm.id}
+                    type="button"
                     onClick={() => setSelectedSupermarketId(sm.id)}
                     className={`p-3 rounded-2xl border text-left transition flex flex-col justify-between ${
                       isSelected
@@ -210,11 +211,11 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
 
           {/* Branch List */}
           <div>
-            <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between">
+            <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between gap-2">
               <span>2. {t.selectBranch}</span>
               {userCoords && (
-                <span className="text-[10px] text-emerald-600 font-semibold flex items-center gap-1">
-                  <Compass className="w-3 h-3" /> Sorted by distance
+                <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1 text-right">
+                  <Compass className="w-3 h-3 shrink-0" /> {t.nearestBranchesSortedHint}
                 </span>
               )}
             </label>
@@ -222,7 +223,13 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
             <div className="space-y-2">
               {branches.map((b, idx) => {
                 const isCurrent = currentBranch?.id === b.id;
-                const isNearest = idx === 0 && userCoords;
+                const hasDist = typeof b.distanceKm === 'number' && Number.isFinite(b.distanceKm);
+                const isNearest = idx === 0 && userCoords && hasDist;
+                const displayAddress = b.streetAddress
+                  ? `${b.streetAddress}, ${b.city}`
+                  : b.address
+                  ? `${b.address}, ${b.city}`
+                  : b.city;
                 return (
                   <div
                     key={b.id}
@@ -246,12 +253,12 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
                       </div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate flex items-center gap-1">
                         <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span>{b.address}, {b.city}</span>
+                        <span>{displayAddress}</span>
                       </p>
                     </div>
 
                     <div className="text-right shrink-0">
-                      {b.distanceKm !== undefined ? (
+                      {hasDist ? (
                         <span className="text-xs font-mono font-bold text-emerald-600 tabular-nums">
                           {b.distanceKm} {t.distanceAway}
                         </span>
@@ -273,7 +280,9 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
           </div>
 
           {geoMessage && (
-            <p className="text-[11px] text-amber-600 dark:text-amber-400 text-center">{geoMessage}</p>
+            <p className="text-[11px] text-amber-700 dark:text-amber-300 text-center bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-2">
+              {geoMessage}
+            </p>
           )}
 
           {/* Live Google Maps Grounding Supermarket Finder */}

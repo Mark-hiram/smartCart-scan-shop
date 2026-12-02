@@ -154,7 +154,49 @@ async function runTests() {
         html.includes("I&#x27;m a supermarket or staff member") ||
           html.includes("I'm a supermarket or staff member")
       );
+      assert.ok(html.includes('welcome-logo-drop'));
+      assert.ok(html.includes('welcome-tick-draw'));
+      assert.ok(html.includes('welcome-card-enter-0'));
+      assert.ok(html.includes('welcome-card-enter-2'));
+      assert.ok(html.includes('welcome-cta-glow'));
+      assert.ok(html.includes('welcome-cart-patrol'));
       assert.equal(html.toLowerCase().includes('/admin'), false);
+    });
+
+    await check('Welcome Screen renders cleanly without sliding/looping animations under reduced motion', () => {
+      const reducedHtml = renderToStaticMarkup(
+        React.createElement(
+          LanguageProvider,
+          null,
+          React.createElement(WelcomeScreen, {
+            onGetStarted: () => {},
+            onSelectOwnerPortal: () => {},
+            onSelectStaffPortal: () => {},
+            reducedMotion: true,
+          })
+        )
+      );
+
+      assert.ok(reducedHtml.includes('Welcome to Smart Cart'));
+      assert.ok(reducedHtml.includes('Scan barcodes'));
+      assert.ok(reducedHtml.includes('See your running total'));
+      assert.ok(reducedHtml.includes('Earn loyalty points'));
+      assert.ok(reducedHtml.includes('Get started'));
+      assert.ok(reducedHtml.includes('data-reduced-motion="true"'));
+      assert.ok(reducedHtml.includes('welcome-reduced-fade'));
+      assert.equal(reducedHtml.includes('welcome-logo-drop'), false);
+      assert.equal(reducedHtml.includes('welcome-blob-1'), false);
+      assert.equal(reducedHtml.includes('welcome-cta-glow'), false);
+      assert.equal(reducedHtml.includes('welcome-card-float-0'), false);
+      assert.equal(reducedHtml.includes('welcome-scan-sweep'), false);
+      assert.equal(reducedHtml.includes('welcome-total-strip'), false);
+      assert.equal(reducedHtml.includes('welcome-star-twinkle'), false);
+      assert.equal(reducedHtml.includes('welcome-cart-patrol'), false);
+
+      const cssSource = fs.readFileSync(path.join(process.cwd(), 'src/index.css'), 'utf8');
+      assert.ok(cssSource.includes('@media (prefers-reduced-motion: reduce)'));
+      assert.ok(cssSource.includes('.welcome-animations-paused'));
+      assert.ok(cssSource.includes('animation-play-state: paused'));
     });
 
     await check('Welcome Screen is skipped whenever a user is signed in across all portals', () => {
@@ -342,7 +384,7 @@ async function runTests() {
     await api(`/api/admin/supermarkets/${smId}/status`, {
       method: 'PUT',
       token: adminToken,
-      body: JSON.stringify({ status: 'active' }),
+      body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
     });
 
     const ownerLogin = await api('/api/auth/login', {

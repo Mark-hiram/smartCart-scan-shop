@@ -89,13 +89,47 @@ export interface User {
   createdAt: string;
 }
 
+export type BusinessType = 'sole_proprietor' | 'partnership' | 'limited_company' | 'other';
+export type ApplicantRole = 'owner' | 'director' | 'manager';
+export type LocationSource = 'device' | 'manual';
+export type ApplicationDocType =
+  | 'business_registration'
+  | 'single_business_permit'
+  | 'kra_pin_certificate';
+
+export interface ApplicationDocumentMeta {
+  id: string;
+  type: ApplicationDocType;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storedFilename?: string;
+  uploadedAt: string;
+}
+
+export interface VerificationChecklist {
+  businessRegistrationSeen: boolean;
+  kraPinSeen: boolean;
+  permitSeen: boolean;
+  phoneCalled: boolean;
+  emailConfirmed: boolean;
+  locationChecked: boolean;
+}
+
+export interface DuplicateWarning {
+  field: 'registrationNumber' | 'kraPin' | 'email' | 'phone' | 'nationalId' | 'location';
+  message: string;
+  matchedSupermarketId: string;
+  matchedSupermarketName: string;
+}
+
 export interface Supermarket {
   id: string;
   name: string;
   code: string;
   contactEmail: string;
   contactPhone: string;
-  status: 'active' | 'suspended' | 'pending' | 'rejected';
+  status: 'active' | 'suspended' | 'pending' | 'needs_info' | 'rejected';
   city?: string;
   notes?: string;
   firstBranchName?: string;
@@ -107,7 +141,56 @@ export interface Supermarket {
   acceptedTermsVersion?: string | null;
   acceptedPrivacyAt?: string | null;
   acceptedPrivacyVersion?: string | null;
+  registeredBusinessName?: string;
+  businessType?: BusinessType;
+  registrationNumber?: string;
+  registrationNumberMasked?: string | null;
+  kraPin?: string;
+  kraPinMasked?: string | null;
+  permitNumber?: string;
+  permitNumberMasked?: string | null;
+  yearStarted?: number;
+  branchCount?: number;
+  headOfficeAddress?: string;
+  ownerName?: string;
+  applicantRole?: ApplicantRole;
+  nationalIdLast4?: string | null;
+  nationalIdMasked?: string | null;
+  nationalIdHash?: string | null;
+  nationalIdEncrypted?: string | null;
+  streetAddress?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  locationAccuracyM?: number | null;
+  locationSource?: LocationSource | null;
+  locationCapturedAt?: string | null;
+  locationVerified?: boolean;
+  locationFlagOutsideKenya?: boolean;
+  locationFlagDuplicate?: boolean;
+  applicationDocuments?: ApplicationDocumentMeta[];
+  documentCount?: number;
+  emailVerified?: boolean;
+  emailConfirmationProviderConfigured?: boolean;
+  emailConfirmTokenHash?: string | null;
+  emailConfirmTokenExpiresAt?: string | null;
+  emailConfirmedAt?: string | null;
+  phoneVerificationStatus?: 'not_verified' | 'verified';
+  phoneVerifiedAt?: string | null;
+  declarationAcceptedAt?: string | null;
+  verificationChecklist?: VerificationChecklist;
+  needsInfoMessage?: string | null;
+  rejectionReason?: string | null;
+  rejectedAt?: string | null;
+  overrideReason?: string | null;
+  adminNotes?: string | null;
+  sensitiveDataPurgedAt?: string | null;
+  duplicateFlagCount?: number;
   createdAt: string;
+}
+
+export interface AdminSupermarketDetail extends Supermarket {
+  duplicateWarnings: DuplicateWarning[];
+  branches: Branch[];
 }
 
 export interface AiUsageRecord {
@@ -126,9 +209,14 @@ export interface Branch {
   name: string;
   code: string;
   address: string;
+  streetAddress?: string;
   city: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
+  locationAccuracyM?: number | null;
+  locationSource?: LocationSource | null;
+  locationCapturedAt?: string | null;
+  locationVerified?: boolean;
   phone: string;
   isActive: boolean;
   distanceKm?: number;

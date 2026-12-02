@@ -8,6 +8,7 @@ import { SmartCartSignInLogo } from './SmartCartLogo';
 import { CopyrightBadge } from './CopyrightBadge';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
 import { QuickUnlockBar } from './QuickUnlockBar';
+import { SupermarketApplicationWizard } from './SupermarketApplicationWizard';
 import { LEGAL_CONFIG } from '../config/legal';
 import {
   ShoppingCart,
@@ -55,17 +56,6 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
   const [email, setEmail] = useState('');
   const [resetFullName, setResetFullName] = useState('');
   const [resetNote, setResetNote] = useState('');
-
-  // Supermarket application state
-  const [chainName, setChainName] = useState('');
-  const [applicantName, setApplicantName] = useState('');
-  const [contactEmail, setContactEmail] = useState('');
-  const [contactPhone, setContactPhone] = useState('');
-  const [city, setCity] = useState('');
-  const [firstBranchName, setFirstBranchName] = useState('');
-  const [initialProductCount, setInitialProductCount] = useState('');
-  const [notes, setNotes] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -120,49 +110,6 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
 
     if (!res.success) {
       setErrorMsg(res.error || 'Authentication failed');
-    }
-  };
-
-  const handleApplySupermarket = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    if (!acceptedLegal) {
-      setErrorMsg(t.acceptLegalRequiredError);
-      return;
-    }
-    setIsSubmitting(true);
-    try {
-      const res = await fetch('/api/supermarket/apply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chainName,
-          contactEmail,
-          contactPhone,
-          city,
-          firstBranchName,
-          initialProductCount: initialProductCount ? parseInt(initialProductCount) : 0,
-          notes,
-          password: ownerPassword,
-          ownerName: applicantName,
-          language,
-          acceptedTerms: true,
-          acceptedPrivacy: true,
-        }),
-      });
-      const data = await res.json();
-      setIsSubmitting(false);
-      if (res.ok) {
-        setSuccessMsg(data.message || 'Application submitted. The Smart Cart team will review your application. Once approved, you will be able to sign in.');
-        setAcceptedLegal(false);
-        setMode('login');
-      } else {
-        setErrorMsg(data.error || 'Failed to submit application.');
-      }
-    } catch (e: any) {
-      setIsSubmitting(false);
-      setErrorMsg(e.message || 'Network error.');
     }
   };
 
@@ -685,207 +632,21 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
             </div>
           )}
 
-          {/* Mode 4: Supermarket Chain Application Form */}
+          {/* Mode 4: Supermarket Chain Application Form (5-Step Verification Wizard) */}
           {mode === 'apply' && portal === 'management' && (
-            <div className="space-y-4">
-              <div className="p-3.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-900 dark:text-indigo-200">
-                <div className="flex items-center gap-2 font-bold mb-1">
-                  <Building2 className="w-4 h-4 text-indigo-600" />
-                  <span>Register a Supermarket Chain</span>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                  Submit your chain details for administrative verification. Once approved by the Smart Cart platform admin, you will receive full owner access to configure your branches, staff, catalog, and promotions.
-                </p>
-              </div>
-
-              <form onSubmit={handleApplySupermarket} className="space-y-3">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Supermarket Chain Name *
-                    </label>
-                    <input
-                      type="text"
-                      value={chainName}
-                      onChange={(e) => setChainName(e.target.value)}
-                      placeholder="e.g. Metro Supermarkets"
-                      required
-                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                        Contact Email *
-                      </label>
-                      <input
-                        type="email"
-                        value={contactEmail}
-                        onChange={(e) => setContactEmail(e.target.value)}
-                        placeholder="owner@store.com"
-                        required
-                        className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                        Contact Phone *
-                      </label>
-                      <input
-                        type="tel"
-                        value={contactPhone}
-                        onChange={(e) => setContactPhone(e.target.value)}
-                        placeholder="+254712345678"
-                        required
-                        className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                        City / Region of 1st Branch *
-                      </label>
-                      <input
-                        type="text"
-                        value={city}
-                        onChange={(e) => setCity(e.target.value)}
-                        placeholder="e.g. Nairobi"
-                        required
-                        className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                        First Branch Name (Optional)
-                      </label>
-                      <input
-                        type="text"
-                        value={firstBranchName}
-                        onChange={(e) => setFirstBranchName(e.target.value)}
-                        placeholder="e.g. Central Branch"
-                        className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                      />
-                    </div>
-                  </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Owner Account Name (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={applicantName}
-                      onChange={(e) => setApplicantName(e.target.value)}
-                      placeholder="e.g. John Kamau"
-                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Initial Product Count (Optional)
-                    </label>
-                    <input
-                      type="number"
-                      value={initialProductCount}
-                      onChange={(e) => setInitialProductCount(e.target.value)}
-                      placeholder="e.g. 500"
-                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                    Owner Password * (min 8 characters)
-                  </label>
-                  <input
-                    type="password"
-                    value={ownerPassword}
-                    onChange={(e) => setOwnerPassword(e.target.value)}
-                    placeholder="Create a secure owner password"
-                    required
-                    minLength={8}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                    Additional Notes (Optional)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Provide any details about your store POS or inventory..."
-                    className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
-                  />
-                </div>
-
-                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={acceptedLegal}
-                    onChange={(e) => setAcceptedLegal(e.target.checked)}
-                    required
-                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
-                  />
-                  <span className="leading-relaxed">
-                    {t.acceptLegalCheckboxBefore}{' '}
-                    <a
-                      href="/terms"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        navigateLegal('/terms');
-                      }}
-                      className="font-bold text-indigo-700 dark:text-indigo-400 underline"
-                    >
-                      {t.termsOfUseLink}
-                    </a>{' '}
-                    {t.acceptLegalAndWord}{' '}
-                    <a
-                      href="/privacy"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        navigateLegal('/privacy');
-                      }}
-                      className="font-bold text-indigo-700 dark:text-indigo-400 underline"
-                    >
-                      {t.privacyNoticeLink}
-                    </a>
-                    .
-                  </span>
-                </label>
-
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="w-full h-11 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2"
-                >
-                  <span>{isSubmitting ? 'Submitting Application...' : 'Submit Supermarket Application'}</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-
-                <div className="text-center pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login');
-                      setErrorMsg(null);
-                      setSuccessMsg(null);
-                    }}
-                    className="text-xs text-slate-500 hover:underline"
-                  >
-                    Already have an account? Back to Sign In
-                  </button>
-                </div>
-              </form>
-            </div>
+            <SupermarketApplicationWizard
+              onSuccess={(msg) => {
+                setErrorMsg(null);
+                setSuccessMsg(msg);
+                setMode('login');
+              }}
+              onCancelToLogin={() => {
+                setMode('login');
+                setErrorMsg(null);
+                setSuccessMsg(null);
+              }}
+              onNavigateLegal={navigateLegal}
+            />
           )}
 
           {/* Switch Portal Selector at Footer */}

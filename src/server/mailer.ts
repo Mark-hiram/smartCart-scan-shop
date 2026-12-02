@@ -439,10 +439,12 @@ export function buildSupermarketApplicationEmail(params: {
   lang: EmailLanguage;
   ownerName: string;
   chainName: string;
+  confirmUrl?: string;
 }): { subject: string; textBody: string; htmlBody: string } {
-  const { lang, ownerName, chainName } = params;
+  const { lang, ownerName, chainName, confirmUrl } = params;
   const safeOwner = escapeHtml(ownerName);
   const safeChain = escapeHtml(chainName);
+  const safeConfirmUrl = confirmUrl ? escapeHtml(confirmUrl) : '';
   const copyrightLine = getEmailCopyrightLine(lang);
 
   if (lang === 'sw') {
@@ -452,16 +454,24 @@ export function buildSupermarketApplicationEmail(params: {
       '',
       `Asante kwa kusajili ${chainName} kwenye Smart Cart.`,
       'Ombi lako limepokelewa na linasubiri ukaguzi wa Msimamizi Mkuu.',
+      confirmUrl ? `Thibitisha barua pepe yako kwa kubonyeza kiungo hiki (mara moja): ${confirmUrl}` : '',
       'Utapokea barua pepe nyingine mara tu ombi litakapoidhinishwa.',
       '',
       copyrightLine,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const htmlBody = wrapHtmlEmail(
       'sw',
       'Ombi Limepokelewa',
       `<p style="margin:0 0 12px;">Hujambo ${safeOwner},</p>
        <p style="margin:0 0 12px;">Ombi la kujiunga kwa duka la <strong>${safeChain}</strong> limepokelewa na linakaguliwa na Msimamizi Mkuu wa Smart Cart.</p>
+       ${
+         safeConfirmUrl
+           ? `<p style="margin:14px 0;"><a href="${safeConfirmUrl}" style="display:inline-block;padding:10px 18px;background:#047857;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Thibitisha Barua Pepe</a></p>`
+           : ''
+       }
        <p style="margin:0;">Utapokea taarifa kwa barua pepe pindi akaunti ya msimamizi wa duka itakapoidhinishwa.</p>`
     );
     return { subject, textBody, htmlBody };
@@ -473,16 +483,24 @@ export function buildSupermarketApplicationEmail(params: {
     '',
     `Thank you for applying to register ${chainName} on Smart Cart.`,
     'Your application is pending review by the System Administrator.',
+    confirmUrl ? `Please confirm your email using this single-use link: ${confirmUrl}` : '',
     'You will receive another email as soon as your store is approved.',
     '',
     copyrightLine,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const htmlBody = wrapHtmlEmail(
     'en',
     'Application Received',
     `<p style="margin:0 0 12px;">Hello ${safeOwner},</p>
      <p style="margin:0 0 12px;">Your store application for <strong>${safeChain}</strong> has been received and is awaiting approval by the Smart Cart System Administrator.</p>
+     ${
+       safeConfirmUrl
+         ? `<p style="margin:14px 0;"><a href="${safeConfirmUrl}" style="display:inline-block;padding:10px 18px;background:#047857;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Confirm Official Email</a></p>`
+         : ''
+     }
      <p style="margin:0;">We will notify you by email once review is complete.</p>`
   );
   return { subject, textBody, htmlBody };
@@ -492,12 +510,14 @@ export function buildSupermarketStatusEmail(params: {
   lang: EmailLanguage;
   ownerName: string;
   chainName: string;
-  status: 'active' | 'rejected' | 'suspended';
+  status: 'active' | 'rejected' | 'suspended' | 'needs_info';
   portalUrl?: string;
+  noteMessage?: string;
 }): { subject: string; textBody: string; htmlBody: string } {
-  const { lang, ownerName, chainName, status, portalUrl } = params;
+  const { lang, ownerName, chainName, status, portalUrl, noteMessage } = params;
   const safeOwner = escapeHtml(ownerName);
   const safeChain = escapeHtml(chainName);
+  const safeNote = noteMessage ? escapeHtml(noteMessage) : '';
   const copyrightLine = getEmailCopyrightLine(lang);
 
   if (status === 'active') {
@@ -542,6 +562,54 @@ export function buildSupermarketStatusEmail(params: {
     return { subject, textBody, htmlBody };
   }
 
+  if (status === 'needs_info') {
+    if (lang === 'sw') {
+      const subject = `Smart Cart — Maelezo zaidi yanahitajika kwa ${chainName}`;
+      const textBody = [
+        `Hujambo ${ownerName},`,
+        '',
+        `Msimamizi wa Smart Cart anahitaji maelezo ya ziada kuhusu ombi la duka la ${chainName}.`,
+        noteMessage ? `Maelezo yanayohitajika: ${noteMessage}` : '',
+        'Tafadhali wasiliana na timu ya msaada ya Smart Cart kukamilisha uhakiki.',
+        '',
+        copyrightLine,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const htmlBody = wrapHtmlEmail(
+        'sw',
+        'Maelezo Zaidi Yanahitajika',
+        `<p style="margin:0 0 12px;">Hujambo ${safeOwner},</p>
+         <p style="margin:0 0 12px;">Msimamizi Mkuu anahitaji maelezo ya ziada kukamilisha ukaguzi wa duka la <strong>${safeChain}</strong>.</p>
+         ${safeNote ? `<p style="margin:0 0 12px;padding:12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;color:#92400e;">${safeNote}</p>` : ''}`
+      );
+      return { subject, textBody, htmlBody };
+    }
+
+    const subject = `Smart Cart — More information needed for ${chainName}`;
+    const textBody = [
+      `Hello ${ownerName},`,
+      '',
+      `The Smart Cart administrator needs additional information to review the application for ${chainName}.`,
+      noteMessage ? `Details requested: ${noteMessage}` : '',
+      'Please reply or contact Smart Cart support to complete verification.',
+      '',
+      copyrightLine,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const htmlBody = wrapHtmlEmail(
+      'en',
+      'More Information Needed',
+      `<p style="margin:0 0 12px;">Hello ${safeOwner},</p>
+       <p style="margin:0 0 12px;">Our platform administrator needs a few more details before completing the verification for <strong>${safeChain}</strong>.</p>
+       ${safeNote ? `<p style="margin:0 0 12px;padding:12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;color:#92400e;">${safeNote}</p>` : ''}`
+    );
+    return { subject, textBody, htmlBody };
+  }
+
   // Rejected or Suspended
   const isRejected = status === 'rejected';
   if (lang === 'sw') {
@@ -554,20 +622,24 @@ export function buildSupermarketStatusEmail(params: {
       isRejected
         ? `Tunasikitika kuwa ombi la duka la ${chainName} halijaidhinishwa kwa sasa.`
         : `Akaunti ya duka la ${chainName} imesimamishwa na msimamizi wa mfumo.`,
+      noteMessage ? `Sababu: ${noteMessage}` : '',
       'Kwa maelezo zaidi, wasiliana na timu ya msaada ya Smart Cart.',
       '',
       copyrightLine,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const htmlBody = wrapHtmlEmail(
       'sw',
       isRejected ? 'Ombi Halijaidhinishwa' : 'Duka Limesimamishwa',
       `<p style="margin:0 0 12px;">Hujambo ${safeOwner},</p>
-       <p style="margin:0;">${
+       <p style="margin:0 0 12px;">${
          isRejected
            ? `Tunasikitika kuwa ombi la duka la <strong>${safeChain}</strong> halijaidhinishwa kwa sasa.`
            : `Ufikiaji wa duka la <strong>${safeChain}</strong> umesimamishwa na Msimamizi Mkuu.`
-       }</p>`
+       }</p>
+       ${safeNote ? `<p style="margin:0;">Sababu: ${safeNote}</p>` : ''}`
     );
     return { subject, textBody, htmlBody };
   }
@@ -581,20 +653,24 @@ export function buildSupermarketStatusEmail(params: {
     isRejected
       ? `We regret to inform you that the store application for ${chainName} was not approved.`
       : `Your store account for ${chainName} has been suspended by the platform administrator.`,
+    noteMessage ? `Reason: ${noteMessage}` : '',
     'Please contact Smart Cart support if you need further assistance.',
     '',
     copyrightLine,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const htmlBody = wrapHtmlEmail(
     'en',
     isRejected ? 'Application Not Approved' : 'Store Suspended',
     `<p style="margin:0 0 12px;">Hello ${safeOwner},</p>
-     <p style="margin:0;">${
+     <p style="margin:0 0 12px;">${
        isRejected
          ? `We are unable to approve the application for <strong>${safeChain}</strong> at this time.`
          : `Store portal access for <strong>${safeChain}</strong> has been suspended by the System Administrator.`
-     }</p>`
+     }</p>
+     ${safeNote ? `<p style="margin:0;">Reason: ${safeNote}</p>` : ''}`
   );
   return { subject, textBody, htmlBody };
 }

@@ -261,7 +261,7 @@ async function runTests() {
       await api(`/api/admin/supermarkets/${applyOk.data.supermarket.id}/status`, {
         method: 'PUT',
         token: adminToken,
-        body: JSON.stringify({ status: 'active' }),
+        body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
       });
     });
 
@@ -286,7 +286,7 @@ async function runTests() {
     await api(`/api/admin/supermarkets/${apply2.data.supermarket.id}/status`, {
       method: 'PUT',
       token: adminToken,
-      body: JSON.stringify({ status: 'active' }),
+      body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
     });
     const owner2Login = await api('/api/auth/login', {
       method: 'POST',

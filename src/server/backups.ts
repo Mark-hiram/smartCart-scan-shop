@@ -5,6 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { db, getDbFilePath, validateDatabaseBackupPayload } from './db';
 import { BackupMetadata } from '../types';
+import { runRejectedApplicationRetentionCleanup } from './supermarketVerification';
 
 const BACKUP_FILE_REGEX = /^[A-Za-z0-9._-]+\.json$/;
 
@@ -299,6 +300,12 @@ export function getBackupTelemetry(): BackupStatusTelemetry {
 
 export function startBackupScheduler(): void {
   try {
+    try {
+      runRejectedApplicationRetentionCleanup();
+    } catch (err: any) {
+      console.warn('[RetentionCleanup] Initial cleanup failed:', err?.message || 'unknown error');
+    }
+
     if (backupTimer) {
       clearInterval(backupTimer);
       backupTimer = null;
@@ -331,6 +338,11 @@ export function startBackupScheduler(): void {
     }
 
     backupTimer = setInterval(() => {
+      try {
+        runRejectedApplicationRetentionCleanup();
+      } catch (err: any) {
+        console.warn('[RetentionCleanup] Scheduled cleanup failed:', err?.message || 'unknown error');
+      }
       try {
         const result = createBackup('scheduled');
         if (!result && telemetry.lastBackupStatus === 'disabled' && backupTimer) {

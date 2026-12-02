@@ -23,12 +23,15 @@ import {
   X,
   Camera,
   Zap,
+  MapPin,
+  ExternalLink,
 } from 'lucide-react';
 import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import { BarcodeScanner } from '../components/BarcodeScanner';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { triggerScanSuccessHaptic } from '../utils/haptics';
+import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
 
 export const CashierView: React.FC = () => {
   const { user, branch, token } = useAuth();
@@ -328,6 +331,32 @@ export const CashierView: React.FC = () => {
           <p className="text-xs text-blue-100 mt-1">
             Logged in as <strong className="text-white">{user?.name}</strong> ({user?.email})
           </p>
+          {branch && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-blue-100/90">
+              <MapPin className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span>{branch.streetAddress ? `${branch.streetAddress}, ${branch.city}` : `${branch.address}, ${branch.city}`}</span>
+              {typeof branch.latitude === 'number' && typeof branch.longitude === 'number' ? (
+                <>
+                  <span className="font-mono text-emerald-200">
+                    GPS: {branch.latitude.toFixed(4)}, {branch.longitude.toFixed(4)}
+                  </span>
+                  <a
+                    href={buildOpenStreetMapUrl(branch.latitude, branch.longitude)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-300 hover:underline font-semibold"
+                  >
+                    <span>{t.viewOnMapLink}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </>
+              ) : (
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-300/30 text-amber-200 font-semibold">
+                  {t.locationNotVerifiedLabel}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

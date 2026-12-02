@@ -203,7 +203,7 @@ async function runTests() {
     await api(baseUrl, `/api/admin/supermarkets/${smAId}/status`, {
       method: 'PUT',
       token: adminToken,
-      body: JSON.stringify({ status: 'active' }),
+      body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
     });
 
     const ownerALogin = await api(baseUrl, '/api/auth/login', {
@@ -262,7 +262,7 @@ async function runTests() {
     await api(baseUrl, `/api/admin/supermarkets/${smBId}/status`, {
       method: 'PUT',
       token: adminToken,
-      body: JSON.stringify({ status: 'active' }),
+      body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
     });
     const ownerBLogin = await api(baseUrl, '/api/auth/login', {
       method: 'POST',

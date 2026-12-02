@@ -788,7 +788,7 @@ async function runTests() {
       const appRes = await api(srv3.url, `/api/admin/supermarkets/${applyA.data.supermarket.id}/status`, {
         method: 'PUT',
         token: admTok3,
-        body: JSON.stringify({ status: 'active', language: 'en' }),
+        body: JSON.stringify({ status: 'active', language: 'en', overrideReason: 'Automated test suite approval' }),
       });
       assert.equal(appRes.status, 200);
       assert.equal(capturedEmails.length, 3);

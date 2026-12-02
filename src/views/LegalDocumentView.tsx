@@ -13,6 +13,7 @@ import {
   Users,
   Clock,
   Cookie,
+  MapPin,
 } from 'lucide-react';
 import { useTranslation } from '../utils/i18n';
 import { LEGAL_CONFIG, getCopyrightLine } from '../config/legal';
@@ -170,6 +171,16 @@ export const LegalDocumentView: React.FC<LegalDocumentViewProps> = ({
                   ? 'Kumbukumbu za kifaa na usalama wa kuingia: tokeni za kikao, majaribio yaliyoshindwa ya kuingia, kufungiwa kwa muda kwa usalama, na kumbukumbu za ukaguzi.'
                   : 'Device and sign-in security logs: session tokens, failed sign-in attempt counts, temporary account lockouts, rate-limit events, and security audit logs.'}
               </li>
+              <li>
+                {isSw
+                  ? 'Maombi ya usajili wa maduka makuu (wamiliki pekee): jina la biashara iliyosajiliwa, aina ya biashara, nambari ya usajili (BRS), KRA PIN, kibali cha biashara (Single Business Permit), mwaka wa kuanza, anwani ya makao makuu, nafasi ya mwombaji, nambari ya Kitambulisho cha Taifa au Pasipoti (iliyosimbwa kwa fiche), nyaraka za hiari za biashara (PDF/JPG/PNG), na anwani au viwianishi vya GPS vya tawi.'
+                  : 'Supermarket chain applications (store owners only): registered business name, business type, registration number, KRA PIN, Single Business Permit number, year started, head office address, applicant role, National ID or passport number (encrypted), optional business verification documents (PDF/JPG/PNG), and branch coordinates.'}
+              </li>
+              <li>
+                {isSw
+                  ? 'Mahali pa matawi ya duka na wateja: viwianishi vya GPS vya tawi hukusanywa tu mmiliki anapobonyeza kitufe cha eneo ili kuwaonyesha wateja matawi yaliyo karibu; anwani ya mtaa/mji inaweza kujazwa kwa kutumia huduma ya ramani (OpenStreetMap Nominatim) wakati huo tu. Eneo la mteja mwenyewe halihifadhiwi kamwe kwenye seva.'
+                  : 'Store branch and shopper locations: supermarket branch GPS coordinates are captured only when an applicant or owner taps the location button, and coordinates are sent to OpenStreetMap Nominatim only on tap to auto-fill city/street fields. Shop branch locations are business data and may be shown to shoppers; a shopper’s own location is used on the device only when searching nearest branches and is never stored on our server.'}
+              </li>
             </ul>
           </section>
 
@@ -181,8 +192,8 @@ export const LegalDocumentView: React.FC<LegalDocumentViewProps> = ({
             </h2>
             <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
               {isSw
-                ? 'Tunatumia data yako kuendesha uchanganuzi wa bidhaa dukani, kuhesabu bei na ofa za tawi, kudhibiti orodha zako, kutoa pointi za uaminifu, kulinda akaunti yako dhidi ya ulaghai, na kusaidia maombi ya kuweka upya nenosiri. Msingi wa kisheria chini ya Sheria ya Ulinzi wa Data ya Kenya (2019) ni idhini yako ya wazi unapojisajili na utekelezaji wa huduma unayoomba.'
-                : 'We process your data to run in-store barcode scanning, calculate locked branch prices and promotions, sync your shopping lists, award loyalty points, prevent fraud/unauthorized access, and handle password resets. Our lawful bases under the Kenya Data Protection Act, 2019 are your explicit consent when signing up and service delivery (performance of the service you requested).'}
+                ? 'Tunatumia data yako kuendesha uchanganuzi wa bidhaa dukani, kuhesabu bei na ofa za tawi, kudhibiti orodha zako, kutoa pointi za uaminifu, kulinda akaunti yako dhidi ya ulaghai, na kusaidia maombi ya kuweka upya nenosiri. Kwa waombaji wa maduka makuu, taarifa za biashara, kitambulisho, na nyaraka hutumika kuthibitisha kuwa duka ni halali na lina mwakilishi aliyeidhinishwa kabla ya kufungua huduma, na eneo la tawi husaidia wateja kupata duka sahihi. Msingi wa kisheria chini ya Sheria ya Ulinzi wa Data ya Kenya (2019) ni idhini yako ya wazi unapojisajili na utekelezaji wa huduma unayoomba.'
+                : 'We process your data to run in-store barcode scanning, calculate locked branch prices and promotions, sync your shopping lists, award loyalty points, prevent fraud/unauthorized access, and handle password resets. For supermarket applicants, business details, National ID/passport numbers, and uploaded documents are processed solely to verify real businesses and authorised signatories before activating a store chain, while branch locations help shoppers find verified stores. Our lawful bases under the Kenya Data Protection Act, 2019 are your explicit consent when signing up and service delivery (performance of the service you requested).'}
             </p>
           </section>
 
@@ -194,15 +205,23 @@ export const LegalDocumentView: React.FC<LegalDocumentViewProps> = ({
             </h2>
             <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
               {isSw
-                ? 'Msimbo wa toroli yako na bidhaa zilizochanganuliwa huonekana na duka kuu ulilochagua ili keshia ahakiki toroli kwenye kaunta (wamiliki wa maduka huona takwimu za jumla bila majina ya wateja), pamoja na msimamizi wa mfumo wa Smart Cart kwa msaada na usalama. Hatuuzi wala kukodisha data yako binafsi kwa mtu yeyote.'
-                : 'Only the supermarket you choose to shop with (so cashiers can verify your cart code at the till, while owners view anonymised aggregate totals only) and the Smart Cart platform administrator (for security, loyalty fulfillment, and support) can see relevant records. We never sell your personal data.'}
+                ? 'Msimbo wa toroli yako na bidhaa zilizochanganuliwa huonekana na duka kuu ulilochagua ili keshia ahakiki toroli kwenye kaunta (wamiliki wa maduka huona takwimu za jumla bila majina ya wateja), pamoja na msimamizi wa mfumo wa Smart Cart kwa msaada na usalama. Nambari za Kitambulisho/Pasipoti, nyaraka za biashara zilizopakiwa, na nambari za usajili wa kodi huonekana kwa Msimamizi Mkuu wa Jukwaa pekee na kamwe haziwekwi wazi kwa wateja au wafanyakazi. Taarifa za mahali pa tawi ni data ya biashara inayoweza kuonekana kwa wateja na zinaweza kuhaririwa au kufutwa na mmiliki wa duka. Hatuuzi wala kukodisha data yako binafsi kwa mtu yeyote.'
+                : 'Only the supermarket you choose to shop with (so cashiers can verify your cart code at the till, while owners view anonymised aggregate totals only) and the Smart Cart platform administrator (for security, loyalty fulfillment, and support) can see relevant records. National ID/passport numbers, business registration/KRA/permit numbers, and uploaded verification documents are strictly restricted to the single Platform System Administrator and are encrypted at rest / stored privately — never shown to shoppers, staff, or other stores. Shop branch locations are business data that may be shown to shoppers and can be edited or removed at any time by the store owner. We never sell your personal data.'}
             </p>
             <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed flex items-start gap-2 pt-1">
               <Clock className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               <span>
                 {isSw
-                  ? 'Muda wa kuhifadhi: Data ya akaunti huhifadhiwa mradi akaunti yako iko hai. Ukifuta akaunti yako, data binafsi huondolewa mara moja na historia ya matoroli hubadilishwa kuwa isiyomtambulisha mtu yeyote. Kumbukumbu za usalama huhifadhiwa hadi miezi 12.'
-                  : 'Retention periods: Account details remain while your account is active. When you delete your account, personal identifiers are erased immediately and historical cart/loyalty rows are anonymised. Security logs are kept for up to 12 months.'}
+                  ? 'Muda wa kuhifadhi: Data ya akaunti huhifadhiwa mradi akaunti yako iko hai. Ukifuta akaunti yako, data binafsi huondolewa mara moja na historia ya matoroli hubadilishwa kuwa isiyomtambulisha mtu yeyote. Kwa maombi ya maduka makuu yaliyokataliwa, nyaraka zilizopakiwa na nambari za Kitambulisho/Pasipoti hufutwa kabisa baada ya siku 90. Kumbukumbu za usalama huhifadhiwa hadi miezi 12.'
+                  : 'Retention periods: Account details remain while your account is active. When you delete your account, personal identifiers are erased immediately and historical cart/loyalty rows are anonymised. For rejected supermarket applications, uploaded verification documents and National ID/passport records are permanently deleted 90 days after rejection. Security logs are kept for up to 12 months.'}
+              </span>
+            </p>
+            <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed flex items-start gap-2 pt-1">
+              <MapPin className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                {isSw
+                  ? 'Udhibiti wa eneo la duka: Wamiliki wa maduka wanaweza kuhariri au kuondoa viwianishi vya matawi yao wakati wowote kupitia dashibodi ya mmiliki.'
+                  : 'Branch location control: Supermarket owners can edit or clear their branch GPS coordinates at any time from the Owner Dashboard.'}
               </span>
             </p>
           </section>

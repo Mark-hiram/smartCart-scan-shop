@@ -368,7 +368,7 @@ async function runTests() {
       const appA = await api(`/api/admin/supermarkets/${smAId}/status`, {
         method: 'PUT',
         token: adminToken,
-        body: JSON.stringify({ status: 'active' }),
+        body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
       });
       assert.equal(appA.status, 200);
 
@@ -381,7 +381,7 @@ async function runTests() {
       const appB = await api(`/api/admin/supermarkets/${smBId}/status`, {
         method: 'PUT',
         token: adminToken,
-        body: JSON.stringify({ status: 'active' }),
+        body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
       });
       assert.equal(appB.status, 200);
 
@@ -1241,7 +1241,7 @@ async function runTests() {
       const approveC = await api(`/api/admin/supermarkets/${smCId}/status`, {
         method: 'PUT',
         token: currentAdminToken,
-        body: JSON.stringify({ status: 'active' }),
+        body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
       });
       assert.equal(approveC.status, 200);
 

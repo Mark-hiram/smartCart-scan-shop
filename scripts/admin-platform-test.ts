@@ -148,7 +148,7 @@ async function runTests() {
     await api(`/api/admin/supermarkets/${applyRes.data.supermarket.id}/status`, {
       method: 'PUT',
       token: adminToken,
-      body: JSON.stringify({ status: 'active' }),
+      body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
     });
     const ownerLogin = await api('/api/auth/login', {
       method: 'POST',

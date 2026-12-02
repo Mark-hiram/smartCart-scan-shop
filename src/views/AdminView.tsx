@@ -17,6 +17,8 @@ import {
   RedemptionStatus,
   BackupMetadata,
   SystemHealthReport,
+  AdminSupermarketDetail,
+  VerificationChecklist,
 } from '../types';
 import {
   ShieldCheck,
@@ -54,10 +56,17 @@ import {
   Star,
   RefreshCw,
   AlertTriangle,
+  MapPin,
+  ExternalLink,
+  FileText,
+  Mail,
+  Phone,
+  AlertOctagon,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { usePrefersReducedMotion } from '../hooks/useAnalyticsMotion';
 import { AdminAnalyticsSection } from '../components/AdminAnalyticsSection';
+import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -249,12 +258,34 @@ export const AdminView: React.FC = () => {
   const [acctStatus, setAcctStatus] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [isUpdatingAcct, setIsUpdatingAcct] = useState(false);
 
+  // Admin Supermarket Application Review Modal state
+  const [smStatusFilter, setSmStatusFilter] = useState<'all' | 'pending' | 'needs_info' | 'active' | 'rejected' | 'suspended'>('all');
+  const [smActionError, setSmActionError] = useState<string | null>(null);
+  const [reviewDetail, setReviewDetail] = useState<AdminSupermarketDetail | null>(null);
+  const [isLoadingReview, setIsLoadingReview] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
+  const [reviewChecklist, setReviewChecklist] = useState<VerificationChecklist>({
+    businessRegistrationSeen: false,
+    kraPinSeen: false,
+    permitSeen: false,
+    phoneCalled: false,
+    emailConfirmed: false,
+    locationChecked: false,
+  });
+  const [reviewAdminNotes, setReviewAdminNotes] = useState('');
+  const [reviewOverrideReason, setReviewOverrideReason] = useState('');
+  const [reviewStatusNote, setReviewStatusNote] = useState('');
+  const [isSubmittingReview, setIsSubmittingReview] = useState(false);
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+
   useBodyScrollLock(
     showAncModal ||
       showAccountModal ||
       Boolean(resetTarget) ||
       Boolean(rejectModalOrder) ||
-      Boolean(rewardEditor)
+      Boolean(rewardEditor) ||
+      Boolean(reviewDetail)
   );
 
   const loadAdminData = async (targetRange: AnalyticsRange = dateRange) => {
@@ -444,20 +475,215 @@ export const AdminView: React.FC = () => {
       ? t.analyticsRangeYear
       : t.analyticsRange30d;
 
+  const openSupermarketReview = async (smId: string) => {
+    if (!token) return;
+    setIsLoadingReview(true);
+    setReviewError(null);
+    setReviewSuccess(null);
+    setReviewOverrideReason('');
+    setReviewStatusNote('');
+    try {
+      const res = await fetch(`/api/admin/supermarkets/${smId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSmActionError(data.error || 'Could not load supermarket application details.');
+      } else {
+        setReviewDetail(data);
+        setReviewChecklist(
+          data.verificationChecklist || {
+            businessRegistrationSeen: false,
+            kraPinSeen: false,
+            permitSeen: false,
+            phoneCalled: false,
+            emailConfirmed: false,
+            locationChecked: false,
+          }
+        );
+        setReviewAdminNotes(data.adminNotes || '');
+        setReviewOverrideReason(data.overrideReason || '');
+      }
+    } catch {
+      setSmActionError('Network error loading application details.');
+    } finally {
+      setIsLoadingReview(false);
+    }
+  };
+
+  const handleSaveChecklist = async () => {
+    if (!reviewDetail || !token) return;
+    setReviewError(null);
+    setReviewSuccess(null);
+    setIsSubmittingReview(true);
+    try {
+      const res = await fetch(`/api/admin/supermarkets/${reviewDetail.id}/checklist`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ checklist: reviewChecklist, adminNotes: reviewAdminNotes }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setReviewError(data.error || 'Could not save verification checklist.');
+      } else {
+        setReviewDetail(data);
+        setReviewSuccess('Verification checklist and notes saved.');
+        loadAdminData();
+      }
+    } catch {
+      setReviewError('Network error saving checklist.');
+    } finally {
+      setIsSubmittingReview(false);
+    }
+  };
+
+  const handleVerifyContact = async (payload: {
+    emailVerified?: boolean;
+    phoneVerificationStatus?: 'verified' | 'not_verified';
+  }) => {
+    if (!reviewDetail || !token) return;
+    setReviewError(null);
+    setReviewSuccess(null);
+    setIsSubmittingReview(true);
+    try {
+      const res = await fetch(`/api/admin/supermarkets/${reviewDetail.id}/verify-contact`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setReviewError(data.error || 'Could not update contact verification.');
+      } else {
+        setReviewDetail(data);
+        if (data.verificationChecklist) setReviewChecklist(data.verificationChecklist);
+        setReviewSuccess('Contact verification status updated.');
+        loadAdminData();
+      }
+    } catch {
+      setReviewError('Network error updating contact verification.');
+    } finally {
+      setIsSubmittingReview(false);
+    }
+  };
+
+  const handleDownloadApplicationDoc = async (docId: string, originalName: string) => {
+    if (!reviewDetail || !token) return;
+    setDownloadingDocId(docId);
+    setReviewError(null);
+    try {
+      const res = await fetch(`/api/admin/supermarkets/${reviewDetail.id}/documents/${docId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        setReviewError(err?.error || 'Could not download document.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = originalName || `document_${docId}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setReviewError('Network error downloading document.');
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
+
+  const handleReviewDecision = async (
+    nextStatus: 'active' | 'needs_info' | 'rejected' | 'suspended'
+  ) => {
+    if (!reviewDetail || !token) return;
+    setReviewError(null);
+    setReviewSuccess(null);
+    setIsSubmittingReview(true);
+    try {
+      // Save latest checklist & notes first if approving
+      if (nextStatus === 'active') {
+        const chkRes = await fetch(`/api/admin/supermarkets/${reviewDetail.id}/checklist`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ checklist: reviewChecklist, adminNotes: reviewAdminNotes }),
+        });
+        if (!chkRes.ok) {
+          const chkErr = await chkRes.json().catch(() => null);
+          setReviewError(chkErr?.error || 'Could not save checklist before approval.');
+          setIsSubmittingReview(false);
+          return;
+        }
+      }
+
+      const payload: Record<string, unknown> = { status: nextStatus, language };
+      if (nextStatus === 'active' && reviewOverrideReason.trim()) {
+        payload.overrideReason = reviewOverrideReason.trim();
+      }
+      if (nextStatus === 'needs_info') {
+        if (reviewStatusNote.trim().length < 3) {
+          setReviewError('Enter a clear message telling the applicant what additional information is needed.');
+          setIsSubmittingReview(false);
+          return;
+        }
+        payload.needsInfoMessage = reviewStatusNote.trim();
+      }
+      if (nextStatus === 'rejected') {
+        if (reviewStatusNote.trim().length < 3) {
+          setReviewError('Enter a rejection reason to send to the applicant.');
+          setIsSubmittingReview(false);
+          return;
+        }
+        payload.rejectionReason = reviewStatusNote.trim();
+      }
+
+      const res = await fetch(`/api/admin/supermarkets/${reviewDetail.id}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setReviewError(data.error || 'Could not update application status.');
+      } else {
+        setReviewDetail(data);
+        setReviewSuccess(`Application updated to "${nextStatus}".`);
+        loadAdminData();
+      }
+    } catch {
+      setReviewError('Network error updating supermarket status.');
+    } finally {
+      setIsSubmittingReview(false);
+    }
+  };
+
   // Supermarket toggle/set status (approve / reject / suspend)
   const handleToggleSupermarketStatus = async (
     sm: Supermarket,
     explicitStatus?: 'active' | 'suspended' | 'rejected'
   ) => {
     const nextStatus = explicitStatus || (sm.status === 'active' ? 'suspended' : 'active');
+    setSmActionError(null);
     try {
       const res = await fetch(`/api/admin/supermarkets/${sm.id}/status`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ status: nextStatus, language }),
       });
-      if (res.ok) loadAdminData();
-    } catch (e) {}
+      const data = await res.json().catch(() => null);
+      if (res.ok) {
+        loadAdminData();
+      } else if (res.status === 400 && (sm.status === 'pending' || sm.status === 'needs_info')) {
+        await openSupermarketReview(sm.id);
+      } else {
+        setSmActionError(data?.error || 'Could not update supermarket status.');
+      }
+    } catch {
+      setSmActionError('Network error updating supermarket status.');
+    }
   };
 
   // User toggle status (activate / suspend)
@@ -1049,8 +1275,11 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  const pendingSupermarketCount = supermarkets.filter((sm) => sm.status === 'pending').length;
+  const pendingSupermarketCount = supermarkets.filter((sm) => sm.status === 'pending' || sm.status === 'needs_info').length;
   const requestedOrdersCount = redemptionOrders.filter((o) => o.status === 'requested').length;
+  const filteredSupermarkets = supermarkets.filter((sm) =>
+    smStatusFilter === 'all' ? true : sm.status === smStatusFilter
+  );
 
   const filteredRedemptionOrders = redemptionOrders.filter((o) => {
     if (orderStatusFilter !== 'all' && o.status !== orderStatusFilter) return false;
@@ -1606,91 +1835,175 @@ export const AdminView: React.FC = () => {
       {/* 3. SUPERMARKETS TAB */}
       {activeTab === 'supermarkets' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Supermarket Chains ({supermarkets.length})
+                Supermarket Chains ({filteredSupermarkets.length})
               </h2>
               <p className="text-[11px] text-slate-500">
-                Only the System Administrator can approve newly registered shops or reset shop owner passwords.
+                Only the System Administrator can review verification details, approve applications, or reset shop owner passwords.
               </p>
             </div>
-            {pendingSupermarketCount > 0 && (
-              <span className="px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-xs font-bold">
-                {pendingSupermarketCount} Pending Approval
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'pending', label: 'Pending' },
+                  { id: 'needs_info', label: t.statusNeedsInfo },
+                  { id: 'active', label: 'Active' },
+                  { id: 'rejected', label: 'Rejected' },
+                  { id: 'suspended', label: 'Suspended' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setSmStatusFilter(f.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition motion-reduce:transition-none ${
+                    smStatusFilter === f.id
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
+
+          {smActionError && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+              <span>{smActionError}</span>
+              <button type="button" onClick={() => setSmActionError(null)} className="font-bold underline">
+                Dismiss
+              </button>
+            </div>
+          )}
 
           <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 overflow-x-auto shadow-xs">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 border-b border-slate-200 dark:border-slate-800 font-semibold">
                 <tr>
-                  <th className="p-3.5">Chain Name / Code</th>
-                  <th className="p-3.5">Corporate Email</th>
-                  <th className="p-3.5">Phone</th>
+                  <th className="p-3.5">Chain / Verification</th>
+                  <th className="p-3.5">Contact &amp; Confirmation</th>
+                  <th className="p-3.5">Flags &amp; Docs</th>
                   <th className="p-3.5">Status</th>
                   <th className="p-3.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {supermarkets.length === 0 && (
+                {filteredSupermarkets.length === 0 && (
                   <tr>
                     <td colSpan={5} className="p-6 text-center text-xs text-slate-400">
-                      No shops registered yet.
+                      No shops match this filter.
                     </td>
                   </tr>
                 )}
-                {supermarkets.map((sm) => (
-                  <tr key={sm.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                {filteredSupermarkets.map((sm) => (
+                  <tr key={sm.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
                     <td className="p-3.5">
                       <p className="font-bold text-slate-900 dark:text-white">{sm.name}</p>
                       <p className="text-[11px] text-slate-400 font-mono">{sm.code}</p>
+                      {(sm.registrationNumberMasked || sm.kraPinMasked) && (
+                        <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                          {sm.registrationNumberMasked ? `Reg ${sm.registrationNumberMasked}` : ''}
+                          {sm.registrationNumberMasked && sm.kraPinMasked ? ' · ' : ''}
+                          {sm.kraPinMasked ? `KRA ${sm.kraPinMasked}` : ''}
+                        </p>
+                      )}
                       {sm.city && (
                         <p className="text-[10px] text-slate-500 mt-0.5">
                           {sm.city}{sm.firstBranchName ? ` · 1st Branch: ${sm.firstBranchName}` : ''}
                         </p>
                       )}
                     </td>
-                    <td className="p-3.5 font-mono text-slate-600 dark:text-slate-300">
-                      {sm.contactEmail}
+                    <td className="p-3.5 font-mono text-slate-600 dark:text-slate-300 space-y-1">
+                      <p>{sm.contactEmail}</p>
+                      <p className="text-[11px] text-slate-500">{sm.contactPhone}</p>
+                      <div className="flex flex-wrap gap-1 pt-0.5 font-sans">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            sm.emailVerified
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          {sm.emailVerified ? t.emailConfirmedBadge : t.emailNotConfirmedBadge}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            sm.phoneVerificationStatus === 'verified'
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          {sm.phoneVerificationStatus === 'verified' ? t.phoneVerifiedBadge : t.phoneNotVerifiedBadge}
+                        </span>
+                      </div>
                     </td>
-                    <td className="p-3.5 font-mono text-slate-600 dark:text-slate-300">
-                      {sm.contactPhone}
+                    <td className="p-3.5 space-y-1">
+                      <div className="flex flex-wrap gap-1">
+                        {typeof sm.latitude === 'number' && typeof sm.longitude === 'number' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
+                            GPS {sm.latitude.toFixed(3)}, {sm.longitude.toFixed(3)}
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 text-[10px] font-semibold">
+                            {t.locationNotVerifiedLabel}
+                          </span>
+                        )}
+                        {sm.locationFlagOutsideKenya && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 text-[10px] font-bold">
+                            {t.flagOutsideKenya}
+                          </span>
+                        )}
+                        {sm.locationFlagDuplicate && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                            {t.flagDuplicateLocation}
+                          </span>
+                        )}
+                        {(sm.duplicateFlagCount ?? 0) > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                            {sm.duplicateFlagCount} duplicate alert(s)
+                          </span>
+                        )}
+                        {(sm.documentCount ?? 0) > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 text-[10px] font-semibold">
+                            {sm.documentCount} doc(s)
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="p-3.5">
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase whitespace-nowrap ${
                           sm.status === 'active'
                             ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
                             : sm.status === 'pending'
                             ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            : sm.status === 'needs_info'
+                            ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
                             : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
                         }`}
                       >
-                        {sm.status}
+                        {sm.status === 'needs_info' ? t.statusNeedsInfo : sm.status}
                       </span>
                     </td>
                     <td className="p-3.5 text-right whitespace-nowrap space-x-1.5">
-                      {sm.status === 'pending' ? (
-                        <>
-                          <button
-                            onClick={() => handleToggleSupermarketStatus(sm, 'active')}
-                            className="px-3 py-1 rounded-lg text-xs font-semibold border border-emerald-300 text-emerald-600 hover:bg-emerald-50 transition"
-                          >
-                            {t.approveSupermarket}
-                          </button>
-                          <button
-                            onClick={() => handleToggleSupermarketStatus(sm, 'rejected')}
-                            className="px-3 py-1 rounded-lg text-xs font-semibold border border-rose-300 text-rose-600 hover:bg-rose-50 transition"
-                          >
-                            Reject
-                          </button>
-                        </>
-                      ) : (
+                      <button
+                        type="button"
+                        disabled={isLoadingReview}
+                        onClick={() => openSupermarketReview(sm.id)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition inline-flex items-center gap-1"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>{t.reviewApplicationBtn}</span>
+                      </button>
+                      {(sm.status === 'active' || sm.status === 'suspended') && (
                         <button
+                          type="button"
                           onClick={() => handleToggleSupermarketStatus(sm)}
-                          className={`px-3 py-1 rounded-lg text-xs font-semibold border transition ${
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
                             sm.status === 'active'
                               ? 'border-rose-300 text-rose-600 hover:bg-rose-50'
                               : 'border-emerald-300 text-emerald-600 hover:bg-emerald-50'
@@ -1710,7 +2023,7 @@ export const AdminView: React.FC = () => {
                             roleLabel: 'Shop Owner',
                           })
                         }
-                        className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition inline-flex items-center gap-1"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition inline-flex items-center gap-1"
                       >
                         <KeyRound className="w-3 h-3 text-emerald-600" />
                         <span>Reset Pass</span>
@@ -3863,6 +4176,318 @@ export const AdminView: React.FC = () => {
                 </button>
               </div>
             </form>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Admin Supermarket Application Review */}
+      {reviewDetail && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4 animate-in fade-in motion-reduce:animate-none">
+          <div className="w-full max-w-3xl bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[92dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                    {reviewDetail.name} ({reviewDetail.code})
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
+                    {reviewDetail.status === 'needs_info' ? t.statusNeedsInfo : reviewDetail.status}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                  {reviewDetail.registeredBusinessName || reviewDetail.name} · Applied{' '}
+                  {new Date(reviewDetail.applicationDate || reviewDetail.createdAt).toLocaleString()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewDetail(null)}
+                aria-label="Close"
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0 space-y-5 text-xs">
+              {reviewError && (
+                <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{reviewError}</span>
+                </div>
+              )}
+              {reviewSuccess && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 flex items-start gap-2">
+                  <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{reviewSuccess}</span>
+                </div>
+              )}
+
+              {reviewDetail.sensitiveDataPurgedAt && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                  {t.sensitivePurgedNotice}
+                </div>
+              )}
+
+              {/* Duplicate & Location Warnings */}
+              {(reviewDetail.duplicateWarnings?.length > 0 ||
+                reviewDetail.locationFlagOutsideKenya ||
+                reviewDetail.locationFlagDuplicate) && (
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2">
+                  <div className="flex items-center gap-2 font-bold text-amber-900 dark:text-amber-200">
+                    <AlertOctagon className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>{t.duplicateWarningsTitle}</span>
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1 text-amber-900 dark:text-amber-200">
+                    {reviewDetail.locationFlagOutsideKenya && (
+                      <li className="font-bold text-rose-700 dark:text-rose-300">{t.flagOutsideKenya}</li>
+                    )}
+                    {reviewDetail.locationFlagDuplicate && (
+                      <li className="font-bold">{t.flagDuplicateLocation}</li>
+                    )}
+                    {(reviewDetail.duplicateWarnings || []).map((dw, idx) => (
+                      <li key={idx}>{dw.message}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Business & Authorised Person Details */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                  <h4 className="font-bold text-slate-900 dark:text-white uppercase tracking-wider text-[11px]">
+                    {t.applyStepBusiness}
+                  </h4>
+                  <dl className="space-y-1 text-slate-700 dark:text-slate-300">
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Registered name:</dt><dd className="font-semibold text-right">{reviewDetail.registeredBusinessName || '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Type:</dt><dd className="font-semibold text-right">{reviewDetail.businessType || '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">BRS Reg No:</dt><dd className="font-mono font-bold text-right">{reviewDetail.registrationNumber || '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">KRA PIN:</dt><dd className="font-mono font-bold text-right">{reviewDetail.kraPin || '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Permit No:</dt><dd className="font-mono font-bold text-right">{reviewDetail.permitNumber || '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Year / Branches:</dt><dd className="font-mono text-right">{reviewDetail.yearStarted || '—'} · {reviewDetail.branchCount || 1} branch(es)</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Head office:</dt><dd className="text-right">{reviewDetail.headOfficeAddress || '—'}</dd></div>
+                  </dl>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                  <h4 className="font-bold text-slate-900 dark:text-white uppercase tracking-wider text-[11px]">
+                    {t.applyStepOwner} &amp; Contact
+                  </h4>
+                  <dl className="space-y-1 text-slate-700 dark:text-slate-300">
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Name / Role:</dt><dd className="font-semibold text-right">{reviewDetail.ownerName || '—'} ({reviewDetail.applicantRole || 'owner'})</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Email:</dt><dd className="font-mono text-right">{reviewDetail.contactEmail}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">Phone:</dt><dd className="font-mono text-right">{reviewDetail.contactPhone}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-slate-500">ID / Passport (masked):</dt><dd className="font-mono font-bold text-right">{reviewDetail.nationalIdMasked || '—'}</dd></div>
+                  </dl>
+
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isSubmittingReview || Boolean(reviewDetail.emailVerified)}
+                      onClick={() => handleVerifyContact({ emailVerified: true })}
+                      className="min-h-10 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Mail className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>{reviewDetail.emailVerified ? t.emailConfirmedBadge : t.markEmailConfirmedBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmittingReview || reviewDetail.phoneVerificationStatus === 'verified'}
+                      onClick={() => handleVerifyContact({ phoneVerificationStatus: 'verified' })}
+                      className="min-h-10 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>
+                        {reviewDetail.phoneVerificationStatus === 'verified'
+                          ? t.phoneVerifiedBadge
+                          : t.markPhoneVerifiedBtn}
+                      </span>
+                    </button>
+                  </div>
+                  {!reviewDetail.emailConfirmationProviderConfigured && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      Email provider not configured — confirm email manually or via admin check above.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Branch Location Review */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+                    <MapPin className="w-4 h-4 text-emerald-600" />
+                    <span>{t.applyStepLocation}: {reviewDetail.firstBranchName || reviewDetail.name}</span>
+                  </div>
+                  {typeof reviewDetail.latitude === 'number' && typeof reviewDetail.longitude === 'number' && (
+                    <a
+                      href={buildOpenStreetMapUrl(reviewDetail.latitude, reviewDetail.longitude)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px]"
+                    >
+                      <span>{t.openInMapLink}</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+                <p className="text-slate-600 dark:text-slate-300">
+                  {reviewDetail.streetAddress ? `${reviewDetail.streetAddress}, ` : ''}{reviewDetail.city || '—'}
+                </p>
+                {typeof reviewDetail.latitude === 'number' && typeof reviewDetail.longitude === 'number' ? (
+                  <p className="font-mono text-slate-800 dark:text-slate-100">
+                    Coordinates: {reviewDetail.latitude}, {reviewDetail.longitude}
+                    {typeof reviewDetail.locationAccuracyM === 'number' ? ` · Accuracy: ±${reviewDetail.locationAccuracyM} m` : ''}
+                    {reviewDetail.locationSource ? ` · Source: ${reviewDetail.locationSource}` : ''}
+                  </p>
+                ) : (
+                  <p className="text-amber-700 dark:text-amber-300 font-semibold">{t.locationNotVerifiedLabel}</p>
+                )}
+              </div>
+
+              {/* Uploaded Documents */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                <h4 className="font-bold text-slate-900 dark:text-white">{t.uploadedDocsTitle}</h4>
+                {(reviewDetail.applicationDocuments || []).length === 0 ? (
+                  <p className="text-slate-500">No documents uploaded with this application.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {(reviewDetail.applicationDocuments || []).map((doc) => (
+                      <div
+                        key={doc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 dark:text-white truncate">{doc.originalName}</p>
+                          <p className="text-[10px] text-slate-500 font-mono">
+                            {doc.type} · {doc.mimeType} · {(doc.sizeBytes / 1024).toFixed(1)} KB
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={downloadingDocId === doc.id}
+                          onClick={() => handleDownloadApplicationDoc(doc.id, doc.originalName)}
+                          className="min-h-10 px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>{downloadingDocId === doc.id ? '...' : t.downloadDocBtn}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 6-Item Verification Checklist */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="font-bold text-slate-900 dark:text-white">{t.checklistSectionTitle}</h4>
+                  <button
+                    type="button"
+                    disabled={isSubmittingReview}
+                    onClick={handleSaveChecklist}
+                    className="min-h-10 px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-[11px] font-bold"
+                  >
+                    {t.saveChecklistBtn}
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(
+                    [
+                      ['businessRegistrationSeen', t.chkRegSeen],
+                      ['kraPinSeen', t.chkKraSeen],
+                      ['permitSeen', t.chkPermitSeen],
+                      ['phoneCalled', t.chkPhoneCalled],
+                      ['emailConfirmed', t.chkEmailConfirmed],
+                      ['locationChecked', t.chkLocationChecked],
+                    ] as Array<[keyof VerificationChecklist, string]>
+                  ).map(([key, label]) => (
+                    <label
+                      key={key}
+                      className="flex items-center gap-2.5 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={reviewChecklist[key]}
+                        onChange={() =>
+                          setReviewChecklist((prev) => ({ ...prev, [key]: !prev[key] }))
+                        }
+                        className="w-4 h-4 rounded text-emerald-600"
+                      />
+                      <span className="font-medium text-slate-800 dark:text-slate-200">{label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                    Admin review notes (internal)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={reviewAdminNotes}
+                    onChange={(e) => setReviewAdminNotes(e.target.value)}
+                    placeholder="Record verification call notes, certificate match checks..."
+                    className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              {/* Approval Override / Needs Info / Rejection Controls */}
+              <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-3">
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                    {t.overrideReasonLabel}
+                  </label>
+                  <input
+                    type="text"
+                    value={reviewOverrideReason}
+                    onChange={(e) => setReviewOverrideReason(e.target.value)}
+                    placeholder={t.overrideReasonPlaceholder}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                    {t.needsInfoMessageLabel} / {t.rejectReasonLabel}
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={reviewStatusNote}
+                    onChange={(e) => setReviewStatusNote(e.target.value)}
+                    placeholder="Message sent when requesting more info or rejecting..."
+                    className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isSubmittingReview}
+                    onClick={() => handleReviewDecision('active')}
+                    className="min-h-11 flex-1 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold"
+                  >
+                    {t.approveSupermarket}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmittingReview}
+                    onClick={() => handleReviewDecision('needs_info')}
+                    className="min-h-11 flex-1 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-bold"
+                  >
+                    {t.requestMoreInfoBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmittingReview}
+                    onClick={() => handleReviewDecision('rejected')}
+                    className="min-h-11 flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold"
+                  >
+                    {t.rejectApplicationBtn}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

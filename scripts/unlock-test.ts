@@ -717,7 +717,7 @@ async function runTests() {
       const approveRes = await api(`/api/admin/supermarkets/${smId}/status`, {
         method: 'PUT',
         token: adminToken,
-        body: JSON.stringify({ status: 'active' }),
+        body: JSON.stringify({ status: 'active', overrideReason: 'Automated test suite approval' }),
       });
       assert.equal(approveRes.status, 200);
 

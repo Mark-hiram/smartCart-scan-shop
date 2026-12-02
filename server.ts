@@ -95,6 +95,29 @@ import {
   extractVoiceTranscriptCandidates,
 } from './src/server/unlockAuth';
 import { computeBudgetSummary, doesProductMatchListItem } from './src/utils/shoppingHelpers';
+import {
+  ALLOWED_APPLICANT_ROLES,
+  ALLOWED_BUSINESS_TYPES,
+  normalizeKenyanPhone,
+  sanitizePlainText,
+  validateBusinessRegNumber,
+  validateGeoCoordinatesInput,
+  validateKraPin,
+  validateNationalIdOrPassport,
+  validatePermitNumber,
+} from './src/utils/supermarketValidation';
+import {
+  buildAdminSupermarketDetail,
+  createDefaultVerificationChecklist,
+  IncomingDocCandidate,
+  isChecklistComplete,
+  parseMultipartApplicationRequest,
+  protectNationalIdNumber,
+  resolveSafeApplicationDocPath,
+  sanitizeSupermarketAdminList,
+  sanitizeSupermarketPublic,
+  validateAndSaveApplicationDocuments,
+} from './src/server/supermarketVerification';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -118,6 +141,7 @@ const PORTAL_BY_ROLE: Record<string, string> = {
 
 const app = express();
 app.use('/api/ai', express.json({ limit: '32kb' }));
+app.use(['/api/supermarket/apply', '/api/supermarkets/apply'], express.json({ limit: '25mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -340,6 +364,30 @@ const feedbackRateLimiter = createUserOrIpRateLimiter(
 );
 // Admin backup downloads: max 10 per hour
 const adminBackupDownloadLimiter = createUserOrIpRateLimiter(10, 60 * 60 * 1000, 'admin_backup_dl');
+// Admin application document downloads: max 30 per 15 minutes
+const adminDocDownloadLimiter = createUserOrIpRateLimiter(
+  30,
+  15 * 60 * 1000,
+  'admin_doc_dl',
+  'Too many document download requests. Please wait a few minutes.'
+);
+
+const applyEmailRateBucket = new Map<string, { count: number; resetAt: number }>();
+function checkApplyEmailRateLimit(email: string): boolean {
+  const key = email.trim().toLowerCase();
+  if (!key) return true;
+  const now = Date.now();
+  const entry = applyEmailRateBucket.get(key);
+  if (!entry || entry.resetAt <= now) {
+    applyEmailRateBucket.set(key, { count: 1, resetAt: now + 60 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 5) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
 
 function safeCsvCell(raw: unknown): string {
   const str = String(raw ?? '');
@@ -1252,12 +1300,19 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
     return res.status(403).json({ error: 'This account has been suspended by an administrator.' });
   }
 
-  // Supermarket pending/rejected/suspended check for owner and staff
+  // Supermarket pending/needs_info/rejected/suspended check for owner and staff
   if (user!.supermarketId) {
     const sm = data.supermarkets.find((s) => s.id === user!.supermarketId);
     if (sm) {
       if (sm.status === 'pending') {
         return res.status(403).json({ error: 'Your application is awaiting approval by the platform administrator.' });
+      }
+      if (sm.status === 'needs_info') {
+        return res.status(403).json({
+          error: sm.needsInfoMessage
+            ? `Your application needs more information: ${sm.needsInfoMessage}`
+            : 'Your application needs more information. Please check your email or contact platform support.',
+        });
       }
       if (sm.status === 'rejected') {
         return res.status(403).json({ error: 'Your store application was not approved. Please contact platform support for details.' });
@@ -1307,7 +1362,8 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
   let supermarket = null;
   let branch = null;
   if (user!.supermarketId) {
-    supermarket = data.supermarkets.find((s) => s.id === user!.supermarketId) || null;
+    const rawSm = data.supermarkets.find((s) => s.id === user!.supermarketId);
+    supermarket = rawSm ? sanitizeSupermarketPublic(rawSm) : null;
   }
   if (user!.branchId) {
     branch = data.branches.find((b) => b.id === user!.branchId) || null;
@@ -1447,7 +1503,8 @@ app.get('/api/auth/me', (req, res) => {
     return res.status(401).json({ error: 'Not authenticated' });
   }
   const data = db.getRaw();
-  const supermarket = user.supermarketId ? data.supermarkets.find((s) => s.id === user.supermarketId) : null;
+  const rawSupermarket = user.supermarketId ? data.supermarkets.find((s) => s.id === user.supermarketId) : null;
+  const supermarket = rawSupermarket ? sanitizeSupermarketPublic(rawSupermarket) : null;
   const branch = user.branchId ? data.branches.find((b) => b.id === user.branchId) : null;
 
   const hasFingerprintUnlock =
@@ -1957,9 +2014,10 @@ function issueUnlockSessionPayload(
     expiresAt: Date.now() + duration,
   });
 
-  const supermarket = user.supermarketId
+  const rawSm = user.supermarketId
     ? data.supermarkets.find((s) => s.id === user.supermarketId) || null
     : null;
+  const supermarket = rawSm ? sanitizeSupermarketPublic(rawSm) : null;
   const branch = user.branchId
     ? data.branches.find((b) => b.id === user.branchId) || null
     : null;
@@ -2578,13 +2636,72 @@ app.delete('/api/auth/unlock/methods/:method', requireAuth, sensitiveOpsRateLimi
 // 2. SUPERMARKET & BRANCH APIS
 // ==========================================
 
+function parseStrictCoordinateNumber(val: unknown, isMultipartStringMode: boolean): unknown {
+  if (typeof val === 'number') return val;
+  if (isMultipartStringMode && typeof val === 'string' && val.trim() !== '') {
+    if (!/^-?\d+(\.\d+)?$/.test(val.trim())) {
+      return val; // non-numeric string stays string so validator rejects it
+    }
+    return Number(val.trim());
+  }
+  return val;
+}
+
 // Supermarket owner application endpoint
 app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRateLimiter, async (req, res) => {
+  const isMultipart = String(req.headers['content-type'] || '').toLowerCase().includes('multipart/form-data');
+  let body: Record<string, unknown> = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  let docCandidates: IncomingDocCandidate[] = [];
+
+  if (isMultipart) {
+    try {
+      const parsed = await parseMultipartApplicationRequest(req);
+      body = parsed.fields;
+      docCandidates = parsed.files;
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Invalid multipart application upload.' });
+    }
+  } else if (Array.isArray(body.documents)) {
+    for (const item of body.documents as any[]) {
+      if (!item || typeof item !== 'object') {
+        return res.status(400).json({ error: 'Invalid uploaded document entry.' });
+      }
+      const b64 = typeof item.dataBase64 === 'string' ? item.dataBase64.replace(/^data:[^;]+;base64,/, '') : '';
+      if (!b64) {
+        return res.status(400).json({ error: 'Uploaded document file data is empty.' });
+      }
+      docCandidates.push({
+        type: item.type,
+        originalName: typeof item.fileName === 'string' ? item.fileName : `${String(item.type || 'doc')}.bin`,
+        declaredMime: typeof item.mimeType === 'string' ? item.mimeType : undefined,
+        buffer: Buffer.from(b64, 'base64'),
+      });
+    }
+  }
+
+  // Honeypot anti-bot check (invisible field must remain empty)
+  const honeypotVal = body.website ?? body.companyFax ?? body.hp_field;
+  if (typeof honeypotVal === 'string' && honeypotVal.trim().length > 0) {
+    return res.status(400).json({ error: 'Application submission could not be processed.' });
+  }
+
   const {
     chainName,
+    tradingName,
+    registeredBusinessName,
+    businessType,
+    registrationNumber,
+    kraPin,
+    permitNumber,
+    yearStarted,
+    branchCount,
+    headOfficeAddress,
     contactEmail,
     contactPhone,
+    applicantRole,
+    nationalIdNumber,
     city,
+    streetAddress,
     firstBranchName,
     initialProductCount,
     notes,
@@ -2594,10 +2711,22 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     acceptedTerms,
     acceptedPrivacy,
     acceptLegal,
-  } = req.body || {};
-  const emailLang: EmailLanguage = language === 'sw' ? 'sw' : 'en';
+    declarationAccepted,
+    verificationVersion,
+    latitude,
+    longitude,
+    accuracy,
+    locationAccuracyM,
+    locationSource,
+    locationCapturedAt,
+  } = body;
 
-  if (!chainName || !contactEmail || !contactPhone || !password) {
+  const emailLang: EmailLanguage = language === 'sw' ? 'sw' : 'en';
+  const effectiveChainName = sanitizePlainText(chainName ?? tradingName, 120);
+  const rawEmail = typeof contactEmail === 'string' ? contactEmail : '';
+  const rawPhone = typeof contactPhone === 'string' ? contactPhone : '';
+
+  if (!effectiveChainName || !rawEmail || !rawPhone || !password) {
     return res.status(400).json({ error: 'Chain name, contact email, contact phone, and password are required.' });
   }
 
@@ -2612,37 +2741,206 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
   }
 
-  const cleanEmail = normalizeAndValidateEmail(contactEmail);
+  const cleanEmail = normalizeAndValidateEmail(rawEmail);
   if (!cleanEmail) {
     return res.status(400).json({ error: 'Please enter a valid contact email address.' });
   }
 
-  const cleanPhone = String(contactPhone).replace(/[\s\-()]/g, '');
-  const data = db.getRaw();
-
-  if (data.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
-    return res.status(400).json({ error: 'This email is already in use by another user account.' });
+  if (!checkApplyEmailRateLimit(cleanEmail)) {
+    return res.status(429).json({
+      error: 'Too many applications submitted for this email address. Please wait before trying again.',
+    });
   }
 
-  if (data.users.some((u) => u.phone.replace(/[\s\-()]/g, '') === cleanPhone)) {
-    return res.status(400).json({ error: 'This phone number is already registered.' });
+  const phoneCheck = normalizeKenyanPhone(rawPhone);
+  if (!phoneCheck.valid || !phoneCheck.normalized) {
+    return res.status(400).json({ error: 'Please enter a valid Kenyan contact phone number (+2547XXXXXXXX or 07XXXXXXXX).' });
+  }
+  const cleanPhone = phoneCheck.normalized;
+
+  const isV2 = verificationVersion === 2 || verificationVersion === '2';
+  const currentYear = new Date().getFullYear();
+
+  const cleanRegisteredBusinessName = sanitizePlainText(registeredBusinessName, 140);
+  if (isV2 && cleanRegisteredBusinessName.length < 2) {
+    return res.status(400).json({ error: 'Registered business name is required.' });
+  }
+
+  let validBusinessType: any = undefined;
+  if (isV2 || (businessType !== undefined && String(businessType).trim() !== '')) {
+    if (typeof businessType !== 'string' || !(ALLOWED_BUSINESS_TYPES as readonly string[]).includes(businessType)) {
+      return res.status(400).json({ error: 'Please select a valid business type.' });
+    }
+    validBusinessType = businessType;
+  }
+
+  let validRegNumber: string | undefined = undefined;
+  if (isV2 || (registrationNumber !== undefined && String(registrationNumber).trim() !== '')) {
+    const regCheck = validateBusinessRegNumber(registrationNumber);
+    if (!regCheck.valid || !regCheck.normalized) {
+      return res.status(400).json({ error: 'Please enter a valid Business Registration Service (BRS) number.' });
+    }
+    validRegNumber = regCheck.normalized;
+  }
+
+  let validKraPin: string | undefined = undefined;
+  if (isV2 || (kraPin !== undefined && String(kraPin).trim() !== '')) {
+    const kraCheck = validateKraPin(kraPin);
+    if (!kraCheck.valid || !kraCheck.normalized) {
+      return res.status(400).json({ error: 'KRA PIN must be 11 characters starting with A or P (e.g. P051234567X).' });
+    }
+    validKraPin = kraCheck.normalized;
+  }
+
+  let validPermitNumber: string | undefined = undefined;
+  if (isV2 || (permitNumber !== undefined && String(permitNumber).trim() !== '')) {
+    const permitCheck = validatePermitNumber(permitNumber);
+    if (!permitCheck.valid || !permitCheck.normalized) {
+      return res.status(400).json({ error: 'Please enter a valid County Single Business Permit number.' });
+    }
+    validPermitNumber = permitCheck.normalized;
+  }
+
+  let validYearStarted: number | undefined = undefined;
+  if (isV2 || (yearStarted !== undefined && String(yearStarted).trim() !== '')) {
+    const yr = typeof yearStarted === 'number' ? yearStarted : Number(yearStarted);
+    if (!Number.isInteger(yr) || yr < 1900 || yr > currentYear) {
+      return res.status(400).json({ error: `Year started must be a valid year between 1900 and ${currentYear}.` });
+    }
+    validYearStarted = yr;
+  }
+
+  let validBranchCount: number | undefined = undefined;
+  if (isV2 || (branchCount !== undefined && String(branchCount).trim() !== '')) {
+    const bc = typeof branchCount === 'number' ? branchCount : Number(branchCount);
+    if (!Number.isInteger(bc) || bc < 1 || bc > 5000) {
+      return res.status(400).json({ error: 'Number of branches must be a whole number of at least 1.' });
+    }
+    validBranchCount = bc;
+  }
+
+  const cleanHeadOfficeAddress = sanitizePlainText(headOfficeAddress, 240);
+  if (isV2 && cleanHeadOfficeAddress.length < 3) {
+    return res.status(400).json({ error: 'Head office physical address is required.' });
+  }
+
+  const cleanOwnerName = sanitizePlainText(ownerName, 120);
+  if (isV2 && cleanOwnerName.length < 2) {
+    return res.status(400).json({ error: 'Full name of the owner or authorised person is required.' });
+  }
+
+  let validApplicantRole: any = undefined;
+  if (isV2 || (applicantRole !== undefined && String(applicantRole).trim() !== '')) {
+    if (typeof applicantRole !== 'string' || !(ALLOWED_APPLICANT_ROLES as readonly string[]).includes(applicantRole)) {
+      return res.status(400).json({ error: 'Applicant role must be owner, director, or manager.' });
+    }
+    validApplicantRole = applicantRole;
+  }
+
+  let protectedId: ReturnType<typeof protectNationalIdNumber> | null = null;
+  if (isV2 || (nationalIdNumber !== undefined && String(nationalIdNumber).trim() !== '')) {
+    const idCheck = validateNationalIdOrPassport(nationalIdNumber);
+    if (!idCheck.valid || !idCheck.normalized) {
+      return res.status(400).json({ error: 'Please enter a valid National ID (6–10 digits) or Passport number.' });
+    }
+    protectedId = protectNationalIdNumber(idCheck.normalized);
+  }
+
+  const declOk = declarationAccepted === true || declarationAccepted === 'true';
+  if (isV2 && !declOk) {
+    return res.status(400).json({
+      error: 'Please confirm that the details are true and you are authorised to register this business.',
+    });
+  }
+
+  // Optional branch geolocation validation (reject out-of-range or non-numeric values)
+  const hasAnyLat = latitude !== undefined && latitude !== null && latitude !== '';
+  const hasAnyLng = longitude !== undefined && longitude !== null && longitude !== '';
+  let validatedGeo: {
+    latitude: number;
+    longitude: number;
+    accuracy: number | null;
+    source: 'device' | 'manual';
+    timestamp: string;
+  } | null = null;
+
+  if (hasAnyLat || hasAnyLng) {
+    if (!hasAnyLat || !hasAnyLng) {
+      return res.status(400).json({ error: 'Both latitude and longitude are required when providing coordinates.' });
+    }
+    const geoRes = validateGeoCoordinatesInput({
+      latitude: parseStrictCoordinateNumber(latitude, isMultipart),
+      longitude: parseStrictCoordinateNumber(longitude, isMultipart),
+      accuracy: parseStrictCoordinateNumber(locationAccuracyM ?? accuracy, isMultipart),
+      source: locationSource,
+      timestamp: locationCapturedAt,
+    });
+    if (!geoRes.valid) {
+      return res.status(400).json({ error: (geoRes as { valid: false; error: string }).error });
+    }
+    validatedGeo = {
+      latitude: geoRes.latitude,
+      longitude: geoRes.longitude,
+      accuracy: geoRes.accuracy,
+      source: geoRes.source,
+      timestamp: geoRes.timestamp,
+    };
+  }
+
+  const data = db.getRaw();
+
+  // Identical generic error so email/phone existence cannot be enumerated
+  const emailExists = data.users.some((u) => u.email.toLowerCase() === cleanEmail);
+  const phoneExists = data.users.some((u) => {
+    const p = normalizeKenyanPhone(u.phone);
+    return (p.normalized || u.phone.replace(/[\s\-()]/g, '')) === cleanPhone;
+  });
+  if (emailExists || phoneExists) {
+    return res.status(400).json({
+      error: 'An application or account with the supplied contact details cannot be processed. Please check your details or sign in.',
+    });
+  }
+
+  // Validate and save optional supporting documents (magic bytes + 5MB + private dir)
+  const docsResult = validateAndSaveApplicationDocuments(docCandidates);
+  if (!docsResult.valid) {
+    return res.status(400).json({ error: (docsResult as { valid: false; error: string }).error });
   }
 
   const smId = `sm_${Date.now()}`;
   const ownerId = `usr_owner_${Date.now()}`;
   const now = new Date().toISOString();
-  const cleanCode = chainName.replace(/[^a-zA-Z0-9]/g, '').substring(0, 6).toUpperCase() || 'CHAIN';
+  const cleanCode = effectiveChainName.replace(/[^a-zA-Z0-9]/g, '').substring(0, 6).toUpperCase() || 'CHAIN';
+  const cleanCity = sanitizePlainText(city, 100);
+  const cleanStreet = sanitizePlainText(streetAddress, 180);
+  const cleanFirstBranch = sanitizePlainText(firstBranchName, 120);
+  const cleanNotes = sanitizePlainText(notes, 400);
+
+  const emailProviderConfigured = Boolean(
+    process.env.EMAIL_PROVIDER?.trim() &&
+      process.env.EMAIL_API_KEY?.trim() &&
+      process.env.EMAIL_FROM?.trim()
+  );
+  const rawConfirmToken = crypto.randomBytes(24).toString('hex');
+  const confirmTokenHash = crypto.createHash('sha256').update(rawConfirmToken).digest('hex');
 
   const newSupermarket: Supermarket = {
     id: smId,
-    name: chainName.trim(),
+    name: effectiveChainName,
     code: cleanCode,
     contactEmail: cleanEmail,
-    contactPhone: contactPhone.trim(),
+    contactPhone: cleanPhone,
     status: 'pending',
-    city: city?.trim() || '',
-    notes: notes?.trim() || '',
-    firstBranchName: firstBranchName?.trim() || '',
+    city: cleanCity,
+    streetAddress: cleanStreet || undefined,
+    latitude: validatedGeo ? validatedGeo.latitude : null,
+    longitude: validatedGeo ? validatedGeo.longitude : null,
+    locationAccuracyM: validatedGeo ? validatedGeo.accuracy : null,
+    locationSource: validatedGeo ? validatedGeo.source : null,
+    locationCapturedAt: validatedGeo ? validatedGeo.timestamp : null,
+    locationVerified: Boolean(validatedGeo),
+    notes: cleanNotes,
+    firstBranchName: cleanFirstBranch,
     initialProductCount: Number(initialProductCount) || 0,
     applicationDate: now,
     currency: 'KES',
@@ -2650,14 +2948,38 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
     acceptedTermsVersion: LEGAL_DOCUMENTS_VERSION,
     acceptedPrivacyAt: now,
     acceptedPrivacyVersion: LEGAL_DOCUMENTS_VERSION,
+    registeredBusinessName: cleanRegisteredBusinessName || undefined,
+    businessType: validBusinessType,
+    registrationNumber: validRegNumber,
+    kraPin: validKraPin,
+    permitNumber: validPermitNumber,
+    yearStarted: validYearStarted,
+    branchCount: validBranchCount,
+    headOfficeAddress: cleanHeadOfficeAddress || undefined,
+    ownerName: cleanOwnerName || undefined,
+    applicantRole: validApplicantRole,
+    nationalIdLast4: protectedId?.nationalIdLast4 ?? null,
+    nationalIdMasked: protectedId?.nationalIdMasked ?? null,
+    nationalIdHash: protectedId?.nationalIdHash ?? null,
+    nationalIdEncrypted: protectedId?.nationalIdEncrypted ?? null,
+    applicationDocuments: docsResult.storedDocs,
+    emailVerified: false,
+    emailConfirmationProviderConfigured: emailProviderConfigured,
+    emailConfirmTokenHash: confirmTokenHash,
+    emailConfirmTokenExpiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
+    emailConfirmedAt: null,
+    phoneVerificationStatus: 'not_verified',
+    phoneVerifiedAt: null,
+    declarationAcceptedAt: declOk ? now : null,
+    verificationChecklist: createDefaultVerificationChecklist(),
     createdAt: now,
   };
 
   const newOwner: User = {
     id: ownerId,
-    name: ownerName?.trim() || `${chainName.trim()} Owner`,
+    name: cleanOwnerName || `${effectiveChainName} Owner`,
     email: cleanEmail,
-    phone: contactPhone.trim(),
+    phone: cleanPhone,
     role: 'owner',
     supermarketId: smId,
     status: 'active',
@@ -2675,18 +2997,24 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
   data.users.push(newOwner);
   data.passwords[ownerId] = { hash, salt };
 
-  if (firstBranchName && firstBranchName.trim()) {
+  if (cleanFirstBranch) {
     const branchId = `br_${Date.now()}`;
+    const branchAddress = [cleanStreet, cleanCity].filter(Boolean).join(', ') || 'Main Branch';
     const branch: Branch = {
       id: branchId,
       supermarketId: smId,
-      name: firstBranchName.trim(),
+      name: cleanFirstBranch,
       code: `${cleanCode}-01`,
-      address: city?.trim() || 'Main Branch',
-      city: city?.trim() || 'Nairobi',
-      latitude: -1.286389,
-      longitude: 36.817223,
-      phone: contactPhone.trim(),
+      address: branchAddress,
+      streetAddress: cleanStreet || undefined,
+      city: cleanCity || 'Nairobi',
+      latitude: validatedGeo ? validatedGeo.latitude : null,
+      longitude: validatedGeo ? validatedGeo.longitude : null,
+      locationAccuracyM: validatedGeo ? validatedGeo.accuracy : null,
+      locationSource: validatedGeo ? validatedGeo.source : null,
+      locationCapturedAt: validatedGeo ? validatedGeo.timestamp : null,
+      locationVerified: Boolean(validatedGeo),
+      phone: cleanPhone,
       isActive: false,
     };
     data.branches.push(branch);
@@ -2702,10 +3030,12 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
   );
   db.save();
 
+  const confirmUrl = `${getAppBaseUrl(req)}/api/supermarket/confirm-email?token=${rawConfirmToken}`;
   const receivedNotice = buildSupermarketApplicationEmail({
     lang: emailLang,
     ownerName: newOwner.name,
     chainName: newSupermarket.name,
+    confirmUrl,
   });
   await sendEmail({
     to: newSupermarket.contactEmail,
@@ -2715,15 +3045,57 @@ app.post(['/api/supermarket/apply', '/api/supermarkets/apply'], sensitiveOpsRate
   res.json({
     success: true,
     message: 'Application submitted. The Smart Cart team will review your application. Once approved, you will be able to sign in.',
-    supermarket: newSupermarket,
+    supermarket: sanitizeSupermarketPublic(newSupermarket),
   });
+});
+
+// Single-use email confirmation link for store applicants (never echoes secret tokens)
+app.get('/api/supermarket/confirm-email', (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  if (!token || !/^[a-f0-9]{32,128}$/i.test(token)) {
+    return res.status(400).send('Invalid or expired confirmation link.');
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.emailConfirmTokenHash === tokenHash);
+  if (!sm) {
+    return res.status(400).send('Invalid or already-used confirmation link.');
+  }
+  if (sm.emailConfirmTokenExpiresAt && Date.parse(sm.emailConfirmTokenExpiresAt) < Date.now()) {
+    sm.emailConfirmTokenHash = null;
+    sm.emailConfirmTokenExpiresAt = null;
+    db.save();
+    return res.status(400).send('This confirmation link has expired. The Smart Cart admin can confirm manually.');
+  }
+
+  const nowIso = new Date().toISOString();
+  sm.emailVerified = true;
+  sm.emailConfirmedAt = nowIso;
+  sm.emailConfirmTokenHash = null;
+  sm.emailConfirmTokenExpiresAt = null;
+  if (!sm.verificationChecklist) {
+    sm.verificationChecklist = createDefaultVerificationChecklist();
+  }
+  sm.verificationChecklist.emailConfirmed = true;
+  db.save();
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.status(200).send(
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Email Confirmed — Smart Cart</title></head><body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:32px;text-align:center;"><div style="max-width:460px;margin:40px auto;background:#fff;border:1px solid #e2e8f0;border-radius:20px;padding:28px;"><h1 style="color:#047857;font-size:22px;margin:0 0 12px;">Official Email Confirmed</h1><p style="font-size:14px;color:#475569;margin:0;">Your official store email address has been verified. The Smart Cart administrator will complete your chain review shortly.</p></div></body></html>`
+  );
 });
 
 app.get('/api/supermarkets', (req, res) => {
   const user = getAuthUser(req);
   const data = db.getRaw();
-  const list = user?.role === 'admin' ? data.supermarkets : data.supermarkets.filter((s) => s.status === 'active');
-  res.json(list);
+  if (user?.role === 'admin') {
+    return res.json(data.supermarkets.map((s) => sanitizeSupermarketAdminList(s, data)));
+  }
+  const activeList = data.supermarkets
+    .filter((s) => s.status === 'active')
+    .map((s) => sanitizeSupermarketPublic(s));
+  res.json(activeList);
 });
 
 app.get('/api/branches', (req, res) => {
@@ -2747,9 +3119,12 @@ app.get('/api/branches', (req, res) => {
     if (!isNaN(userLat) && !isNaN(userLng)) {
       branches = branches.map((b) => ({
         ...b,
-        distanceKm: calculateDistanceKm(userLat, userLng, b.latitude, b.longitude),
+        distanceKm:
+          typeof b.latitude === 'number' && typeof b.longitude === 'number'
+            ? calculateDistanceKm(userLat, userLng, b.latitude, b.longitude)
+            : undefined,
       }));
-      branches.sort((a, b) => (a.distanceKm ?? 9999) - (b.distanceKm ?? 9999));
+      branches.sort((a, b) => (a.distanceKm ?? 999999) - (b.distanceKm ?? 999999));
     }
   }
 
@@ -5170,7 +5545,7 @@ app.get('/api/owner/overview', requireAuth, requireRole(['owner', 'admin']), (re
   });
 
   res.json({
-    supermarket,
+    supermarket: sanitizeSupermarketPublic(supermarket),
     branches,
     staff,
     productsCount: products.length,
@@ -5182,7 +5557,21 @@ app.get('/api/owner/overview', requireAuth, requireRole(['owner', 'admin']), (re
 
 app.post('/api/owner/branches', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
   const user = (req as any).user as User;
-  const { supermarketId, name, code, address, city, latitude, longitude, phone } = req.body;
+  const {
+    supermarketId,
+    name,
+    code,
+    address,
+    streetAddress,
+    city,
+    latitude,
+    longitude,
+    accuracy,
+    locationAccuracyM,
+    locationSource,
+    locationCapturedAt,
+    phone,
+  } = req.body || {};
   if (user.role === 'owner' && supermarketId && supermarketId !== user.supermarketId) {
     return res.status(403).json({ error: 'Forbidden: Cannot create branches for another supermarket.' });
   }
@@ -5193,17 +5582,59 @@ app.post('/api/owner/branches', requireAuth, requireRole(['owner', 'admin']), (r
 
   if (!name || !code) return res.status(400).json({ error: 'Name and branch code are required' });
 
+  const hasLat = latitude !== undefined && latitude !== null && latitude !== '';
+  const hasLng = longitude !== undefined && longitude !== null && longitude !== '';
+  let validGeo: {
+    latitude: number;
+    longitude: number;
+    accuracy: number | null;
+    source: 'device' | 'manual';
+    timestamp: string;
+  } | null = null;
+
+  if (hasLat || hasLng) {
+    if (!hasLat || !hasLng) {
+      return res.status(400).json({ error: 'Both latitude and longitude are required when providing coordinates.' });
+    }
+    const geoRes = validateGeoCoordinatesInput({
+      latitude,
+      longitude,
+      accuracy: locationAccuracyM ?? accuracy,
+      source: locationSource,
+      timestamp: locationCapturedAt,
+    });
+    if (!geoRes.valid) {
+      return res.status(400).json({ error: (geoRes as { valid: false; error: string }).error });
+    }
+    validGeo = {
+      latitude: geoRes.latitude,
+      longitude: geoRes.longitude,
+      accuracy: geoRes.accuracy,
+      source: geoRes.source,
+      timestamp: geoRes.timestamp,
+    };
+  }
+
+  const cleanStreet = sanitizePlainText(streetAddress, 180);
+  const cleanCity = sanitizePlainText(city, 100) || 'Nairobi';
+  const cleanAddress = sanitizePlainText(address, 180) || [cleanStreet, cleanCity].filter(Boolean).join(', ') || 'Commercial District';
+
   const data = db.getRaw();
   const newBranch: Branch = {
     id: `br_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
     supermarketId: targetSmId,
-    name: name.trim(),
-    code: code.trim().toUpperCase(),
-    address: address?.trim() || 'Commercial District',
-    city: city?.trim() || 'Nairobi',
-    latitude: parseFloat(latitude) || -1.2833,
-    longitude: parseFloat(longitude) || 36.8219,
-    phone: phone?.trim() || '+254700000000',
+    name: sanitizePlainText(name, 120),
+    code: sanitizePlainText(code, 20).toUpperCase(),
+    address: cleanAddress,
+    streetAddress: cleanStreet || undefined,
+    city: cleanCity,
+    latitude: validGeo ? validGeo.latitude : null,
+    longitude: validGeo ? validGeo.longitude : null,
+    locationAccuracyM: validGeo ? validGeo.accuracy : null,
+    locationSource: validGeo ? validGeo.source : null,
+    locationCapturedAt: validGeo ? validGeo.timestamp : null,
+    locationVerified: Boolean(validGeo),
+    phone: sanitizePlainText(phone, 30) || '+254700000000',
     isActive: true,
   };
 
@@ -5228,6 +5659,99 @@ app.post('/api/owner/branches', requireAuth, requireRole(['owner', 'admin']), (r
   db.save();
 
   res.json(newBranch);
+});
+
+// Owner can update or clear a branch's location within their own supermarket chain (staff cannot edit)
+app.put(['/api/owner/branches/:branchId', '/api/owner/branches/:branchId/location'], requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const branch = data.branches.find((b) => b.id === req.params.branchId);
+  if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+  if (!canAccessSupermarket(user, branch.supermarketId)) {
+    return res.status(403).json({ error: 'Forbidden: Cannot edit branches for another supermarket.' });
+  }
+
+  const {
+    name,
+    address,
+    streetAddress,
+    city,
+    phone,
+    clearLocation,
+    latitude,
+    longitude,
+    accuracy,
+    locationAccuracyM,
+    locationSource,
+    locationCapturedAt,
+  } = req.body || {};
+
+  if (clearLocation === true) {
+    branch.latitude = null;
+    branch.longitude = null;
+    branch.locationAccuracyM = null;
+    branch.locationSource = null;
+    branch.locationCapturedAt = null;
+    branch.locationVerified = false;
+  } else {
+    const hasLat = latitude !== undefined && latitude !== null && latitude !== '';
+    const hasLng = longitude !== undefined && longitude !== null && longitude !== '';
+    if (hasLat || hasLng) {
+      if (!hasLat || !hasLng) {
+        return res.status(400).json({ error: 'Both latitude and longitude are required when updating location.' });
+      }
+      const geoRes = validateGeoCoordinatesInput({
+        latitude,
+        longitude,
+        accuracy: locationAccuracyM ?? accuracy,
+        source: locationSource,
+        timestamp: locationCapturedAt,
+      });
+      if (!geoRes.valid) {
+        return res.status(400).json({ error: (geoRes as { valid: false; error: string }).error });
+      }
+      branch.latitude = geoRes.latitude;
+      branch.longitude = geoRes.longitude;
+      branch.locationAccuracyM = geoRes.accuracy;
+      branch.locationSource = geoRes.source;
+      branch.locationCapturedAt = geoRes.timestamp;
+      branch.locationVerified = true;
+    }
+  }
+
+  if (typeof name === 'string' && name.trim()) {
+    branch.name = sanitizePlainText(name, 120);
+  }
+  if (typeof city === 'string' && city.trim()) {
+    branch.city = sanitizePlainText(city, 100);
+  }
+  if (typeof streetAddress === 'string') {
+    branch.streetAddress = sanitizePlainText(streetAddress, 180) || undefined;
+  }
+  if (typeof address === 'string' && address.trim()) {
+    branch.address = sanitizePlainText(address, 180);
+  } else if (branch.streetAddress || branch.city) {
+    branch.address = [branch.streetAddress, branch.city].filter(Boolean).join(', ') || branch.address;
+  }
+  if (typeof phone === 'string' && phone.trim()) {
+    branch.phone = sanitizePlainText(phone, 30);
+  }
+
+  logAudit(
+    user,
+    'BRANCH_LOCATION_UPDATED',
+    'branch',
+    branch.id,
+    branch.locationVerified
+      ? `Updated location for branch ${branch.name} (${branch.latitude}, ${branch.longitude}, source=${branch.locationSource})`
+      : `Cleared GPS location for branch ${branch.name}`,
+    branch.supermarketId,
+    branch.id
+  );
+  db.save();
+
+  res.json(branch);
 });
 
 // Create Staff Member with Preset or Custom Permissions
@@ -7131,37 +7655,192 @@ app.get('/api/admin/analytics/csv', adminAnalyticsRateLimiter, requireAuth, requ
   return res.send(csv);
 });
 
+// Admin-only detailed application inspection (includes verification details, location flags, duplicate warnings, and masked ID)
+app.get('/api/admin/supermarkets/:id', requireAuth, requireRole(['admin']), (req, res) => {
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === req.params.id);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+  return res.json(buildAdminSupermarketDetail(sm, data));
+});
+
+// Admin-only verification checklist & notes update
+app.put('/api/admin/supermarkets/:id/checklist', requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === req.params.id);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  const { checklist, adminNotes } = req.body || {};
+  if (checklist && typeof checklist === 'object') {
+    const current = sm.verificationChecklist || createDefaultVerificationChecklist();
+    sm.verificationChecklist = {
+      businessRegistrationSeen: Boolean(checklist.businessRegistrationSeen ?? current.businessRegistrationSeen),
+      kraPinSeen: Boolean(checklist.kraPinSeen ?? current.kraPinSeen),
+      permitSeen: Boolean(checklist.permitSeen ?? current.permitSeen),
+      phoneCalled: Boolean(checklist.phoneCalled ?? current.phoneCalled),
+      emailConfirmed: Boolean(checklist.emailConfirmed ?? current.emailConfirmed),
+      locationChecked: Boolean(checklist.locationChecked ?? current.locationChecked),
+    };
+  }
+  if (typeof adminNotes === 'string') {
+    sm.adminNotes = sanitizePlainText(adminNotes, 1000) || null;
+  }
+
+  logAudit(
+    adminUser,
+    'SUPERMARKET_CHECKLIST_UPDATED',
+    'supermarket',
+    sm.id,
+    `Updated verification checklist for ${sm.name} (complete=${isChecklistComplete(sm.verificationChecklist)})`,
+    sm.id
+  );
+  db.save();
+  return res.json(buildAdminSupermarketDetail(sm, data));
+});
+
+// Admin-only manual confirmation for email / phone verification
+app.put('/api/admin/supermarkets/:id/verify-contact', requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === req.params.id);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  const { emailVerified, phoneVerificationStatus } = req.body || {};
+  const nowIso = new Date().toISOString();
+  if (!sm.verificationChecklist) {
+    sm.verificationChecklist = createDefaultVerificationChecklist();
+  }
+
+  if (typeof emailVerified === 'boolean') {
+    sm.emailVerified = emailVerified;
+    sm.emailConfirmedAt = emailVerified ? nowIso : null;
+    sm.verificationChecklist.emailConfirmed = emailVerified;
+  }
+  if (phoneVerificationStatus === 'verified' || phoneVerificationStatus === 'not_verified') {
+    sm.phoneVerificationStatus = phoneVerificationStatus;
+    sm.phoneVerifiedAt = phoneVerificationStatus === 'verified' ? nowIso : null;
+    if (phoneVerificationStatus === 'verified') {
+      sm.verificationChecklist.phoneCalled = true;
+    }
+  }
+
+  logAudit(
+    adminUser,
+    'SUPERMARKET_CONTACT_VERIFIED',
+    'supermarket',
+    sm.id,
+    `Contact verification updated for ${sm.name} (emailVerified=${Boolean(sm.emailVerified)}, phone=${sm.phoneVerificationStatus || 'not_verified'})`,
+    sm.id
+  );
+  db.save();
+  return res.json(buildAdminSupermarketDetail(sm, data));
+});
+
+// Admin-only private document download (rate-limited + audit-logged, never publicly served)
+app.get('/api/admin/supermarkets/:id/documents/:docId', adminDocDownloadLimiter, requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === req.params.id);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  const doc = (sm.applicationDocuments || []).find((d) => d.id === req.params.docId);
+  if (!doc || !doc.storedFilename) {
+    return res.status(404).json({ error: 'Document not found' });
+  }
+
+  const safePath = resolveSafeApplicationDocPath(doc.storedFilename);
+  if (!safePath || !fs.existsSync(safePath)) {
+    return res.status(404).json({ error: 'Document file is no longer available on disk.' });
+  }
+
+  logAudit(
+    adminUser,
+    'APPLICATION_DOCUMENT_DOWNLOADED',
+    'supermarket',
+    sm.id,
+    `Admin ${adminUser.name} downloaded document ${doc.type} (${doc.originalName}) for ${sm.name}`,
+    sm.id
+  );
+  db.save();
+
+  res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${doc.originalName.replace(/["\r\n]/g, '')}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.sendFile(safePath);
+});
+
 app.put('/api/admin/supermarkets/:id/status', requireAuth, requireRole(['admin']), async (req, res) => {
   const user = (req as any).user as User;
   if (user.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Only the System Administrator can approve or manage shops.' });
   }
-  const { status, language } = req.body || {};
+  const { status, language, overrideReason, reason, rejectionReason, message, needsInfoMessage } = req.body || {};
   const emailLang: EmailLanguage = language === 'sw' ? 'sw' : 'en';
-  if (!['active', 'suspended', 'pending', 'rejected'].includes(status)) {
-    return res.status(400).json({ error: 'Invalid status. Allowed: active, suspended, rejected, pending.' });
+  if (!['active', 'suspended', 'pending', 'needs_info', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid status. Allowed: active, suspended, needs_info, rejected, pending.' });
   }
   const data = db.getRaw();
   const sm = data.supermarkets.find((s) => s.id === req.params.id);
   if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
 
   const prevStatus = sm.status;
+  const cleanOverride = sanitizePlainText(overrideReason, 500);
+
+  // Enforce completed 6-item checklist OR explicit written override reason before approving an application
+  if (status === 'active' && (prevStatus === 'pending' || prevStatus === 'needs_info')) {
+    const checklistDone = isChecklistComplete(sm.verificationChecklist);
+    if (!checklistDone && cleanOverride.length < 3) {
+      return res.status(400).json({
+        error: 'Complete all verification checklist items before approving, or provide a written override reason.',
+      });
+    }
+    if (!checklistDone && cleanOverride) {
+      sm.overrideReason = cleanOverride;
+    }
+  }
+
   sm.status = status;
+
+  const noteMessage =
+    status === 'needs_info'
+      ? sanitizePlainText(needsInfoMessage ?? message ?? reason, 500)
+      : status === 'rejected'
+        ? sanitizePlainText(rejectionReason ?? reason ?? message, 500)
+        : '';
+
+  if (status === 'needs_info') {
+    sm.needsInfoMessage = noteMessage || null;
+  } else if (status === 'active') {
+    sm.needsInfoMessage = null;
+    sm.rejectionReason = null;
+    sm.rejectedAt = null;
+  } else if (status === 'rejected') {
+    sm.rejectionReason = noteMessage || null;
+    sm.rejectedAt = new Date().toISOString();
+  }
 
   if (status === 'active') {
     // Activate the shop's branches when approved by admin so shoppers can immediately select the store
     data.branches.forEach((b) => {
-      if (b.supermarketId === sm.id && (prevStatus === 'pending' || !b.isActive)) {
+      if (b.supermarketId === sm.id && (prevStatus === 'pending' || prevStatus === 'needs_info' || !b.isActive)) {
         b.isActive = true;
       }
     });
-  } else if (status === 'suspended' || status === 'pending' || status === 'rejected') {
+  } else if (status === 'suspended' || status === 'pending' || status === 'needs_info' || status === 'rejected') {
     revokeSupermarketSessions(sm.id);
   }
-  logAudit(user, `SUPERMARKET_${status.toUpperCase()}`, 'supermarket', sm.id, `Supermarket ${sm.name} ${status} by admin`);
+
+  const auditNote =
+    status === 'active' && sm.overrideReason
+      ? `Supermarket ${sm.name} approved with checklist override: ${sm.overrideReason}`
+      : noteMessage
+        ? `Supermarket ${sm.name} -> ${status} (${noteMessage})`
+        : `Supermarket ${sm.name} ${status} by admin`;
+
+  logAudit(user, `SUPERMARKET_${status.toUpperCase()}`, 'supermarket', sm.id, auditNote, sm.id);
   db.save();
 
-  if (status === 'active' || status === 'rejected' || status === 'suspended') {
+  if (status === 'active' || status === 'rejected' || status === 'suspended' || status === 'needs_info') {
     const ownerUser =
       data.users.find((u) => u.supermarketId === sm.id && u.role === 'owner') ||
       data.users.find((u) => u.email.toLowerCase() === sm.contactEmail.toLowerCase());
@@ -7172,6 +7851,7 @@ app.put('/api/admin/supermarkets/:id/status', requireAuth, requireRole(['admin']
       chainName: sm.name,
       status,
       portalUrl: status === 'active' ? `${getAppBaseUrl(req)}/store/login` : undefined,
+      noteMessage: noteMessage || undefined,
     });
     await sendEmail({
       to: recipient,
@@ -7180,7 +7860,7 @@ app.put('/api/admin/supermarkets/:id/status', requireAuth, requireRole(['admin']
     });
   }
 
-  res.json(sm);
+  res.json(buildAdminSupermarketDetail(sm, data));
 });
 
 app.get('/api/admin/users', requireAuth, requireRole(['admin']), (req, res) => {

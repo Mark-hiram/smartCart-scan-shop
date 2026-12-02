@@ -19,6 +19,7 @@ export interface SmartCartLogoProps {
   className?: string;
   iconClassName?: string;
   decorative?: boolean;
+  animateEntrance?: boolean;
 }
 
 const ICON_SIZE_CLASSES: Record<SmartCartLogoSize, string> = {
@@ -50,6 +51,7 @@ export const SmartCartLogo: React.FC<SmartCartLogoProps> = ({
   className = '',
   iconClassName,
   decorative = false,
+  animateEntrance = false,
 }) => {
   const { t } = useTranslation();
   const rawId = useId().replace(/:/g, '');
@@ -87,7 +89,7 @@ export const SmartCartLogo: React.FC<SmartCartLogoProps> = ({
       role={decorative || variant === 'full' ? undefined : 'img'}
       aria-hidden={decorative || variant === 'full' ? true : undefined}
       aria-label={decorative || variant === 'full' ? undefined : t.logoAlt}
-      className={`${resolvedIconClass} shrink-0`}
+      className={`${resolvedIconClass} shrink-0 ${animateEntrance ? 'welcome-logo-drop' : ''}`}
     >
       <defs>
         <linearGradient id={bgGradId} x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
@@ -119,11 +121,25 @@ export const SmartCartLogo: React.FC<SmartCartLogoProps> = ({
         strokeWidth="3.5"
         strokeLinecap="round"
         strokeLinejoin="round"
+        pathLength={animateEntrance ? 1 : undefined}
+        className={animateEntrance ? 'welcome-tick-draw' : undefined}
       />
 
       {/* Two teal wheels */}
-      <circle cx="26.5" cy="48.5" r="3.6" fill="#14B8A6" />
-      <circle cx="42.5" cy="48.5" r="3.6" fill="#14B8A6" />
+      <g
+        className={animateEntrance ? 'welcome-wheel-roll' : undefined}
+        style={animateEntrance ? { transformOrigin: '26.5px 48.5px' } : undefined}
+      >
+        <circle cx="26.5" cy="48.5" r="3.6" fill="#14B8A6" />
+        {animateEntrance && <circle cx="26.5" cy="46.9" r="0.9" fill="#CCFBF1" opacity="0.85" />}
+      </g>
+      <g
+        className={animateEntrance ? 'welcome-wheel-roll' : undefined}
+        style={animateEntrance ? { transformOrigin: '42.5px 48.5px' } : undefined}
+      >
+        <circle cx="42.5" cy="48.5" r="3.6" fill="#14B8A6" />
+        {animateEntrance && <circle cx="42.5" cy="46.9" r="0.9" fill="#CCFBF1" opacity="0.85" />}
+      </g>
     </svg>
   );
 
@@ -137,7 +153,7 @@ export const SmartCartLogo: React.FC<SmartCartLogoProps> = ({
       <span
         className={`${
           hideWordmarkOnMobile ? 'hidden sm:flex' : 'flex'
-        } flex-col text-left leading-tight`}
+        } flex-col text-left leading-tight ${animateEntrance ? 'welcome-brand-enter' : ''}`}
       >
         <span
           aria-label={decorative ? undefined : t.logoAlt}

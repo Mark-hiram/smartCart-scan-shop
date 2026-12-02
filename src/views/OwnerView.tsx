@@ -44,9 +44,13 @@ import {
   AlertOctagon,
   FileWarning,
   Eye,
+  ExternalLink,
+  Edit3,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { OwnerAnalyticsSection } from '../components/OwnerAnalyticsSection';
+import { BranchLocationPicker, BranchLocationValue } from '../components/BranchLocationPicker';
+import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
 
 export const OwnerView: React.FC = () => {
   const { user, supermarket, token } = useAuth();
@@ -117,9 +121,22 @@ export const OwnerView: React.FC = () => {
   const [staffTempError, setStaffTempError] = useState<string | null>(null);
   const [isGeneratingStaffTemp, setIsGeneratingStaffTemp] = useState(false);
   const [copiedStaffTemp, setCopiedStaffTemp] = useState(false);
+  const [editingBranchLocation, setEditingBranchLocation] = useState<Branch | null>(null);
+  const [editBranchLocValue, setEditBranchLocValue] = useState<BranchLocationValue>({
+    city: '',
+    streetAddress: '',
+    latitude: null,
+    longitude: null,
+    accuracy: null,
+    source: null,
+    timestamp: null,
+  });
+  const [editBranchLocError, setEditBranchLocError] = useState<string | null>(null);
+  const [isSavingBranchLoc, setIsSavingBranchLoc] = useState(false);
 
   useBodyScrollLock(
     showAddBranchModal ||
+      Boolean(editingBranchLocation) ||
       showAddStaffModal ||
       Boolean(editingStaffMember) ||
       Boolean(showEditPriceStockModal) ||
@@ -130,7 +147,16 @@ export const OwnerView: React.FC = () => {
   );
 
   // Form states
-  const [newBranch, setNewBranch] = useState({ name: '', code: '', address: '', city: 'Nairobi', phone: '', lat: -1.28, lng: 36.82 });
+  const [newBranch, setNewBranch] = useState({ name: '', code: '', address: '', phone: '' });
+  const [newBranchLoc, setNewBranchLoc] = useState<BranchLocationValue>({
+    city: 'Nairobi',
+    streetAddress: '',
+    latitude: null,
+    longitude: null,
+    accuracy: null,
+    source: null,
+    timestamp: null,
+  });
   
   // Staff Form state with Presets
   const [staffPreset, setStaffPreset] = useState<StaffPreset>('cashier');
@@ -362,14 +388,92 @@ export const OwnerView: React.FC = () => {
       const res = await fetch('/api/owner/branches', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify(newBranch),
+        body: JSON.stringify({
+          name: newBranch.name,
+          code: newBranch.code,
+          address: newBranch.address || newBranchLoc.streetAddress || newBranchLoc.city,
+          streetAddress: newBranchLoc.streetAddress,
+          city: newBranchLoc.city || 'Nairobi',
+          phone: newBranch.phone,
+          latitude: newBranchLoc.latitude,
+          longitude: newBranchLoc.longitude,
+          locationAccuracyM: newBranchLoc.accuracy,
+          locationSource: newBranchLoc.source,
+          locationCapturedAt: newBranchLoc.timestamp,
+        }),
       });
       if (res.ok) {
         setShowAddBranchModal(false);
-        setNewBranch({ name: '', code: '', address: '', city: 'Nairobi', phone: '', lat: -1.28, lng: 36.82 });
+        setNewBranch({ name: '', code: '', address: '', phone: '' });
+        setNewBranchLoc({
+          city: 'Nairobi',
+          streetAddress: '',
+          latitude: null,
+          longitude: null,
+          accuracy: null,
+          source: null,
+          timestamp: null,
+        });
         loadData();
       }
     } catch (e) {}
+  };
+
+  const openEditBranchLocationModal = (b: Branch) => {
+    setEditingBranchLocation(b);
+    setEditBranchLocError(null);
+    setEditBranchLocValue({
+      city: b.city || '',
+      streetAddress: b.streetAddress || b.address || '',
+      latitude: typeof b.latitude === 'number' ? b.latitude : null,
+      longitude: typeof b.longitude === 'number' ? b.longitude : null,
+      accuracy: typeof b.locationAccuracyM === 'number' ? b.locationAccuracyM : null,
+      source: b.locationSource || null,
+      timestamp: b.locationCapturedAt || null,
+    });
+  };
+
+  const handleSaveBranchLocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBranchLocation || !token) return;
+    setEditBranchLocError(null);
+    setIsSavingBranchLoc(true);
+    try {
+      const clearLocation =
+        editBranchLocValue.latitude === null || editBranchLocValue.longitude === null;
+      const res = await fetch(`/api/owner/branches/${editingBranchLocation.id}/location`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(
+          clearLocation
+            ? {
+                clearLocation: true,
+                city: editBranchLocValue.city,
+                streetAddress: editBranchLocValue.streetAddress,
+              }
+            : {
+                latitude: editBranchLocValue.latitude,
+                longitude: editBranchLocValue.longitude,
+                locationAccuracyM: editBranchLocValue.accuracy,
+                locationSource: editBranchLocValue.source || 'manual',
+                locationCapturedAt: editBranchLocValue.timestamp || new Date().toISOString(),
+                city: editBranchLocValue.city,
+                streetAddress: editBranchLocValue.streetAddress,
+              }
+        ),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setEditBranchLocError(data.error || 'Could not update branch location.');
+      } else {
+        setEditingBranchLocation(null);
+        loadData();
+      }
+    } catch (err: any) {
+      setEditBranchLocError(err?.message || 'Network error.');
+    } finally {
+      setIsSavingBranchLoc(false);
+    }
   };
 
   // Create Staff Handler with Presets & Permissions
@@ -915,8 +1019,38 @@ export const OwnerView: React.FC = () => {
                   </p>
                 </div>
 
-                <div className="pt-4 mt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-                  <span>GPS: {b.latitude.toFixed(4)}, {b.longitude.toFixed(4)}</span>
+                <div className="pt-4 mt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <div className="min-w-0">
+                    {typeof b.latitude === 'number' && typeof b.longitude === 'number' ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                          GPS: {b.latitude.toFixed(4)}, {b.longitude.toFixed(4)}
+                          {typeof b.locationAccuracyM === 'number' ? ` (±${b.locationAccuracyM}m)` : ''}
+                        </span>
+                        <a
+                          href={buildOpenStreetMapUrl(b.latitude, b.longitude)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold hover:underline"
+                        >
+                          <span>{t.viewOnMapLink}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    ) : (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[11px] font-semibold">
+                        {t.locationNotVerifiedLabel}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openEditBranchLocationModal(b)}
+                    className="min-h-10 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    <span>{t.editLocationBtn}</span>
+                  </button>
                 </div>
               </div>
             ))}
@@ -1834,8 +1968,8 @@ export const OwnerView: React.FC = () => {
 
       {/* Modal: Add Branch */}
       {showAddBranchModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in motion-reduce:animate-none">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
             <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.addBranch}</h3>
               <button
@@ -1857,7 +1991,7 @@ export const OwnerView: React.FC = () => {
                     value={newBranch.name}
                     onChange={(e) => setNewBranch({ ...newBranch, name: e.target.value })}
                     placeholder="e.g. Karen Hub Branch"
-                    className="w-full h-10 px-3 rounded-xl border text-xs"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white"
                   />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -1869,7 +2003,7 @@ export const OwnerView: React.FC = () => {
                       value={newBranch.code}
                       onChange={(e) => setNewBranch({ ...newBranch, code: e.target.value })}
                       placeholder="e.g. KRN"
-                      className="w-full h-10 px-3 rounded-xl border text-xs uppercase font-mono"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white uppercase font-mono"
                     />
                   </div>
                   <div>
@@ -1880,7 +2014,7 @@ export const OwnerView: React.FC = () => {
                       value={newBranch.phone}
                       onChange={(e) => setNewBranch({ ...newBranch, phone: e.target.value })}
                       placeholder="+254711..."
-                      className="w-full h-10 px-3 rounded-xl border text-xs"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white"
                     />
                   </div>
                 </div>
@@ -1888,26 +2022,86 @@ export const OwnerView: React.FC = () => {
                   <label className="text-xs font-semibold block mb-1">Address / Street</label>
                   <input
                     type="text"
-                    required
                     value={newBranch.address}
                     onChange={(e) => setNewBranch({ ...newBranch, address: e.target.value })}
                     placeholder="e.g. Dagoretti Road"
-                    className="w-full h-10 px-3 rounded-xl border text-xs"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white"
                   />
                 </div>
+                <BranchLocationPicker
+                  value={newBranchLoc}
+                  onChange={setNewBranchLoc}
+                  requireCity
+                  cityLabel="City / Town"
+                />
                 <div className="flex gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => setShowAddBranchModal(false)}
-                    className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
+                    className="min-h-11 flex-1 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
                   >
                     {t.cancel}
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
+                    className="min-h-11 flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                   >
                     Create Branch
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Edit Branch Location (Owner Only) */}
+      {editingBranchLocation && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in motion-reduce:animate-none">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                  {t.editLocationBtn}: {editingBranchLocation.name}
+                </h3>
+                <p className="text-[11px] text-slate-500 font-mono">{editingBranchLocation.code}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingBranchLocation(null)}
+                aria-label="Close"
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
+              <form onSubmit={handleSaveBranchLocation} className="space-y-3">
+                {editBranchLocError && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                    {editBranchLocError}
+                  </div>
+                )}
+                <BranchLocationPicker
+                  value={editBranchLocValue}
+                  onChange={setEditBranchLocValue}
+                  requireCity
+                  cityLabel="City / Town"
+                />
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBranchLocation(null)}
+                    className="min-h-11 flex-1 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingBranchLoc}
+                    className="min-h-11 flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold"
+                  >
+                    {isSavingBranchLoc ? '...' : t.saveLocationBtn}
                   </button>
                 </div>
               </form>

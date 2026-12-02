@@ -87,12 +87,390 @@
   animation: welcomeFadeIn 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes welcomeQuickFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes welcomeLogoDrop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -22px, 0) scale(0.9);
+  }
+  60% {
+    opacity: 1;
+    transform: translate3d(0, 3px, 0) scale(1.03);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(0, -1px, 0) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes welcomeWheelRoll {
+  0% {
+    transform: rotate(-165deg);
+  }
+  75% {
+    transform: rotate(12deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes welcomeTickDraw {
+  0% {
+    stroke-dashoffset: 1.05;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes welcomeSlideUpFade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes welcomeCtaFadeIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes welcomeBlobDriftA {
+  0%,
+  100% {
+    opacity: 0.16;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.22;
+    transform: translate3d(24px, -18px, 0) scale(1.08);
+  }
+}
+
+@keyframes welcomeBlobDriftB {
+  0%,
+  100% {
+    opacity: 0.11;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.16;
+    transform: translate3d(-22px, 16px, 0) scale(1.06);
+  }
+}
+
+@keyframes welcomeBlobDriftC {
+  0%,
+  100% {
+    opacity: 0.12;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.18;
+    transform: translate3d(16px, 20px, 0) scale(0.95);
+  }
+}
+
+@keyframes welcomeCtaPulseGlow {
+  0%,
+  100% {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  45% {
+    opacity: 0.55;
+    transform: scale(1.025);
+  }
+  75% {
+    opacity: 0;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes welcomeArrowNudge {
+  0%,
+  65%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  80% {
+    transform: translate3d(4px, 0, 0);
+  }
+  90% {
+    transform: translate3d(1px, 0, 0);
+  }
+}
+
+@keyframes welcomeCardFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0);
+  }
+}
+
+@keyframes welcomeScanSweep {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: translate3d(0, -4.5px, 0);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, 4.5px, 0);
+  }
+}
+
+@keyframes welcomeTotalTick {
+  0%,
+  22% {
+    transform: translate3d(0, 0, 0);
+  }
+  30%,
+  52% {
+    transform: translate3d(0, -10px, 0);
+  }
+  60%,
+  82% {
+    transform: translate3d(0, -20px, 0);
+  }
+  90%,
+  100% {
+    transform: translate3d(0, -30px, 0);
+  }
+}
+
+@keyframes welcomeStarTwinkle {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: scale(0.92) rotate(-4deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1) rotate(4deg);
+  }
+}
+
+@keyframes welcomeCartPatrol {
+  0%,
+  70% {
+    opacity: 0;
+    transform: translate3d(-24px, 0, 0);
+  }
+  74% {
+    opacity: 0.65;
+    transform: translate3d(0, 0, 0);
+  }
+  95% {
+    opacity: 0.65;
+    transform: translate3d(100%, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(104%, 0, 0);
+  }
+}
+
+@keyframes welcomeRipple {
+  from {
+    opacity: 0.42;
+    transform: translate(-50%, -50%) scale(0);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.8);
+  }
+}
+
+@keyframes welcomeExit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -12px, 0);
+  }
+}
+
+.welcome-logo-drop {
+  animation: welcomeLogoDrop 0.46s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.welcome-wheel-roll {
+  animation: welcomeWheelRoll 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+}
+
+.welcome-tick-draw {
+  stroke-dasharray: 1.05;
+  stroke-dashoffset: 1.05;
+  animation: welcomeTickDraw 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.26s forwards;
+}
+
+.welcome-brand-enter {
+  animation: welcomeSlideUpFade 0.36s cubic-bezier(0.16, 1, 0.3, 1) 0.42s both;
+}
+
+.welcome-headline-enter {
+  animation: welcomeSlideUpFade 0.36s cubic-bezier(0.16, 1, 0.3, 1) 0.54s both;
+}
+
+.welcome-subtitle-enter {
+  animation: welcomeSlideUpFade 0.36s cubic-bezier(0.16, 1, 0.3, 1) 0.66s both;
+}
+
+.welcome-card-enter-0 {
+  animation: welcomeSlideUpFade 0.34s cubic-bezier(0.16, 1, 0.3, 1) 0.78s both;
+}
+
+.welcome-card-enter-1 {
+  animation: welcomeSlideUpFade 0.34s cubic-bezier(0.16, 1, 0.3, 1) 0.9s both;
+}
+
+.welcome-card-enter-2 {
+  animation: welcomeSlideUpFade 0.34s cubic-bezier(0.16, 1, 0.3, 1) 1.02s both;
+}
+
+.welcome-cta-enter {
+  animation: welcomeCtaFadeIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) 1.14s both;
+}
+
+.welcome-footer-enter {
+  animation: welcomeQuickFade 0.3s ease-out 1.24s both;
+}
+
+.welcome-blob-1 {
+  animation: welcomeBlobDriftA 16s ease-in-out infinite;
+}
+
+.welcome-blob-2 {
+  animation: welcomeBlobDriftB 19s ease-in-out infinite;
+}
+
+.welcome-blob-3 {
+  animation: welcomeBlobDriftC 14s ease-in-out infinite;
+}
+
+.welcome-cta-glow {
+  animation: welcomeCtaPulseGlow 4.2s ease-in-out 1.6s infinite;
+}
+
+.welcome-arrow-nudge {
+  animation: welcomeArrowNudge 4.2s ease-in-out 1.6s infinite;
+}
+
+.welcome-card-float-0 {
+  animation: welcomeCardFloat 4.8s ease-in-out 1.55s infinite;
+}
+
+.welcome-card-float-1 {
+  animation: welcomeCardFloat 4.8s ease-in-out 2.2s infinite;
+}
+
+.welcome-card-float-2 {
+  animation: welcomeCardFloat 4.8s ease-in-out 2.85s infinite;
+}
+
+.welcome-scan-sweep {
+  animation: welcomeScanSweep 2.8s ease-in-out 1.5s infinite;
+}
+
+.welcome-total-strip {
+  animation: welcomeTotalTick 4.5s cubic-bezier(0.22, 1, 0.36, 1) 1.6s infinite;
+}
+
+.welcome-star-twinkle {
+  animation: welcomeStarTwinkle 3.4s ease-in-out 1.5s infinite;
+}
+
+.welcome-cart-patrol {
+  animation: welcomeCartPatrol 10s linear 2s infinite;
+}
+
+.welcome-ripple {
+  animation: welcomeRipple 0.38s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.welcome-exit {
+  animation: welcomeExit 0.24s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.welcome-reduced-fade {
+  animation: welcomeQuickFade 0.16s ease-out both;
+}
+
+.welcome-animations-paused *,
+.welcome-animations-paused *::before,
+.welcome-animations-paused *::after {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-scanline,
-  .welcome-fade-in {
+  .welcome-fade-in,
+  .welcome-logo-drop,
+  .welcome-wheel-roll,
+  .welcome-brand-enter,
+  .welcome-headline-enter,
+  .welcome-subtitle-enter,
+  .welcome-card-enter-0,
+  .welcome-card-enter-1,
+  .welcome-card-enter-2,
+  .welcome-cta-enter,
+  .welcome-footer-enter,
+  .welcome-blob-1,
+  .welcome-blob-2,
+  .welcome-blob-3,
+  .welcome-cta-glow,
+  .welcome-arrow-nudge,
+  .welcome-card-float-0,
+  .welcome-card-float-1,
+  .welcome-card-float-2,
+  .welcome-scan-sweep,
+  .welcome-total-strip,
+  .welcome-star-twinkle,
+  .welcome-cart-patrol,
+  .welcome-ripple,
+  .welcome-exit {
     animation: none !important;
     transition: none !important;
     transform: none !important;
+    opacity: 1 !important;
+  }
+
+  .welcome-tick-draw {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+
+  .welcome-card-shell {
+    animation: welcomeQuickFade 0.16s ease-out both;
   }
 }
 
