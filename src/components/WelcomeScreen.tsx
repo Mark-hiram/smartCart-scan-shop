@@ -12,7 +12,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { useTranslation } from '../utils/i18n';
-import { SmartCartMark } from './SmartCartLogo';
+import { SmartCartLogo } from './SmartCartLogo';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
 import { CopyrightBadge } from './CopyrightBadge';
 
@@ -67,12 +67,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
         <div className="rounded-3xl border border-white/15 bg-slate-900/72 backdrop-blur-md p-6 sm:p-8 shadow-2xl space-y-6">
           {/* Logo & Brand Name */}
           <div className="flex flex-col items-center text-center space-y-3">
-            <div className="inline-flex items-center gap-3">
-              <SmartCartMark className="w-12 h-12 sm:w-14 sm:h-14 shrink-0 drop-shadow-md" />
-              <span className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-                {t.appName}
-              </span>
-            </div>
+            <SmartCartLogo
+              variant="full"
+              tone="dark"
+              size="lg"
+              showTagline
+              className="drop-shadow-md"
+            />
 
             <div className="space-y-2 pt-1">
               <h1

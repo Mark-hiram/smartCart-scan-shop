@@ -19,10 +19,17 @@ export interface UnlockCredentialSummary {
 export interface UnlockStatusResponse {
   hasFingerprintUnlock: boolean;
   hasVoiceUnlock: boolean;
+  voiceUnlockAllowed?: boolean;
   credentialCount: number;
   credentials: UnlockCredentialSummary[];
   voiceLanguage: 'en' | 'sw' | null;
   voiceUpdatedAt: string | null;
+}
+
+export function isVoiceUnlockAllowedForPortalClient(portal: PortalType | 'admin', role?: string): boolean {
+  if (portal === 'admin' || portal === 'management') return false;
+  if (role && role !== 'shopper' && role !== 'staff') return false;
+  return portal === 'shopper' || portal === 'staff';
 }
 
 export interface DeviceUnlockHint {
@@ -90,7 +97,7 @@ export function loadDeviceUnlockHint(portal: PortalType | 'admin'): DeviceUnlock
       displayName: typeof parsed.displayName === 'string' ? parsed.displayName : parsed.identifier,
       portal,
       hasFingerprint: Boolean(parsed.hasFingerprint),
-      hasVoice: Boolean(parsed.hasVoice),
+      hasVoice: isVoiceUnlockAllowedForPortalClient(portal) ? Boolean(parsed.hasVoice) : false,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -103,8 +110,10 @@ export function saveDeviceUnlockHint(
   hint: Omit<DeviceUnlockHint, 'portal' | 'updatedAt'>
 ): void {
   if (typeof window === 'undefined') return;
+  const allowVoice = isVoiceUnlockAllowedForPortalClient(portal);
+  const safeHasVoice = allowVoice && Boolean(hint.hasVoice);
   try {
-    if (!hint.hasFingerprint && !hint.hasVoice) {
+    if (!hint.hasFingerprint && !safeHasVoice) {
       localStorage.removeItem(`${HINT_KEY_PREFIX}${portal}`);
       return;
     }
@@ -113,7 +122,7 @@ export function saveDeviceUnlockHint(
       displayName: hint.displayName,
       portal,
       hasFingerprint: Boolean(hint.hasFingerprint),
-      hasVoice: Boolean(hint.hasVoice),
+      hasVoice: safeHasVoice,
       updatedAt: new Date().toISOString(),
     };
     localStorage.setItem(`${HINT_KEY_PREFIX}${portal}`, JSON.stringify(payload));

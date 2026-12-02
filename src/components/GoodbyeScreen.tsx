@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { GoodbyeSummaryData } from '../types';
 import { useTranslation } from '../utils/i18n';
-import { SmartCartMark } from './SmartCartLogo';
+import { SmartCartLogo } from './SmartCartLogo';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
 import { CopyrightBadge } from './CopyrightBadge';
 
@@ -62,12 +62,13 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
         <div className="rounded-3xl border border-white/15 bg-slate-900/76 backdrop-blur-md p-6 sm:p-8 shadow-2xl space-y-5">
           {/* Smart Cart Logo & Warm Goodbye Message */}
           <div className="flex flex-col items-center text-center space-y-3">
-            <div className="inline-flex items-center gap-3">
-              <SmartCartMark className="w-11 h-11 sm:w-12 sm:h-12 shrink-0 drop-shadow-md" />
-              <span className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                {t.appName}
-              </span>
-            </div>
+            <SmartCartLogo
+              variant="full"
+              tone="dark"
+              size="lg"
+              showTagline
+              className="drop-shadow-md"
+            />
 
             <div className="inline-flex items-center gap-1.5 text-emerald-300 text-xs font-semibold">
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />

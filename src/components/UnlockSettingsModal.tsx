@@ -22,6 +22,7 @@ import {
   enrollVoiceUnlock,
   getUnlockStatus,
   isPlatformAuthenticatorAvailable,
+  isVoiceUnlockAllowedForPortalClient,
   isWebAuthnSupported,
   removeUnlockMethod,
   saveDeviceUnlockHint,
@@ -248,7 +249,9 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
   };
 
   const hasFingerprint = Boolean(status?.hasFingerprintUnlock ?? user.hasFingerprintUnlock);
-  const hasVoice = Boolean(status?.hasVoiceUnlock ?? user.hasVoiceUnlock);
+  const voiceAllowed =
+    isVoiceUnlockAllowedForPortalClient(portal, user.role) && status?.voiceUnlockAllowed !== false;
+  const hasVoice = voiceAllowed && Boolean(status?.hasVoiceUnlock ?? user.hasVoiceUnlock);
 
   return (
     <div
@@ -263,7 +266,7 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
             <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
             <div className="min-w-0">
               <h2 id="unlock-settings-title" className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {t.quickUnlockTitle}
+                {voiceAllowed ? t.quickUnlockTitle : t.fingerprintOnlyTitle}
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user.email}</p>
             </div>
@@ -279,7 +282,9 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto overscroll-y-contain space-y-5 text-xs">
-          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{t.quickUnlockSubtitle}</p>
+          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+            {voiceAllowed ? t.quickUnlockSubtitle : t.fingerprintOnlySubtitle}
+          </p>
 
           {errorMsg && (
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 flex items-start gap-2">
@@ -386,7 +391,8 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
             )}
           </section>
 
-          {/* Section 2: Voice Passphrase Unlock */}
+          {/* Section 2: Voice Passphrase Unlock (Shoppers & Staff only; disabled for Admin & Owner) */}
+          {voiceAllowed && (
           <section className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
@@ -402,6 +408,11 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
               >
                 {hasVoice ? t.voiceEnabledBadge : t.fingerprintNotEnabledBadge}
               </span>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2 leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>{t.voiceSecurityWarningNote}</span>
             </div>
 
             <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">{t.voiceDesc}</p>
@@ -447,7 +458,7 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
                   onChange={(e) => setVoicePhrase(e.target.value)}
                   placeholder={t.voicePassphrasePlaceholder}
                   required
-                  minLength={6}
+                  minLength={12}
                   maxLength={120}
                   className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs"
                 />
@@ -496,10 +507,13 @@ export const UnlockSettingsModal: React.FC<UnlockSettingsModalProps> = ({
               </div>
             </form>
           </section>
+          )}
 
           {/* Section 3: Lock Screen Now */}
           <section className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
-            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">{t.lockAppNowDesc}</p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              {voiceAllowed ? t.lockAppNowDesc : t.fingerprintOnlyLockDesc}
+            </p>
             <button
               type="button"
               onClick={() => {

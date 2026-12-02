@@ -49,29 +49,29 @@ export const PWAInstallButton: React.FC = () => {
               <div className="flex items-center justify-between p-5 pb-3 border-b border-slate-100 dark:border-slate-800 shrink-0">
                 <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
                   <Smartphone className="w-5 h-5 text-emerald-600" />
-                  Install Smart Cart on iPhone
+                  {t.pwaIosGuideTitle}
                 </h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
                   aria-label="Close"
-                  className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
               <div className="p-5 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
-                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  1. Tap the <strong className="text-slate-900 dark:text-white">Share</strong> icon (box with upward arrow) at the bottom of Safari.<br />
-                  2. Scroll down and tap <strong className="text-slate-900 dark:text-white">Add to Home Screen</strong>.<br />
-                  3. Open Smart Cart directly from your home screen just like a native app!
-                </p>
+                <div className="space-y-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  <p>{t.pwaIosStep1}</p>
+                  <p>{t.pwaIosStep2}</p>
+                  <p>{t.pwaIosStep3}</p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
-                  className="mt-5 w-full rounded-xl bg-slate-900 dark:bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition"
+                  className="mt-5 w-full min-h-[44px] rounded-xl bg-slate-900 dark:bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition"
                 >
-                  Got It
+                  {t.pwaGotIt}
                 </button>
               </div>
             </div>

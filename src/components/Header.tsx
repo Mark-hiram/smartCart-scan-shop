@@ -232,13 +232,22 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   type="button"
                   onClick={onOpenUnlockModal}
-                  aria-label={t.quickUnlockBtnLabel}
-                  title={t.quickUnlockBtnLabel}
+                  aria-label={
+                    user.role === 'admin' || user.role === 'owner'
+                      ? t.fingerprintOnlyTitle
+                      : t.quickUnlockBtnLabel
+                  }
+                  title={
+                    user.role === 'admin' || user.role === 'owner'
+                      ? t.fingerprintOnlyTitle
+                      : t.quickUnlockBtnLabel
+                  }
                   className="flex items-center justify-center gap-1 min-w-[44px] min-h-[44px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-emerald-400 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold active:scale-95 transition"
                 >
                   <Fingerprint
                     className={`w-4 h-4 ${
-                      user.hasFingerprintUnlock || user.hasVoiceUnlock
+                      user.hasFingerprintUnlock ||
+                      ((user.role === 'shopper' || user.role === 'staff') && user.hasVoiceUnlock)
                         ? 'text-emerald-600'
                         : 'text-slate-500 dark:text-slate-300'
                     }`}

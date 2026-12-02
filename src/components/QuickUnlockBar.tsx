@@ -6,6 +6,7 @@ import { PortalType } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import {
+  isVoiceUnlockAllowedForPortalClient,
   isWebAuthnSupported,
   loadDeviceUnlockHint,
   verifyFingerprintUnlock,
@@ -43,6 +44,7 @@ export const QuickUnlockBar: React.FC<QuickUnlockBarProps> = ({
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const webauthnSupported = isWebAuthnSupported();
   const speechSupported = isSpeechRecognitionSupported();
+  const voiceAllowed = isVoiceUnlockAllowedForPortalClient(portal);
 
   const stopMic = () => {
     try {
@@ -55,6 +57,8 @@ export const QuickUnlockBar: React.FC<QuickUnlockBarProps> = ({
   };
 
   useEffect(() => {
+    stopMic();
+    setShowVoiceInput(false);
     const hint = loadDeviceUnlockHint(portal);
     if (hint?.identifier && !identifier.trim()) {
       onPrefillIdentifier(hint.identifier);
@@ -62,12 +66,16 @@ export const QuickUnlockBar: React.FC<QuickUnlockBarProps> = ({
     return () => stopMic();
   }, [portal]);
 
+  if (!webauthnSupported && !voiceAllowed) {
+    return null;
+  }
+
   const handleFingerprintClick = async () => {
     if (isVerifying) return;
     const hint = loadDeviceUnlockHint(portal);
     const resolvedId = identifier.trim() || hint?.identifier || '';
     if (!resolvedId) {
-      onError(t.quickUnlockIdentifierHint);
+      onError(voiceAllowed ? t.quickUnlockIdentifierHint : t.fingerprintOnlyIdentifierHint);
       return;
     }
     if (!identifier.trim()) {
@@ -185,7 +193,7 @@ export const QuickUnlockBar: React.FC<QuickUnlockBarProps> = ({
         <span className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
       </div>
 
-      <div className={`grid gap-2 ${webauthnSupported ? 'grid-cols-2' : 'grid-cols-1'}`}>
+      <div className={`grid gap-2 ${webauthnSupported && voiceAllowed ? 'grid-cols-2' : 'grid-cols-1'}`}>
         {webauthnSupported && (
           <button
             type="button"
@@ -198,28 +206,30 @@ export const QuickUnlockBar: React.FC<QuickUnlockBarProps> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={handleVoiceButtonClick}
-          disabled={isVerifying}
-          className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-60 ${
-            isListening
-              ? 'border-rose-400 bg-rose-600 text-white animate-pulse motion-reduce:animate-none'
-              : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 hover:border-emerald-400 text-slate-800 dark:text-slate-100'
-          }`}
-        >
-          {isListening ? (
-            <MicOff className="w-4 h-4 shrink-0" />
-          ) : (
-            <Mic className="w-4 h-4 text-emerald-600 shrink-0" />
-          )}
-          <span className="truncate">
-            {isListening ? t.voiceStopListeningBtn : t.unlockWithVoiceBtn}
-          </span>
-        </button>
+        {voiceAllowed && (
+          <button
+            type="button"
+            onClick={handleVoiceButtonClick}
+            disabled={isVerifying}
+            className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-60 ${
+              isListening
+                ? 'border-rose-400 bg-rose-600 text-white animate-pulse motion-reduce:animate-none'
+                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 hover:border-emerald-400 text-slate-800 dark:text-slate-100'
+            }`}
+          >
+            {isListening ? (
+              <MicOff className="w-4 h-4 shrink-0" />
+            ) : (
+              <Mic className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span className="truncate">
+              {isListening ? t.voiceStopListeningBtn : t.unlockWithVoiceBtn}
+            </span>
+          </button>
+        )}
       </div>
 
-      {showVoiceInput && (
+      {voiceAllowed && showVoiceInput && (
         <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
           <label
             htmlFor={`quick-unlock-voice-${portal}`}

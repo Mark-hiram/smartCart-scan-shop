@@ -89,6 +89,8 @@ import {
   resolveRequestRpIdAndOrigin,
   verifyWebAuthnRegistration,
   verifyWebAuthnAssertion,
+  isVoiceUnlockAllowedForRole,
+  isVoiceUnlockAllowedForPortal,
   validateVoicePassphrase,
   extractVoiceTranscriptCandidates,
 } from './src/server/unlockAuth';
@@ -1313,7 +1315,12 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
 
   const hasFingerprintUnlock =
     Array.isArray(data.biometricCredentials?.[user!.id]) && data.biometricCredentials[user!.id].length > 0;
-  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user!.id]?.phraseHash);
+  if (!isVoiceUnlockAllowedForRole(user!.role) && data.voiceUnlockProfiles?.[user!.id]) {
+    delete data.voiceUnlockProfiles[user!.id];
+    db.save();
+  }
+  const hasVoiceUnlock =
+    isVoiceUnlockAllowedForRole(user!.role) && Boolean(data.voiceUnlockProfiles?.[user!.id]?.phraseHash);
 
   res.json({
     token,
@@ -1445,7 +1452,12 @@ app.get('/api/auth/me', (req, res) => {
 
   const hasFingerprintUnlock =
     Array.isArray(data.biometricCredentials?.[user.id]) && data.biometricCredentials[user.id].length > 0;
-  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
+  if (!isVoiceUnlockAllowedForRole(user.role) && data.voiceUnlockProfiles?.[user.id]) {
+    delete data.voiceUnlockProfiles[user.id];
+    db.save();
+  }
+  const hasVoiceUnlock =
+    isVoiceUnlockAllowedForRole(user.role) && Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
 
   res.json({
     user: {
@@ -1953,7 +1965,12 @@ function issueUnlockSessionPayload(
     : null;
   const hasFingerprintUnlock =
     Array.isArray(data.biometricCredentials?.[user.id]) && data.biometricCredentials[user.id].length > 0;
-  const hasVoiceUnlock = Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
+  if (!isVoiceUnlockAllowedForRole(user.role) && data.voiceUnlockProfiles?.[user.id]) {
+    delete data.voiceUnlockProfiles[user.id];
+    db.save();
+  }
+  const hasVoiceUnlock =
+    isVoiceUnlockAllowedForRole(user.role) && Boolean(data.voiceUnlockProfiles?.[user.id]?.phraseHash);
 
   return {
     token,
@@ -1981,10 +1998,16 @@ app.get('/api/auth/unlock/status', requireAuth, (req, res) => {
   const user = (req as any).user as User;
   const data = db.getRaw();
   const creds = data.biometricCredentials?.[user.id] || [];
-  const voiceProfile = data.voiceUnlockProfiles?.[user.id] || null;
+  const voiceUnlockAllowed = isVoiceUnlockAllowedForRole(user.role);
+  if (!voiceUnlockAllowed && data.voiceUnlockProfiles?.[user.id]) {
+    delete data.voiceUnlockProfiles[user.id];
+    db.save();
+  }
+  const voiceProfile = voiceUnlockAllowed ? data.voiceUnlockProfiles?.[user.id] || null : null;
   res.json({
     hasFingerprintUnlock: creds.length > 0,
     hasVoiceUnlock: Boolean(voiceProfile?.phraseHash),
+    voiceUnlockAllowed,
     credentialCount: creds.length,
     credentials: creds.map((c) => ({
       credentialId: c.credentialId,
@@ -2312,7 +2335,27 @@ app.post('/api/auth/unlock/webauthn/verify', loginRateLimiter, async (req, res) 
 
 app.post('/api/auth/unlock/voice/enroll', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
   const user = (req as any).user as User;
+  const session = (req as any).session as SessionRecord | undefined;
+  const sessionPortal = session?.portal || PORTAL_BY_ROLE[user.role] || 'shopper';
   const { currentPassword, passphrase, language } = req.body || {};
+
+  const data = db.getRaw();
+  if (!isVoiceUnlockAllowedForRole(user.role) || !isVoiceUnlockAllowedForPortal(sessionPortal)) {
+    if (data.voiceUnlockProfiles?.[user.id]) {
+      delete data.voiceUnlockProfiles[user.id];
+      db.save();
+    }
+    logAudit(
+      user,
+      'VOICE_UNLOCK_ENROLL_REFUSED',
+      'user',
+      user.id,
+      `Refused voice unlock enrollment for disallowed role (${user.role}) / portal (${sessionPortal}).`
+    );
+    return res.status(403).json({
+      error: 'Voice unlock is disabled for administrator and supermarket owner accounts. Use fingerprint or face unlock instead.',
+    });
+  }
 
   if (user.status === 'suspended' || user.mustChangePassword) {
     return res.status(403).json({ error: 'Account is not eligible for voice unlock setup.' });
@@ -2322,7 +2365,6 @@ app.post('/api/auth/unlock/voice/enroll', requireAuth, sensitiveOpsRateLimiter, 
     return res.status(400).json({ error: 'Please enter your current password to confirm voice unlock setup.' });
   }
 
-  const data = db.getRaw();
   const pwdRecord = data.passwords[user.id];
   if (!pwdRecord || !verifyPassword(currentPassword, pwdRecord.hash, pwdRecord.salt)) {
     return res.status(401).json({ error: 'Incorrect current password.' });
@@ -2369,9 +2411,22 @@ app.post('/api/auth/unlock/voice/verify', loginRateLimiter, async (req, res) => 
     return res.status(400).json({ error: 'Valid portal parameter is required.' });
   }
 
-  const cleanIdentifier = identifier.trim().toLowerCase();
   const data = db.getRaw();
   const user = findUserByIdentifierForPortal(data, identifier, selectedPortal);
+
+  if (!isVoiceUnlockAllowedForPortal(selectedPortal)) {
+    if (user && data.voiceUnlockProfiles?.[user.id]) {
+      delete data.voiceUnlockProfiles[user.id];
+      db.save();
+    }
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 200) await new Promise((r) => setTimeout(r, 200 - elapsed));
+    return res.status(403).json({
+      error: 'Voice unlock is disabled for administrator and supermarket owner portals. Please use fingerprint/face passkey or password.',
+    });
+  }
+
+  const cleanIdentifier = identifier.trim().toLowerCase();
   const memRecord = memoryFailedAttempts.get(cleanIdentifier);
 
   if (
@@ -2388,8 +2443,15 @@ app.post('/api/auth/unlock/voice/verify', loginRateLimiter, async (req, res) => 
     });
   }
 
-  const portalMatch = Boolean(user && doesUserMatchPortal(user, selectedPortal));
-  const voiceProfile = user ? data.voiceUnlockProfiles?.[user.id] : null;
+  if (user && !isVoiceUnlockAllowedForRole(user.role) && data.voiceUnlockProfiles?.[user.id]) {
+    delete data.voiceUnlockProfiles[user.id];
+    db.save();
+  }
+
+  const portalMatch = Boolean(
+    user && isVoiceUnlockAllowedForRole(user.role) && doesUserMatchPortal(user, selectedPortal)
+  );
+  const voiceProfile = portalMatch && user ? data.voiceUnlockProfiles?.[user.id] : null;
   const candidates = extractVoiceTranscriptCandidates(
     spokenTranscript,
     Array.isArray(alternatives) ? alternatives : undefined
@@ -7177,6 +7239,9 @@ app.put('/api/admin/users/:id/status', requireAuth, requireRole(['admin']), (req
   }
   if (roleChanged) {
     targetUser.role = role;
+    if (!isVoiceUnlockAllowedForRole(role) && data.voiceUnlockProfiles?.[targetUser.id]) {
+      delete data.voiceUnlockProfiles[targetUser.id];
+    }
   }
 
   if (suspended || roleChanged) {

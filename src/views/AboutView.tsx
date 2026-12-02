@@ -1,10 +1,12 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
 import React from 'react';
-import { ArrowLeft, FileText, ShieldCheck, Ban, Mail, Award } from 'lucide-react';
+import { ArrowLeft, FileText, ShieldCheck, Ban, Mail, Award, Camera, ExternalLink } from 'lucide-react';
 import { useTranslation } from '../utils/i18n';
 import { LEGAL_CONFIG, getCopyrightLine } from '../config/legal';
+import { PHOTO_CREDITS, isSafeCreditUrl } from '../config/photoCredits';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
+import { SmartCartLogo } from '../components/SmartCartLogo';
 
 interface AboutViewProps {
   onBackHome: () => void;
@@ -12,6 +14,7 @@ interface AboutViewProps {
 
 export const AboutView: React.FC<AboutViewProps> = ({ onBackHome }) => {
   const { language, t } = useTranslation();
+  const isSw = language === 'sw';
   const copyrightLine = getCopyrightLine(language);
 
   return (
@@ -20,7 +23,7 @@ export const AboutView: React.FC<AboutViewProps> = ({ onBackHome }) => {
         <button
           type="button"
           onClick={onBackHome}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition shadow-xs"
+          className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition shadow-xs"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
           <span>{t.backToApp}</span>
@@ -30,12 +33,12 @@ export const AboutView: React.FC<AboutViewProps> = ({ onBackHome }) => {
       {/* Header Banner */}
       <section className="portal-banner-surface relative overflow-hidden rounded-3xl p-6 sm:p-8 shadow-lg">
         <PortalBackgroundImage portal="shopper" variant="banner" />
-        <div className="relative z-10">
-          <span className="inline-block text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-white/15 text-white mb-3">
+        <div className="relative z-10 space-y-2">
+          <span className="inline-block text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-white/15 text-white">
             {t.aboutLegal}
           </span>
-          <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-            {LEGAL_CONFIG.appName}
+          <h1 className="pt-1">
+            <SmartCartLogo variant="full" tone="dark" size="lg" showTagline />
           </h1>
           <p className="text-xs sm:text-sm text-emerald-100 mt-1.5">
             {t.legalOwnerLabel}: <strong className="text-white">{LEGAL_CONFIG.ownerName}</strong>
@@ -122,6 +125,78 @@ export const AboutView: React.FC<AboutViewProps> = ({ onBackHome }) => {
           <li>{t.loyaltyTermVerifiedOnly}</li>
           <li>{t.loyaltyTermChanges}</li>
           <li>{t.loyaltyTermFraud}</li>
+        </ul>
+      </section>
+
+      {/* Photo credits */}
+      <section
+        aria-labelledby="about-photo-credits-heading"
+        className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4"
+      >
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+            <Camera className="w-4 h-4" />
+          </div>
+          <div>
+            <h2
+              id="about-photo-credits-heading"
+              className="text-base font-bold text-slate-900 dark:text-white"
+            >
+              {t.photoCreditsTitle}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.photoCreditsIntro}
+            </p>
+          </div>
+        </div>
+
+        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {PHOTO_CREDITS.map((credit) => {
+            const hasSafeUrl = isSafeCreditUrl(credit.sourceUrl);
+            return (
+              <li
+                key={credit.id}
+                className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1.5 text-xs"
+              >
+                <p className="font-bold text-slate-900 dark:text-white">
+                  {isSw ? credit.labelSw : credit.labelEn}
+                </p>
+                <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                  {t.photoCreditFilesLabel}: {credit.files.join(', ')}
+                </p>
+                <p className="text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold">{t.photoCreditPhotographerLabel}:</span>{' '}
+                  {credit.photographer}
+                </p>
+                <p className="text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold">{t.photoCreditSourceLabel}:</span>{' '}
+                  {credit.sourceSite}
+                </p>
+                <p className="text-slate-700 dark:text-slate-300 break-all">
+                  <span className="font-semibold">{t.photoCreditUrlLabel}:</span>{' '}
+                  {hasSafeUrl ? (
+                    <a
+                      href={credit.sourceUrl.trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-emerald-700 dark:text-emerald-400 hover:underline"
+                    >
+                      <span>{credit.sourceUrl.trim()}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    </a>
+                  ) : (
+                    <span className="font-mono text-slate-500 dark:text-slate-400">
+                      {credit.sourceUrl}
+                    </span>
+                  )}
+                </p>
+                <p className="text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold">{t.photoCreditLicenseLabel}:</span>{' '}
+                  {credit.license}
+                </p>
+              </li>
+            );
+          })}
         </ul>
       </section>
     </div>

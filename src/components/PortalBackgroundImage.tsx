@@ -35,8 +35,8 @@ export function usePreloadPortalSignInImage(portal: VisualPortal): void {
     const link = document.createElement('link');
     link.rel = 'preload';
     link.as = 'image';
-    if (picked.isResponsiveWebp) {
-      link.type = 'image/webp';
+    link.type = 'image/webp';
+    if (picked.mobileUrl !== picked.desktopUrl) {
       link.setAttribute('imagesrcset', `${picked.mobileUrl} 800w, ${picked.desktopUrl} 1600w`);
       link.setAttribute('imagesizes', '100vw');
     } else {
@@ -60,8 +60,8 @@ interface PortalBackgroundImageProps {
 }
 
 /**
- * Renders a real bundled retail/workspace photograph (or user-supplied WebP override)
- * with WCAG AA measured contrast scrims, falling back to the CSS portal gradient on load error.
+ * Renders real WebP photographs from src/assets/images/photos/ (-800.webp & -1600.webp)
+ * with contrast scrims, falling back to the plain brand-colour portal gradient when missing.
  */
 export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
   portal,
@@ -88,6 +88,11 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
       : selectedPhoto.scrimClass || SCRIM_BY_PORTAL[portal]
     : SCRIM_BY_PORTAL[portal];
 
+  const responsiveSrcSet =
+    selectedPhoto && selectedPhoto.mobileUrl !== selectedPhoto.desktopUrl
+      ? `${selectedPhoto.mobileUrl} 800w, ${selectedPhoto.desktopUrl} 1600w`
+      : undefined;
+
   return (
     <div
       aria-hidden="true"
@@ -101,30 +106,16 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
     >
       {showPhoto && selectedPhoto && (
         <>
-          {selectedPhoto.isResponsiveWebp ? (
-            <picture>
-              <source
-                type="image/webp"
-                srcSet={`${selectedPhoto.mobileUrl} 800w, ${selectedPhoto.desktopUrl} 1600w`}
-                sizes={sizes}
-              />
-              <img
-                src={selectedPhoto.mobileUrl}
-                alt={altText}
-                width={selectedPhoto.width}
-                height={selectedPhoto.height}
-                loading={priority ? 'eager' : 'lazy'}
-                decoding="async"
-                fetchPriority={priority ? 'high' : 'auto'}
-                referrerPolicy="no-referrer"
-                onError={() => setHasError(true)}
-                style={{ objectPosition: selectedPhoto.objectPosition }}
-                className="w-full h-full object-cover"
-              />
-            </picture>
-          ) : (
+          <picture>
+            <source
+              type="image/webp"
+              srcSet={responsiveSrcSet || selectedPhoto.desktopUrl}
+              sizes={responsiveSrcSet ? sizes : undefined}
+            />
             <img
-              src={selectedPhoto.desktopUrl}
+              src={selectedPhoto.mobileUrl}
+              srcSet={responsiveSrcSet}
+              sizes={responsiveSrcSet ? sizes : undefined}
               alt={altText}
               width={selectedPhoto.width}
               height={selectedPhoto.height}
@@ -136,7 +127,7 @@ export const PortalBackgroundImage: React.FC<PortalBackgroundImageProps> = ({
               style={{ objectPosition: selectedPhoto.objectPosition }}
               className="w-full h-full object-cover"
             />
-          )}
+          </picture>
           <div className={`absolute inset-0 ${scrimClass}`} />
         </>
       )}

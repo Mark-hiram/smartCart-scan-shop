@@ -25,6 +25,8 @@ import { GoodbyeScreen } from './components/GoodbyeScreen';
 import { PortalBackgroundImage } from './components/PortalBackgroundImage';
 import { UnlockSettingsModal } from './components/UnlockSettingsModal';
 import { QuickLockOverlay, LockedAccountContext } from './components/QuickLockOverlay';
+import { PWAInstallBanner } from './components/PWAInstallBanner';
+import { SmartCartLogo } from './components/SmartCartLogo';
 import { ShopperTab } from './components/BottomNav';
 import {
   readWelcomeDismissed,
@@ -179,6 +181,7 @@ function AppContent() {
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
+        reg.update().catch(() => {});
         if (reg.waiting && navigator.serviceWorker.controller) {
           setWaitingWorker(reg.waiting);
         }
@@ -440,9 +443,12 @@ function AppContent() {
         <div className="fixed inset-0 z-0 pointer-events-none">
           <PortalBackgroundImage portal={resolvedThemePortal} variant="backdrop" ambient priority />
         </div>
-        <div className="relative z-10 flex flex-col items-center gap-3">
-          <div className="w-10 h-10 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">Loading Smart Cart...</p>
+        <div className="relative z-10 flex flex-col items-center gap-4 px-4">
+          <SmartCartLogo variant="full" tone="auto" size="lg" showTagline />
+          <div className="flex items-center gap-2.5">
+            <div className="w-5 h-5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">Loading Smart Cart...</p>
+          </div>
         </div>
       </div>
     );
@@ -529,6 +535,9 @@ function AppContent() {
         isDarkMode={isDarkMode}
         onToggleDarkMode={() => setIsDarkMode((prev) => !prev)}
       />
+
+      {/* Custom Install App Banner for iOS & Android (auto-hides if already installed) */}
+      {!showWelcome && !goodbyeData && !isAdminRoute && !lockedAccount && <PWAInstallBanner />}
 
       {/* Main Content Area */}
       <main className="relative z-10 flex-1 flex flex-col">
@@ -729,7 +738,7 @@ function AppContent() {
             displayName: user.name,
             portal: portalForUser,
             hasFingerprint: Boolean(user.hasFingerprintUnlock),
-            hasVoice: Boolean(user.hasVoiceUnlock),
+            hasVoice: (user.role === 'shopper' || user.role === 'staff') && Boolean(user.hasVoiceUnlock),
           };
           setIsUnlockModalOpen(false);
           logout();

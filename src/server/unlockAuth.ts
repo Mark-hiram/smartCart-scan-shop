@@ -355,6 +355,60 @@ export function verifyWebAuthnAssertion(params: {
   return { verified: true, nextCounter };
 }
 
+export function isVoiceUnlockAllowedForRole(role: string): boolean {
+  return role === 'shopper' || role === 'staff';
+}
+
+export function isVoiceUnlockAllowedForPortal(portal: string): boolean {
+  return portal === 'shopper' || portal === 'staff';
+}
+
+const COMMON_VOICE_PASSPHRASES = new Set([
+  'open sesame please',
+  'open sesame now',
+  'open the door',
+  'open the app',
+  'open smart cart',
+  'unlock my phone',
+  'unlock the phone',
+  'unlock my app',
+  'unlock smart cart',
+  'unlock the cart',
+  'unlock my account',
+  'let me in now',
+  'let me in please',
+  'hello smart cart',
+  'hello world test',
+  'hello how are you',
+  'good morning world',
+  'good morning everyone',
+  'welcome to smart cart',
+  'welcome to smartcart',
+  'one two three',
+  'one two three four',
+  'one two three four five',
+  'zero one two three',
+  '123 456 789',
+  'password one two',
+  'my voice is my password',
+  'my secret passphrase',
+  'secret voice phrase',
+  'voice unlock phrase',
+  'smart cart unlock',
+  'i love shopping',
+  'test test test',
+  'qwerty asdf zxcv',
+  'abcd efgh ijkl',
+  'fungua smart cart',
+  'fungua programu sasa',
+  'habari za asubuhi',
+  'habari ya asubuhi',
+  'karibu smart cart',
+  'jambo smart cart',
+  'neno la siri',
+  'fungua akaunti yangu',
+]);
+
 export function normalizeVoicePassphrase(phrase: string): string {
   return String(phrase || '')
     .normalize('NFKC')
@@ -371,11 +425,20 @@ export function validateVoicePassphrase(phrase: string): {
   error?: string;
 } {
   const normalized = normalizeVoicePassphrase(phrase);
-  if (normalized.length < 6) {
+  const words = normalized.split(' ').filter(Boolean);
+
+  if (normalized.length < 12) {
     return {
       valid: false,
       normalized,
-      error: 'Voice unlock phrase must be at least 6 characters (e.g. a two- or three-word phrase).',
+      error: 'Voice unlock phrase must be at least 12 characters long.',
+    };
+  }
+  if (words.length < 3) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Voice unlock phrase must contain at least 3 words.',
     };
   }
   if (normalized.length > 120) {
@@ -383,6 +446,20 @@ export function validateVoicePassphrase(phrase: string): {
       valid: false,
       normalized,
       error: 'Voice unlock phrase is too long (maximum 120 characters).',
+    };
+  }
+  if (new Set(words).size < 2) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Voice unlock phrase is too repetitive. Please choose a less predictable phrase.',
+    };
+  }
+  if (COMMON_VOICE_PASSPHRASES.has(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: 'That phrase is too common and easy to guess. Please choose a unique phrase.',
     };
   }
   return { valid: true, normalized };
@@ -397,7 +474,8 @@ export function extractVoiceTranscriptCandidates(
   for (const item of rawList) {
     if (typeof item !== 'string') continue;
     const norm = normalizeVoicePassphrase(item);
-    if (norm.length >= 4) {
+    const words = norm.split(' ').filter(Boolean);
+    if (norm.length >= 12 && words.length >= 3) {
       seen.add(norm);
     }
   }

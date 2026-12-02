@@ -1,119 +1,205 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
-import React from 'react';
+import React, { useId } from 'react';
 import { useTranslation } from '../utils/i18n';
-import fullLogoUrl from '../assets/logo/smartcart-full.svg';
-import monoDarkLogoUrl from '../assets/logo/smartcart-mono-dark.svg';
+
+export type SmartCartLogoVariant = 'icon' | 'full';
+export type SmartCartLogoTone = 'auto' | 'light' | 'dark';
+export type SmartCartLogoSize = 'sm' | 'md' | 'lg';
+
+export interface SmartCartLogoProps {
+  variant?: SmartCartLogoVariant;
+  tone?: SmartCartLogoTone;
+  size?: SmartCartLogoSize;
+  showTagline?: boolean;
+  tagline?: string;
+  subtitle?: string;
+  subtitleClassName?: string;
+  hideWordmarkOnMobile?: boolean;
+  className?: string;
+  iconClassName?: string;
+  decorative?: boolean;
+}
+
+const ICON_SIZE_CLASSES: Record<SmartCartLogoSize, string> = {
+  sm: 'w-8 h-8',
+  md: 'w-10 h-10',
+  lg: 'w-12 h-12 sm:w-14 sm:h-14',
+};
+
+const TITLE_SIZE_CLASSES: Record<SmartCartLogoSize, string> = {
+  sm: 'text-sm sm:text-base',
+  md: 'text-lg sm:text-xl',
+  lg: 'text-2xl sm:text-3xl',
+};
+
+/**
+ * Inline brand SVG mark + optional Smart Cart wordmark & tagline.
+ * Dark navy rounded square (#1E293B -> #0B1220), teal-green cart outline (#34D399 -> #14B8A6),
+ * gold (#FBBF24) tick inside basket, and two teal wheels.
+ */
+export const SmartCartLogo: React.FC<SmartCartLogoProps> = ({
+  variant = 'full',
+  tone = 'auto',
+  size = 'md',
+  showTagline = false,
+  tagline = 'Scan. Know. Shop smart.',
+  subtitle,
+  subtitleClassName = 'text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium',
+  hideWordmarkOnMobile = false,
+  className = '',
+  iconClassName,
+  decorative = false,
+}) => {
+  const { t } = useTranslation();
+  const rawId = useId().replace(/:/g, '');
+  const bgGradId = `scNavyBg-${rawId}`;
+  const cartGradId = `scTealCart-${rawId}`;
+
+  const smartTextClass =
+    tone === 'dark'
+      ? 'text-white'
+      : tone === 'light'
+      ? 'text-[#0F172A]'
+      : 'text-[#0F172A] dark:text-white';
+
+  const cartTextClass =
+    tone === 'dark'
+      ? 'text-[#34D399]'
+      : tone === 'light'
+      ? 'text-[#059669]'
+      : 'text-[#059669] dark:text-[#34D399]';
+
+  const taglineColorClass =
+    tone === 'dark'
+      ? 'text-slate-300'
+      : tone === 'light'
+      ? 'text-slate-500'
+      : 'text-slate-500 dark:text-slate-400';
+
+  const resolvedIconClass = iconClassName || ICON_SIZE_CLASSES[size];
+
+  const iconSvg = (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 64 64"
+      fill="none"
+      role={decorative || variant === 'full' ? undefined : 'img'}
+      aria-hidden={decorative || variant === 'full' ? true : undefined}
+      aria-label={decorative || variant === 'full' ? undefined : t.logoAlt}
+      className={`${resolvedIconClass} shrink-0`}
+    >
+      <defs>
+        <linearGradient id={bgGradId} x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#1E293B" />
+          <stop offset="100%" stopColor="#0B1220" />
+        </linearGradient>
+        <linearGradient id={cartGradId} x1="12" y1="16" x2="52" y2="46" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#34D399" />
+          <stop offset="100%" stopColor="#14B8A6" />
+        </linearGradient>
+      </defs>
+
+      {/* Dark navy rounded square container */}
+      <rect x="2" y="2" width="60" height="60" rx="16" fill={`url(#${bgGradId})`} />
+
+      {/* Shopping cart outline in teal-green gradient */}
+      <path
+        d="M12.5 18.5H19L23.5 40.5H45.5L50.5 23.5H20.8"
+        stroke={`url(#${cartGradId})`}
+        strokeWidth="3.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Gold #FBBF24 verification tick inside the basket */}
+      <path
+        d="M28.5 31.8L33 36.2L41.8 27"
+        stroke="#FBBF24"
+        strokeWidth="3.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Two teal wheels */}
+      <circle cx="26.5" cy="48.5" r="3.6" fill="#14B8A6" />
+      <circle cx="42.5" cy="48.5" r="3.6" fill="#14B8A6" />
+    </svg>
+  );
+
+  if (variant === 'icon') {
+    return iconSvg;
+  }
+
+  return (
+    <span className={`inline-flex items-center gap-2.5 sm:gap-3 shrink-0 ${className}`}>
+      {iconSvg}
+      <span
+        className={`${
+          hideWordmarkOnMobile ? 'hidden sm:flex' : 'flex'
+        } flex-col text-left leading-tight`}
+      >
+        <span
+          aria-label={decorative ? undefined : t.logoAlt}
+          className={`${TITLE_SIZE_CLASSES[size]} font-black tracking-tight whitespace-nowrap`}
+        >
+          <span className={smartTextClass}>Smart</span>{' '}
+          <span className={cartTextClass}>Cart</span>
+        </span>
+        {subtitle && <span className={subtitleClassName}>{subtitle}</span>}
+        {showTagline && tagline && (
+          <span className={`text-[11px] sm:text-xs font-medium mt-0.5 ${taglineColorClass}`}>
+            {tagline}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+};
 
 interface SmartCartMarkProps {
   className?: string;
   decorative?: boolean;
 }
 
-/**
- * Inline brand mark SVG for crisp first paint in headers and compact footers.
- */
 export const SmartCartMark: React.FC<SmartCartMarkProps> = ({
   className = 'w-8 h-8',
   decorative = false,
-}) => {
-  const { t } = useTranslation();
-
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width="32"
-      height="32"
-      viewBox="0 0 64 64"
-      fill="none"
-      role={decorative ? undefined : 'img'}
-      aria-hidden={decorative ? true : undefined}
-      aria-label={decorative ? undefined : t.logoAlt}
-      className={className}
-    >
-      <defs>
-        <linearGradient id="scHdrMarkBg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#059669" />
-          <stop offset="100%" stopColor="#0F766E" />
-        </linearGradient>
-      </defs>
-      <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#scHdrMarkBg)" />
-      <path
-        d="M13 18H19.5L23.5 39.5H45.5L50 24.5H21.5"
-        stroke="#FFFFFF"
-        strokeWidth="3.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <rect x="27" y="27.5" width="2.8" height="8.5" rx="1.2" fill="#D1FAE5" />
-      <rect x="32.2" y="27.5" width="4.4" height="8.5" rx="1.2" fill="#FFFFFF" />
-      <rect x="39" y="27.5" width="2.6" height="8.5" rx="1.2" fill="#D1FAE5" />
-      <path d="M23.5 31.8H44.5" stroke="#FBBF24" strokeWidth="2.2" strokeLinecap="round" />
-      <circle cx="26.5" cy="46.5" r="3.4" fill="#FFFFFF" />
-      <circle cx="42.5" cy="46.5" r="3.4" fill="#FFFFFF" />
-    </svg>
-  );
-};
+}) => (
+  <SmartCartLogo
+    variant="icon"
+    iconClassName={className}
+    decorative={decorative}
+  />
+);
 
 interface SmartCartHeaderLogoProps {
   subtitle?: string;
   subtitleClassName?: string;
 }
 
-/**
- * Responsive header logo: inline mark only on narrow phones (<640px),
- * full mark + wordmark lockup on wider screens.
- */
 export const SmartCartHeaderLogo: React.FC<SmartCartHeaderLogoProps> = ({
   subtitle,
-  subtitleClassName = 'text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium',
-}) => {
-  const { t } = useTranslation();
+  subtitleClassName,
+}) => (
+  <SmartCartLogo
+    variant="full"
+    size="sm"
+    tone="auto"
+    hideWordmarkOnMobile
+    subtitle={subtitle}
+    subtitleClassName={subtitleClassName}
+    iconClassName="w-8 h-8 sm:w-9 sm:h-9 drop-shadow-xs"
+  />
+);
 
-  return (
-    <span className="inline-flex items-center gap-2 sm:gap-2.5 shrink-0">
-      <SmartCartMark
-        className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 drop-shadow-xs"
-        decorative
-      />
-      <span className="hidden sm:flex flex-col text-left leading-tight">
-        <span
-          aria-label={t.logoAlt}
-          className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap"
-        >
-          Smart <span className="text-emerald-600 dark:text-emerald-400">Cart</span>
-        </span>
-        {subtitle && <span className={subtitleClassName}>{subtitle}</span>}
-      </span>
-    </span>
-  );
-};
-
-/**
- * Centred large sign-in logo lazy-loaded above portal sign-in forms.
- * Fixed h-14 container guarantees zero cumulative layout shift while loading.
- */
-export const SmartCartSignInLogo: React.FC = () => {
-  const { t } = useTranslation();
-
-  return (
-    <div className="flex justify-center items-center h-14 mb-2 select-none">
-      <img
-        src={fullLogoUrl}
-        alt={t.logoAlt}
-        width={224}
-        height={56}
-        decoding="async"
-        className="h-12 sm:h-14 w-auto block dark:hidden"
-      />
-      <img
-        src={monoDarkLogoUrl}
-        alt={t.logoAlt}
-        width={224}
-        height={56}
-        decoding="async"
-        className="h-12 sm:h-14 w-auto hidden dark:block"
-      />
-    </div>
-  );
-};
+export const SmartCartSignInLogo: React.FC = () => (
+  <div className="flex justify-center items-center mb-3 select-none">
+    <SmartCartLogo
+      variant="full"
+      size="lg"
+      tone="auto"
+      showTagline
+    />
+  </div>
+);

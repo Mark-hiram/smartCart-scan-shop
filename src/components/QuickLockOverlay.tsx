@@ -17,6 +17,7 @@ import { useTranslation } from '../utils/i18n';
 import { PortalBackgroundImage } from './PortalBackgroundImage';
 import { SmartCartSignInLogo } from './SmartCartLogo';
 import {
+  isVoiceUnlockAllowedForPortalClient,
   isWebAuthnSupported,
   verifyFingerprintUnlock,
   verifyVoiceUnlock,
@@ -59,6 +60,7 @@ export const QuickLockOverlay: React.FC<QuickLockOverlayProps> = ({
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const webauthnSupported = isWebAuthnSupported();
   const speechSupported = isSpeechRecognitionSupported();
+  const voiceAllowed = isVoiceUnlockAllowedForPortalClient(lockedAccount.portal);
 
   const stopMic = () => {
     try {
@@ -196,7 +198,7 @@ export const QuickLockOverlay: React.FC<QuickLockOverlayProps> = ({
             {t.lockScreenTitle}
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            {t.lockScreenSubtitle}{' '}
+            {voiceAllowed ? t.lockScreenSubtitle : t.fingerprintOnlyLockSubtitle}{' '}
             <strong className="text-slate-900 dark:text-white">{lockedAccount.displayName}</strong>
           </p>
           <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -212,7 +214,7 @@ export const QuickLockOverlay: React.FC<QuickLockOverlayProps> = ({
         )}
 
         {/* Primary Quick Unlock Action Buttons */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className={`grid grid-cols-1 gap-2.5 ${webauthnSupported && voiceAllowed ? 'sm:grid-cols-2' : ''}`}>
           {webauthnSupported && (
             <button
               type="button"
@@ -224,30 +226,32 @@ export const QuickLockOverlay: React.FC<QuickLockOverlayProps> = ({
               <span>{t.unlockWithFingerprintBtn}</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              if (speechSupported) {
-                startVoiceListen();
-              } else {
-                setUnlockMode('voice');
-                setErrorMsg(null);
-              }
-            }}
-            disabled={isVerifying}
-            className={`min-h-[48px] px-4 rounded-2xl font-bold text-xs flex items-center justify-center gap-2 transition disabled:opacity-60 ${
-              isListening
-                ? 'bg-rose-600 text-white animate-pulse motion-reduce:animate-none'
-                : 'bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white border border-slate-700'
-            }`}
-          >
-            {isListening ? <MicOff className="w-4 h-4 shrink-0" /> : <Mic className="w-4 h-4 shrink-0" />}
-            <span>{isListening ? t.voiceStopListeningBtn : t.unlockWithVoiceBtn}</span>
-          </button>
+          {voiceAllowed && (
+            <button
+              type="button"
+              onClick={() => {
+                if (speechSupported) {
+                  startVoiceListen();
+                } else {
+                  setUnlockMode('voice');
+                  setErrorMsg(null);
+                }
+              }}
+              disabled={isVerifying}
+              className={`min-h-[48px] px-4 rounded-2xl font-bold text-xs flex items-center justify-center gap-2 transition disabled:opacity-60 ${
+                isListening
+                  ? 'bg-rose-600 text-white animate-pulse motion-reduce:animate-none'
+                  : 'bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white border border-slate-700'
+              }`}
+            >
+              {isListening ? <MicOff className="w-4 h-4 shrink-0" /> : <Mic className="w-4 h-4 shrink-0" />}
+              <span>{isListening ? t.voiceStopListeningBtn : t.unlockWithVoiceBtn}</span>
+            </button>
+          )}
         </div>
 
         {/* Voice phrase verification panel */}
-        {unlockMode === 'voice' && (
+        {voiceAllowed && unlockMode === 'voice' && (
           <form
             onSubmit={(e) => {
               e.preventDefault();

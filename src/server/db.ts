@@ -347,6 +347,14 @@ export class Database {
           parsed.voiceUnlockProfiles = {};
           needsSave = true;
         }
+        if (Array.isArray(parsed.users) && parsed.voiceUnlockProfiles) {
+          for (const u of parsed.users) {
+            if ((u?.role === 'admin' || u?.role === 'owner') && parsed.voiceUnlockProfiles[u.id]) {
+              delete parsed.voiceUnlockProfiles[u.id];
+              needsSave = true;
+            }
+          }
+        }
         if (!parsed.passwords) parsed.passwords = {};
 
         // Purge legacy demo users & hardcoded seed admin
@@ -583,6 +591,12 @@ export function validateDatabaseBackupPayload(
     securityEvents: Array.isArray(obj.securityEvents) ? (obj.securityEvents as SecurityTelemetryEvent[]) : [],
     productIssues: Array.isArray(obj.productIssues) ? (obj.productIssues as ProductIssueRecord[]) : [],
   };
+
+  for (const u of users) {
+    if ((u?.role === 'admin' || u?.role === 'owner') && normalized.voiceUnlockProfiles[u.id]) {
+      delete normalized.voiceUnlockProfiles[u.id];
+    }
+  }
 
   return { valid: true, data: normalized };
 }

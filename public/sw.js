@@ -1,5 +1,5 @@
 // Smart Cart Service Worker — Offline & Flaky-Network Caching for Critical Assets, Images, and Fonts
-const CACHE_VERSION = 'v13';
+const CACHE_VERSION = 'v14';
 const STATIC_CACHE = `smartcart-static-${CACHE_VERSION}`;
 const FONTS_CACHE = `smartcart-fonts-${CACHE_VERSION}`;
 const IMAGES_CACHE = `smartcart-images-${CACHE_VERSION}`;
@@ -87,10 +87,22 @@ function isPublicCatalogApi(url) {
   return PUBLIC_CATALOG_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
 }
 
+function isViteDevRequest(url) {
+  return (
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@') ||
+    /\.(?:ts|tsx|jsx)(?:\?.*)?$/i.test(url.pathname) ||
+    url.searchParams.has('v') ||
+    url.searchParams.has('t')
+  );
+}
+
 function isCriticalStaticAsset(request, url) {
   if (url.origin !== self.location.origin) return false;
   if (url.pathname === '/sw.js') return false;
   if (url.pathname.startsWith('/api/')) return false;
+  if (isViteDevRequest(url)) return false;
   if (
     request.destination === 'script' ||
     request.destination === 'style' ||
@@ -107,6 +119,7 @@ function isCriticalStaticAsset(request, url) {
 
 // Install: Pre-cache critical shell assets and icons resiliently
 self.addEventListener('install', (event) => {
+  self.skipWaiting();
   event.waitUntil(
     caches.open(STATIC_CACHE).then(async (cache) => {
       await Promise.allSettled(
@@ -150,8 +163,13 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Only handle HTTP/HTTPS GET requests; never cache service worker itself
-  if (!url.protocol.startsWith('http') || request.method !== 'GET' || url.pathname === '/sw.js') {
+  // Only handle HTTP/HTTPS GET requests; never cache service worker itself or Vite dev modules
+  if (
+    !url.protocol.startsWith('http') ||
+    request.method !== 'GET' ||
+    url.pathname === '/sw.js' ||
+    isViteDevRequest(url)
+  ) {
     return;
   }
 
