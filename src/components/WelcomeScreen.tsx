@@ -97,16 +97,16 @@ const RunningTotalHighlightIcon: React.FC<{ animated: boolean }> = ({ animated }
     className="relative flex items-center justify-center w-5 h-5"
   >
     <span className="w-[18px] h-[18px] rounded-[5px] border-[1.7px] border-emerald-300 bg-slate-950/35 flex flex-col items-center justify-center overflow-hidden">
-      <span className="h-[10px] w-full overflow-hidden flex justify-center">
+      <span className="h-[10px] w-full overflow-hidden flex items-start justify-center">
         <span
           className={`flex flex-col items-center font-mono text-[8px] font-bold leading-[10px] tabular-nums text-amber-300 ${
             animated ? 'welcome-total-strip' : ''
           }`}
         >
-          <span>12</span>
-          <span>48</span>
-          <span>95</span>
-          <span>12</span>
+          <span className="h-[10px]">12</span>
+          <span className="h-[10px]">48</span>
+          <span className="h-[10px]">95</span>
+          <span className="h-[10px]">12</span>
         </span>
       </span>
     </span>
@@ -358,24 +358,23 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3"
           >
             {highlights.map(({ key, icon, label }, idx) => (
-              <li
-                key={key}
-                tabIndex={0}
-                className={`rounded-2xl border border-white/15 bg-white/8 hover:bg-white/12 hover:border-emerald-300/40 px-3.5 py-3 shadow-sm hover:shadow-md hover:-translate-y-1 focus-visible:-translate-y-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 transition-[transform,background-color,border-color,box-shadow] duration-200 ${enterCardClass(
-                  idx
-                )}`}
-              >
+              <li key={key} className={enterCardClass(idx)}>
                 <div
-                  className={`flex sm:flex-col items-center sm:text-center gap-3 sm:gap-2 w-full ${floatCardClass(
-                    idx
-                  )}`}
+                  tabIndex={0}
+                  className="h-full rounded-2xl border border-white/15 bg-white/8 hover:bg-white/12 hover:border-emerald-300/40 px-3.5 py-3 shadow-sm hover:shadow-md hover:-translate-y-1 focus-visible:-translate-y-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 transition-[transform,background-color,border-color,box-shadow] duration-200"
                 >
-                  <span className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
-                    {icon}
-                  </span>
-                  <span className="text-xs sm:text-[13px] font-semibold text-white leading-snug">
-                    {label}
-                  </span>
+                  <div
+                    className={`flex sm:flex-col items-center sm:text-center gap-3 sm:gap-2 w-full ${floatCardClass(
+                      idx
+                    )}`}
+                  >
+                    <span className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
+                      {icon}
+                    </span>
+                    <span className="text-xs sm:text-[13px] font-semibold text-white leading-snug">
+                      {label}
+                    </span>
+                  </div>
                 </div>
               </li>
             ))}

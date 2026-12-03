@@ -444,10 +444,6 @@
   .welcome-card-enter-2,
   .welcome-cta-enter,
   .welcome-footer-enter,
-  .welcome-blob-1,
-  .welcome-blob-2,
-  .welcome-blob-3,
-  .welcome-cta-glow,
   .welcome-arrow-nudge,
   .welcome-card-float-0,
   .welcome-card-float-1,
@@ -455,13 +451,21 @@
   .welcome-scan-sweep,
   .welcome-total-strip,
   .welcome-star-twinkle,
-  .welcome-cart-patrol,
-  .welcome-ripple,
   .welcome-exit {
     animation: none !important;
     transition: none !important;
     transform: none !important;
     opacity: 1 !important;
+  }
+
+  .welcome-blob-1,
+  .welcome-blob-2,
+  .welcome-blob-3,
+  .welcome-cta-glow,
+  .welcome-cart-patrol,
+  .welcome-ripple {
+    animation: none !important;
+    display: none !important;
   }
 
   .welcome-tick-draw {
