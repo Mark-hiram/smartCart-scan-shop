@@ -13,6 +13,7 @@ const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-unlock-test-'));
 const TEST_DB_PATH = path.join(TMP_DIR, 'smartcart_unlock_db.json');
 const ADMIN_SETUP_KEY = `UnlockSetupKey_${crypto.randomBytes(10).toString('hex')}`;
+const ID_ENCRYPTION_KEY = `TestIdEncKey_${crypto.randomBytes(16).toString('hex')}`;
 
 let serverProc: ChildProcess | null = null;
 
@@ -228,6 +229,7 @@ function startTestServer(port: number): { proc: ChildProcess; logsRef: { text: s
       PORT: String(port),
       DB_PATH: TEST_DB_PATH,
       ADMIN_SETUP_KEY,
+      ID_ENCRYPTION_KEY,
       DEMO_MODE: 'false',
       TRUST_PROXY: 'true',
       NODE_ENV: 'production',

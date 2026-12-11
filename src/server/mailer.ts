@@ -36,8 +36,8 @@ function getCurrentUtcDay(): string {
 
 function getEmailDailyCap(): number {
   const raw = process.env.EMAIL_DAILY_CAP;
-  const parsed = raw ? parseInt(raw, 10) : NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 200;
+  const parsed = raw !== undefined && raw.trim() !== '' ? parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 200;
 }
 
 export function normalizeAndValidateEmail(raw: string): string | null {
@@ -128,11 +128,11 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
 
   const provider = (process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
 
-  // Fallback when EMAIL_PROVIDER is unset
-  if (!provider) {
+  // Fallback when EMAIL_PROVIDER is unset or explicitly set to "none"
+  if (!provider || provider === 'none') {
     recordRecipientSend(normalizedTo);
     if (process.env.NODE_ENV === 'production') {
-      console.log(`[EMAIL FALLBACK] Provider unset; skipped dispatch to ${normalizedTo} (Subject: ${input.subject})`);
+      console.log(`[EMAIL FALLBACK] Provider disabled (${provider || 'unset'}); skipped dispatch to ${normalizedTo} (Subject: ${input.subject})`);
     } else {
       console.log(`[EMAIL DEV FALLBACK] To: ${normalizedTo} | Subject: ${input.subject}\n${input.textBody}`);
     }

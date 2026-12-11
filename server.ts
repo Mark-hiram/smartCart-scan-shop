@@ -271,9 +271,14 @@ interface FailedAttemptRecord {
 }
 const memoryFailedAttempts = new Map<string, FailedAttemptRecord>();
 
+function isTrustProxyEnabled(): boolean {
+  const val = (process.env.TRUST_PROXY || '').trim().toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
 // IP Rate Limiting helper
 function getClientIp(req: Request): string {
-  if (process.env.TRUST_PROXY === 'true') {
+  if (isTrustProxyEnabled()) {
     const forwarded = req.headers['x-forwarded-for'];
     if (typeof forwarded === 'string') {
       return forwarded.split(',')[0].trim();
@@ -585,7 +590,7 @@ function cleanupExpiredSessions() {
 }
 setInterval(cleanupExpiredSessions, 15 * 60 * 1000).unref();
 
-if (process.env.TRUST_PROXY === 'true') {
+if (isTrustProxyEnabled()) {
   app.set('trust proxy', 1);
 }
 
@@ -8506,19 +8511,24 @@ app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) =>
     freeDiskBytes = null;
   }
 
+  const isProd = process.env.NODE_ENV === 'production';
   const normalizedPath = dbPath.replace(/\\/g, '/');
   const isTempDir = normalizedPath.startsWith('/tmp/') || normalizedPath.startsWith('/var/tmp/');
+  const isOnPersistentMount = normalizedPath === '/var/data' || normalizedPath.startsWith('/var/data/');
   const isDbWritable = dbStorage.isDbWritable;
   const inMemoryOnly = dbStorage.inMemoryOnly;
-  const isPersistentStorageLikely = isDbWritable && !inMemoryOnly && !isTempDir;
+  const isPersistentStorageLikely =
+    isDbWritable && !inMemoryOnly && !isTempDir && (!isProd || isOnPersistentMount);
   const storageStatusLabel = isPersistentStorageLikely ? 'Persistent storage' : 'Storage not persistent';
   const storageWarning =
     !isDbWritable || inMemoryOnly
       ? dbStorage.storageWarning ||
         'Storage not persistent: DB_PATH is not writable. Running with an in-memory database; attach a persistent disk or change DB_PATH.'
-      : isTempDir
-        ? 'Storage not persistent: Database is stored in a temporary directory; mount a persistent disk volume for production.'
-        : null;
+      : isProd && !isOnPersistentMount
+        ? 'Storage not persistent: DB_PATH is not on /var/data in production. Mount a persistent disk at /var/data and set DB_PATH=/var/data/smartcart-db.json.'
+        : isTempDir
+          ? 'Storage not persistent: Database is stored in a temporary directory; mount a persistent disk volume for production.'
+          : null;
 
   const now = Date.now();
   const cutoff24h = now - 24 * 60 * 60 * 1000;
@@ -8542,6 +8552,8 @@ app.get('/api/admin/health', requireAuth, requireRole(['admin']), (_req, res) =>
     isDbWritable,
     inMemoryOnly,
     isPersistentStorageLikely,
+    isPersistentDiskPath: isOnPersistentMount,
+    isProductionMode: isProd,
     storageStatusLabel,
     storageWarning,
     lastBackupAt: backupTelemetry.lastBackupAt,
@@ -10389,7 +10401,7 @@ app.post('/api/ai/chat', requireAuth, async (req, res) => {
 function validateProductionStartup() {
   if (process.env.NODE_ENV !== 'production') return;
 
-  const requiredVars = ['ADMIN_SETUP_KEY', 'DB_PATH', 'TRUST_PROXY'] as const;
+  const requiredVars = ['ADMIN_SETUP_KEY', 'ID_ENCRYPTION_KEY', 'DB_PATH', 'TRUST_PROXY'] as const;
   for (const name of requiredVars) {
     const val = process.env[name];
     if (!val || !val.trim()) {
@@ -10402,6 +10414,14 @@ function validateProductionStartup() {
   if (!adminSetupKey || adminSetupKey.length < 24) {
     console.error(
       '[Startup Config] Refusing to start in production: ADMIN_SETUP_KEY must be set and at least 24 characters long.'
+    );
+    fatal = true;
+  }
+
+  const idEncryptionKey = process.env.ID_ENCRYPTION_KEY?.trim() || '';
+  if (!idEncryptionKey || idEncryptionKey.length < 32) {
+    console.error(
+      '[Startup Config] Refusing to start in production: ID_ENCRYPTION_KEY must be set and at least 32 characters long.'
     );
     fatal = true;
   }

@@ -1,0 +1,53 @@
+services:
+  - type: web
+    name: smartcart
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: smartcart-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "false"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: SESSION_HOURS
+        value: "12"
+      - key: DB_PATH
+        value: /var/data/smartcart-db.json
+      - key: BACKUP_INTERVAL_HOURS
+        value: "24"
+      - key: BACKUP_KEEP
+        value: "7"
+      - key: AI_DAILY_CAP
+        value: "200"
+      - key: AI_USER_HOURLY_CAP
+        value: "10"
+      - key: AI_USER_DAILY_CAP
+        value: "30"
+      - key: EMAIL_PROVIDER
+        value: none
+      - key: EMAIL_DAILY_CAP
+        value: "0"
+      - key: ADMIN_SETUP_KEY
+        sync: false
+      - key: ID_ENCRYPTION_KEY
+        sync: false
+      - key: EMAIL_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: VITE_CONTACT_EMAIL
+        sync: false
+      - key: VITE_SUPPORT_PHONE
+        sync: false

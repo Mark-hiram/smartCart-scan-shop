@@ -1355,18 +1355,18 @@ export const AdminView: React.FC = () => {
           healthReport.inMemoryOnly) && (
           <div
             role="alert"
-            className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+            className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border-2 border-rose-400 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex flex-wrap items-center justify-between gap-3"
           >
             <div className="flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
               <div>
                 <p className="font-bold">
                   {healthReport.storageStatusLabel || t.storageWarningTitle}
                   {healthReport.lastBackupStatus === 'disabled' ? ' · Backups disabled' : ''}
                 </p>
-                <p className="mt-0.5 text-amber-900 dark:text-amber-200">
+                <p className="mt-0.5 text-rose-900 dark:text-rose-200">
                   {healthReport.storageWarning ||
-                    'Storage not persistent: Running without writable persistent disk storage.'}
+                    'Storage not persistent: Running without writable persistent disk storage on /var/data.'}
                 </p>
               </div>
             </div>
@@ -1374,7 +1374,7 @@ export const AdminView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setActiveTab('health')}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 transition"
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0 transition"
               >
                 {t.adminTabHealth}
               </button>
@@ -3289,13 +3289,20 @@ export const AdminView: React.FC = () => {
 
           {healthReport && (
             <>
-              {(healthReport.storageWarning || !healthReport.isPersistentStorageLikely || !healthReport.isDbWritable) && (
-                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              {(healthReport.storageWarning ||
+                !healthReport.isPersistentStorageLikely ||
+                !healthReport.isDbWritable ||
+                healthReport.inMemoryOnly) && (
+                <div
+                  role="alert"
+                  className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border-2 border-rose-400 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex items-start gap-2.5"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
                   <div>
                     <p className="font-bold">{healthReport.storageStatusLabel || t.storageWarningTitle}</p>
-                    <p className="mt-0.5">
-                      {healthReport.storageWarning || 'Storage not persistent: Attach a persistent disk or change DB_PATH.'}
+                    <p className="mt-0.5 text-rose-900 dark:text-rose-200">
+                      {healthReport.storageWarning ||
+                        'Storage not persistent: Attach a persistent disk at /var/data or change DB_PATH.'}
                     </p>
                   </div>
                 </div>

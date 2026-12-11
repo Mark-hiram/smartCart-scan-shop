@@ -10,6 +10,7 @@ import net from 'node:net';
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-support-reset-test-'));
 const ADMIN_SETUP_KEY = `TestAdminSetupKey_${crypto.randomBytes(12).toString('hex')}`;
+const ID_ENCRYPTION_KEY = `TestIdEncKey_${crypto.randomBytes(16).toString('hex')}`;
 const makeTestSecret = (prefix: string) => `${prefix}_${crypto.randomBytes(8).toString('hex')}!9`;
 
 const activeProcs: ChildProcess[] = [];
@@ -99,6 +100,7 @@ function startServer(port: number, dbPath: string, logs: { stdout: string; stder
       TRUST_PROXY: 'true',
       DB_PATH: dbPath,
       ADMIN_SETUP_KEY,
+      ID_ENCRYPTION_KEY,
       GEMINI_API_KEY: '',
       EMAIL_PROVIDER: '',
     },

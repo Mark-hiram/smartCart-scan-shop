@@ -24,7 +24,8 @@
     "test:owner-cashier": "tsx scripts/owner-cashier-test.ts",
     "test:admin-platform": "tsx scripts/admin-platform-test.ts",
     "test:unlock": "tsx scripts/unlock-test.ts",
-    "test:app-verification": "tsx scripts/application-verification-test.ts"
+    "test:app-verification": "tsx scripts/application-verification-test.ts",
+    "test:launch": "tsx scripts/launch-readiness-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

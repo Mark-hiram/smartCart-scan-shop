@@ -1124,6 +1124,8 @@ export interface SystemHealthReport {
   isDbWritable: boolean;
   inMemoryOnly?: boolean;
   isPersistentStorageLikely: boolean;
+  isPersistentDiskPath?: boolean;
+  isProductionMode?: boolean;
   storageStatusLabel?: string;
   storageWarning: string | null;
   lastBackupAt: string | null;

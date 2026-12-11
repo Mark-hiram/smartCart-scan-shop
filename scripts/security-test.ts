@@ -11,6 +11,7 @@ const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-sec-test-'));
 const TEST_DB_PATH = path.join(TMP_DIR, 'nested', 'smartcart_test_db.json');
 const ADMIN_SETUP_KEY = `TestAdminSetupKey_${crypto.randomBytes(12).toString('hex')}`;
+const ID_ENCRYPTION_KEY = `TestIdEncKey_${crypto.randomBytes(16).toString('hex')}`;
 
 const makeTestSecret = (prefix: string) => `${prefix}_${crypto.randomBytes(8).toString('hex')}!9`;
 
@@ -100,6 +101,7 @@ async function runTests() {
       PORT: String(TEST_PORT),
       DB_PATH: TEST_DB_PATH,
       ADMIN_SETUP_KEY,
+      ID_ENCRYPTION_KEY,
       DEMO_MODE: 'false',
       TRUST_PROXY: 'true',
       NODE_ENV: 'production',
@@ -933,6 +935,7 @@ async function runTests() {
           NODE_ENV: 'production',
           DEMO_MODE: 'true',
           ADMIN_SETUP_KEY,
+          ID_ENCRYPTION_KEY,
           DB_PATH: path.join(TMP_DIR, 'refuse1.json'),
           TRUST_PROXY: 'true',
         },
@@ -968,6 +971,7 @@ async function runTests() {
           PORT: String(expPort),
           DB_PATH: expDb,
           ADMIN_SETUP_KEY,
+          ID_ENCRYPTION_KEY,
           DEMO_MODE: 'false',
           TRUST_PROXY: 'true',
           SESSION_HOURS: '0.00015', // ~0.54 seconds
@@ -1071,6 +1075,7 @@ async function runTests() {
           PORT: String(directPort),
           DB_PATH: path.join(TMP_DIR, 'direct_admin_db.json'),
           ADMIN_SETUP_KEY,
+          ID_ENCRYPTION_KEY,
           DEMO_MODE: 'false',
           TRUST_PROXY: 'true',
           NODE_ENV: 'production',
@@ -1130,6 +1135,7 @@ async function runTests() {
           PORT: String(envPort),
           DB_PATH: path.join(TMP_DIR, 'env_admin_db.json'),
           ADMIN_SETUP_KEY,
+          ID_ENCRYPTION_KEY,
           ADMIN_EMAIL: envEmail,
           ADMIN_PASSWORD: envPass,
           DEMO_MODE: 'false',

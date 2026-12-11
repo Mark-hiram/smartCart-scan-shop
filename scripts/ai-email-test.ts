@@ -19,6 +19,7 @@ interface CapturedEmail {
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-ai-email-test-'));
 const ADMIN_SETUP_KEY = `TestAdminSetupKey_${crypto.randomBytes(12).toString('hex')}`;
+const ID_ENCRYPTION_KEY = `TestIdEncKey_${crypto.randomBytes(16).toString('hex')}`;
 const EMAIL_API_KEY = `re_test_secret_${crypto.randomBytes(8).toString('hex')}`;
 const makeTestSecret = (prefix: string) => `${prefix}_${crypto.randomBytes(8).toString('hex')}!9`;
 
@@ -140,6 +141,7 @@ function spawnIsolatedServer(params: {
     PORT: String(params.port),
     DB_PATH: params.dbPath,
     ADMIN_SETUP_KEY,
+    ID_ENCRYPTION_KEY,
     DEMO_MODE: 'false',
     TRUST_PROXY: 'true',
     NODE_ENV: 'production',

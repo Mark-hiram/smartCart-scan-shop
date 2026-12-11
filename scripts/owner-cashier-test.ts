@@ -11,6 +11,7 @@ const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-owner-cashier-'));
 const TEST_DB_PATH = path.join(TMP_DIR, 'smartcart_owner_cashier_db.json');
 const ADMIN_SETUP_KEY = `TestAdminKey_${crypto.randomBytes(12).toString('hex')}`;
+const ID_ENCRYPTION_KEY = `TestIdEncKey_${crypto.randomBytes(16).toString('hex')}`;
 
 const makeSecret = (prefix: string) => `${prefix}_${crypto.randomBytes(8).toString('hex')}!9`;
 
@@ -93,6 +94,7 @@ async function runTests() {
       PORT: String(TEST_PORT),
       DB_PATH: TEST_DB_PATH,
       ADMIN_SETUP_KEY,
+      ID_ENCRYPTION_KEY,
       DEMO_MODE: 'false',
       TRUST_PROXY: 'true',
       NODE_ENV: 'production',

@@ -32,27 +32,23 @@ export const ALLOWED_DOC_TYPES: ApplicationDocType[] = [
 ];
 
 let fallbackEncryptionKey: Buffer | null = null;
-let missingKeyWarned = false;
 
 /**
  * Encryption / hashing strategy for applicant National ID or passport numbers:
- * - Encrypted payload (`nationalIdEncrypted`): AES-256-GCM using `ID_ENCRYPTION_KEY` (or a per-process CSPRNG key in dev/test).
+ * - Encrypted payload (`nationalIdEncrypted`): AES-256-GCM using `ID_ENCRYPTION_KEY` (required 32+ chars in production; temporary per-process CSPRNG key in dev/test).
  * - Keyed hash (`nationalIdHash`): HMAC-SHA256 for duplicate detection without decrypting or storing plaintext.
  * - Display (`nationalIdLast4`, `nationalIdMasked`): Last 4 characters masked (e.g. "••••5678") for Admin display only.
  */
 function getIdCryptoKey(): Buffer {
-  const envKey = process.env.ID_ENCRYPTION_KEY?.trim();
-  if (envKey && envKey.length >= 16) {
+  const envKey = process.env.ID_ENCRYPTION_KEY?.trim() || '';
+  if (envKey.length >= 32) {
     return crypto.createHash('sha256').update(envKey, 'utf8').digest();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ID_ENCRYPTION_KEY must be set and at least 32 characters long in production.');
   }
   if (!fallbackEncryptionKey) {
     fallbackEncryptionKey = crypto.randomBytes(32);
-    if (process.env.NODE_ENV === 'production' && !missingKeyWarned) {
-      missingKeyWarned = true;
-      console.warn(
-        '[SupermarketVerification] ID_ENCRYPTION_KEY is not set; using an ephemeral process key for National ID protection.'
-      );
-    }
   }
   return fallbackEncryptionKey;
 }
