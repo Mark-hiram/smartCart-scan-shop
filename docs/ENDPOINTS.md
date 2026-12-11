@@ -14,6 +14,9 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 - `priceCheckRateLimiter`: 25 requests / min / IP.
 - `shopperSearchRateLimiter`: 25 requests / min / user or IP.
 - `feedbackRateLimiter`: 5 requests / 15 min / user or IP.
+- `missingBarcodeReportIpLimiter` / `missingBarcodeReportUserLimiter`: 20 reports / day / shopper & IP.
+- `couponApplyIpLimiter` / `couponApplyUserLimiter`: 15 coupon attempts / 15 min / shopper & IP.
+- `sharedCartJoinIpLimiter` / `sharedCartJoinUserLimiter`: 15 shared-cart join attempts / 15 min / shopper & IP.
 - `adminBackupDownloadLimiter`: 10 requests / hour / user or IP.
 - `adminDocDownloadLimiter`: 30 requests / 15 min / user or IP.
 - `checkApplyEmailRateLimit`: 5 applications / hour / email address (paired with `sensitiveOpsRateLimiter`).
@@ -80,7 +83,16 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 | `POST` | `/api/shopper/price-check` | `shopper`, `staff`, `owner`, `admin` | `requireAuth` | `priceCheckRateLimiter` | Authenticated cross-branch price comparison by barcode or text. |
 | `GET` | `/api/shopper/price-check` | `shopper`, `staff`, `owner`, `admin` | `requireAuth` | `priceCheckRateLimiter` | Authenticated query-string variant of price check & branch comparison. |
 | `GET` | `/api/shopper/search` | `shopper`, `staff`, `owner`, `admin` | `requireAuth` | `shopperSearchRateLimiter` | Authenticated product search inside a branch. |
-| `GET` | `/api/shopper/cart` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Supports guest scan-as-you-shop before signup; scoped strictly to `user.id` or caller's `x-guest-id`. |
+| `GET` | `/api/shopper/cart` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Supports guest scan-as-you-shop and active joined shared carts; scoped strictly to `user.id`, joined `sharedMembers`, or `x-guest-id` and strips member PII. |
+| `POST` | `/api/shopper/select-branch` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + active branch check | None | **Flagged (no strict auth, no rate limit):** Records server-verified active branch selection for the caller before cart creation. |
+| `POST` | `/api/shopper/missing-barcode-report` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + server branch check + barcode check | `missingBarcodeReportIpLimiter` + `missingBarcodeReportUserLimiter` | Validates EAN-13/8, UPC-A/E, Code 128, caps notes at 200 chars, rejects spoofed `branchId` (`403`), and merges repeats per `(barcode, branchId)`. |
+| `GET` | `/api/shopper/coupons` | Public (`active` branch) | Branch active check | None | **Flagged (no auth, no rate limit):** Lists active non-hidden branch coupons for shoppers (`hiddenCodeOnly` excluded). |
+| `POST` | `/api/shopper/cart/coupon` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | `couponApplyIpLimiter` + `couponApplyUserLimiter` | Evaluates coupon code on active cart (`400 { error: "This code can't be used" }` on all invalid cases); till-only discount/bonus points. |
+| `DELETE` | `/api/shopper/cart/coupon` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Removes an applied coupon from an open cart and recalculates totals. |
+| `POST` | `/api/shopper/cart/:cartId/share` | `shopper` (cart owner) | `requireAuth`, `requireRole(['shopper'])` + owner check | None | **Flagged (no rate limit):** Generates/returns a 2-hour shared family cart invite code (max 5 members). |
+| `DELETE` | `/api/shopper/cart/:cartId/share` | `shopper` (cart owner) | `requireAuth`, `requireRole(['shopper'])` + owner check | None | **Flagged (no rate limit):** Revokes active invite and optionally removes joined members (`endSharing`). |
+| `POST` | `/api/shopper/cart/join` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | `sharedCartJoinIpLimiter` + `sharedCartJoinUserLimiter` | Joins an active shared cart via expiring invite code (enforces max 5 members & strips PII). |
+| `POST` | `/api/shopper/cart/:cartId/leave` | `shopper` (joined member) | `requireAuth`, `requireRole(['shopper'])` + member check | None | **Flagged (no rate limit):** Allows a non-owner member to leave a shared family cart. |
 | `POST` | `/api/shopper/cart/new` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` | None | **Flagged (no strict auth, no rate limit):** Starts a fresh open cart in a branch for a shopper or isolated guest ID. |
 | `GET` | `/api/shopper/cart/summary` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Returns live item totals, promo discounts, and budget alerts scoped to caller's cart. |
 | `POST` | `/api/shopper/cart/add` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Server resolves price from DB (never trusts client price); scoped to caller's cart. |
@@ -142,16 +154,21 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 | `POST` | `/api/owner/staff/:id/temp-password` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Issues 24-hour temporary reset password for staff in owner's chain. |
 | `POST` | `/api/owner/branch-product-override` | `staff` (branch permission), `owner` (own chain), `admin` | `requireAuth` + `canAccessBranch` | None | **Flagged (no rate limit):** Updates branch price, stock, threshold, or aisle/shelf placement. |
 | `POST` | `/api/owner/products` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Adds/updates base catalogue product scoped to owner's chain. |
-| `GET` | `/api/owner/issues` | `staff` (catalog/stock perm), `owner` (own chain), `admin` | `requireAuth` + scope/perm check | None | **Flagged (no rate limit):** Lists branch product discrepancies (unknown barcode, missing price/location). |
+| `GET` | `/api/owner/issues` | `staff` (catalog/stock perm), `owner` (own chain), `admin` | `requireAuth` + scope/perm check | None | **Flagged (no rate limit):** Lists branch product discrepancies (unknown barcode, missing-barcode reports with notes, missing price/location). |
 | `POST` | `/api/owner/issues/dismiss` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Marks a branch product issue as dismissed/resolved. |
+| `POST` | `/api/owner/issues/already-added` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Marks a missing-barcode report resolved as already added when product exists in branch catalogue. |
 | `GET` | `/api/owner/products/csv-export` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Exports chain catalog CSV with formula-injection sanitization (`safeCsvCell`). |
 | `POST` | `/api/owner/products/csv-preview` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Validates uploaded product CSV prior to import commit. |
-| `POST` | `/api/owner/products/csv-import` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Bulk-imports validated product rows into owner's chain catalog. |
+| `POST` | `/api/owner/products/csv-import` | `owner`, `admin` | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Bulk-imports validated product rows into owner's chain catalog (and auto-resolves matching missing-barcode reports). |
 | `GET` | `/api/owner/audit-logs` | `owner` | `requireAuth`, `requireRole(['owner'])` | None | **Flagged (no rate limit):** Returns audit events scoped strictly to `user.supermarketId`. |
 | `GET` | `/api/owner/audit-logs/csv` | `owner` | `requireAuth`, `requireRole(['owner'])` | None | **Flagged (no rate limit):** CSV download of owner's supermarket audit log. |
 | `GET` | `/api/owner/promotions` | `staff` (own chain), `owner` (own chain), `admin` | `requireAuth` + supermarket scope | None | **Flagged (no rate limit):** Lists promotions for authorized supermarket. |
 | `POST` | `/api/owner/promotions` | `staff` (`managePromotions`), `owner`, `admin` | `requireAuth` + role/perm check | None | **Flagged (no rate limit):** Creates branch or chain-wide promotion. |
 | `PUT` | `/api/owner/promotions/:id/toggle` | `staff` (`managePromotions`), `owner`, `admin` | `requireAuth` + role/perm check | None | **Flagged (no rate limit):** Toggles active state on a supermarket promotion. |
+| `GET` | `/api/owner/coupons` | `owner`, `admin` (`staff` blocked `403`) | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Lists coupons & usage metrics scoped strictly to `user.supermarketId`. |
+| `POST` | `/api/owner/coupons` | `owner`, `admin` (`staff` blocked `403`) | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Creates a validated coupon (`percent_cart`, `fixed_kes_cart`, `bonus_points`, `percent_product`) for owner's chain. |
+| `PUT` | `/api/owner/coupons/:id` | `owner`, `admin` (`staff` blocked `403`) | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Updates or pauses/resumes an owned coupon. |
+| `DELETE` | `/api/owner/coupons/:id` | `owner`, `admin` (`staff` blocked `403`) | `requireAuth`, `requireRole(['owner', 'admin'])` | None | **Flagged (no rate limit):** Deletes an owned coupon after writing audit log. |
 | `GET` | `/api/reports` | `staff` (`viewReports`), `owner`, `admin` | `requireAuth` + role/perm/scope | None | **Flagged (no rate limit):** Sales & verified cart reporting scoped by role/branch/chain. |
 | `GET` | `/api/reports/csv` | `staff` (`viewReports`), `owner`, `admin` | `requireAuth` + role/perm/scope | None | **Flagged (no rate limit):** CSV export of sales & verified cart reports. |
 | `GET` | `/api/owner/analytics` | `owner` | `requireAuth`, `requireRole(['owner'])` | `ownerAnalyticsRateLimiter` | Scoped chain analytics JSON (`60 req / 5 min`). |
@@ -204,6 +221,8 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 | `GET` | `/api/admin/redemptions` | `admin` | `requireAuth`, `requireRole(['admin'])` | None | **Flagged (no rate limit):** Single-admin only; lists shopper reward redemption orders. |
 | `PUT` | `/api/admin/redemptions/:id/status` | `admin` | `requireAuth`, `requireRole(['admin'])` | None | **Flagged (no rate limit):** Single-admin only; updates fulfillment status (`fulfilled`/`cancelled` with auto points refund). |
 | `GET` | `/api/admin/redemptions/export-csv` | `admin` | `requireAuth`, `requireRole(['admin'])` | None | **Flagged (no rate limit):** Single-admin only; exports sanitized redemption fulfillment CSV. |
+| `GET` | `/api/admin/coupons` | `admin` | `requireAuth`, `requireRole(['admin'])` | None | **Flagged (no rate limit):** Single-admin only; aggregate platform coupon stats and moderation list (zero shopper PII). |
+| `PUT` | `/api/admin/coupons/:id/pause` | `admin` | `requireAuth`, `requireRole(['admin'])` | None | **Flagged (no rate limit):** Single-admin only; pauses or resumes any supermarket coupon with audit log reason. |
 
 ---
 

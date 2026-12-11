@@ -137,6 +137,24 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
 
   const handleSelectBranch = (b: Branch) => {
     setBranch(b);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      } else {
+        const guestId = localStorage.getItem('smartcart_guest_id') || '';
+        if (guestId) headers['x-guest-id'] = guestId;
+      }
+      void fetch('/api/shopper/select-branch', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ branchId: b.id }),
+      }).catch(() => {
+        // Offline or transient error — branch selection still works locally
+      });
+    } catch {
+      // Ignore storage errors
+    }
     onClose();
   };
 

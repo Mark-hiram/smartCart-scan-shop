@@ -15,6 +15,8 @@ import {
   Announcement,
   ProductIssueAlert,
   CsvImportPreviewResponse,
+  Coupon,
+  CouponType,
 } from '../types';
 import {
   Store,
@@ -46,6 +48,9 @@ import {
   Eye,
   ExternalLink,
   Edit3,
+  Trash2,
+  Pause,
+  Play,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { OwnerAnalyticsSection } from '../components/OwnerAnalyticsSection';
@@ -54,7 +59,7 @@ import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
 
 export const OwnerView: React.FC = () => {
   const { user, supermarket, token } = useAuth();
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
 
   const [activeTab, setActiveTab] = useState<
     'branches' | 'staff' | 'catalogue' | 'issues' | 'promotions' | 'analytics' | 'reports' | 'audit'
@@ -134,6 +139,45 @@ export const OwnerView: React.FC = () => {
   const [editBranchLocError, setEditBranchLocError] = useState<string | null>(null);
   const [isSavingBranchLoc, setIsSavingBranchLoc] = useState(false);
 
+  // Coupons & Promo Codes state (Owner/Admin only)
+  const [coupons, setCoupons] = useState<Coupon[]>([]);
+  const [showCouponModal, setShowCouponModal] = useState(false);
+  const [editingCoupon, setEditingCoupon] = useState<Coupon | null>(null);
+  const [couponActionError, setCouponActionError] = useState<string | null>(null);
+  const [couponFormError, setCouponFormError] = useState<string | null>(null);
+  const [isSavingCoupon, setIsSavingCoupon] = useState(false);
+  const [couponForm, setCouponForm] = useState<{
+    code: string;
+    titleEn: string;
+    titleSw: string;
+    type: CouponType;
+    value: string;
+    targetBarcode: string;
+    branchIds: string[];
+    minCartTotalKes: string;
+    startDate: string;
+    endDate: string;
+    maxTotalUses: string;
+    maxUsesPerShopper: string;
+    status: 'active' | 'paused';
+    hiddenCodeOnly: boolean;
+  }>({
+    code: '',
+    titleEn: '',
+    titleSw: '',
+    type: 'percent_cart',
+    value: '10',
+    targetBarcode: '',
+    branchIds: [],
+    minCartTotalKes: '0',
+    startDate: new Date().toISOString().slice(0, 10),
+    endDate: new Date(Date.now() + 86400000 * 30).toISOString().slice(0, 10),
+    maxTotalUses: '',
+    maxUsesPerShopper: '1',
+    status: 'active',
+    hiddenCodeOnly: false,
+  });
+
   useBodyScrollLock(
     showAddBranchModal ||
       Boolean(editingBranchLocation) ||
@@ -143,7 +187,8 @@ export const OwnerView: React.FC = () => {
       Boolean(tempPasswordStaff) ||
       showCsvImportModal ||
       showAddPromoModal ||
-      showAddProductModal
+      showAddProductModal ||
+      showCouponModal
   );
 
   // Form states
@@ -277,12 +322,17 @@ export const OwnerView: React.FC = () => {
         }
       }
 
-      // Fetch promotions
-      const pRes = await fetch('/api/owner/promotions', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      // Fetch promotions & coupons
+      const [pRes, cRes] = await Promise.all([
+        fetch('/api/owner/promotions', { headers: { Authorization: `Bearer ${token}` } }),
+        fetch('/api/owner/coupons', { headers: { Authorization: `Bearer ${token}` } }),
+      ]);
       if (pRes.ok) {
         setPromotions(await pRes.json());
+      }
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        setCoupons(Array.isArray(cData) ? cData : []);
       }
 
       loadAnnouncements();
@@ -793,6 +843,161 @@ export const OwnerView: React.FC = () => {
       }
     } catch {
       setIssueActionError('Network error dismissing alert.');
+    }
+  };
+
+  // Mark missing-barcode or unmatched-scan issue as Already Added
+  const handleMarkIssueAlreadyAdded = async (issue: ProductIssueAlert) => {
+    if (!token) return;
+    setIssueActionError(null);
+    try {
+      const res = await fetch('/api/owner/issues/already-added', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          issueId: issue.id.startsWith('live_') ? undefined : issue.id,
+          branchId: issue.branchId,
+          barcode: issue.barcode,
+        }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => null);
+        setIssueActionError(d?.error || 'Could not resolve alert.');
+      } else {
+        loadIssues();
+      }
+    } catch {
+      setIssueActionError('Network error resolving alert.');
+    }
+  };
+
+  const openCreateCouponModal = () => {
+    setEditingCoupon(null);
+    setCouponFormError(null);
+    if (products.length === 0) void loadCatalogue();
+    setCouponForm({
+      code: '',
+      titleEn: '',
+      titleSw: '',
+      type: 'percent_cart',
+      value: '10',
+      targetBarcode: '',
+      branchIds: [],
+      minCartTotalKes: '0',
+      startDate: new Date().toISOString().slice(0, 10),
+      endDate: new Date(Date.now() + 86400000 * 30).toISOString().slice(0, 10),
+      maxTotalUses: '',
+      maxUsesPerShopper: '1',
+      status: 'active',
+      hiddenCodeOnly: false,
+    });
+    setShowCouponModal(true);
+  };
+
+  const openEditCouponModal = (cp: Coupon) => {
+    setEditingCoupon(cp);
+    setCouponFormError(null);
+    if (products.length === 0) void loadCatalogue();
+    setCouponForm({
+      code: cp.code,
+      titleEn: cp.titleEn,
+      titleSw: cp.titleSw,
+      type: cp.type,
+      value: String(cp.value),
+      targetBarcode: cp.targetBarcode || '',
+      branchIds: Array.isArray(cp.branchIds) ? cp.branchIds : [],
+      minCartTotalKes: String(cp.minCartTotalKes ?? 0),
+      startDate: cp.startDate ? cp.startDate.slice(0, 10) : new Date().toISOString().slice(0, 10),
+      endDate: cp.endDate ? cp.endDate.slice(0, 10) : new Date(Date.now() + 86400000 * 30).toISOString().slice(0, 10),
+      maxTotalUses: cp.maxTotalUses !== null && cp.maxTotalUses !== undefined ? String(cp.maxTotalUses) : '',
+      maxUsesPerShopper: cp.maxUsesPerShopper !== null && cp.maxUsesPerShopper !== undefined ? String(cp.maxUsesPerShopper) : '',
+      status: cp.status,
+      hiddenCodeOnly: Boolean(cp.hiddenCodeOnly),
+    });
+    setShowCouponModal(true);
+  };
+
+  const handleSaveCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setCouponFormError(null);
+    setIsSavingCoupon(true);
+    try {
+      const payload = {
+        code: couponForm.code.trim().toUpperCase(),
+        titleEn: couponForm.titleEn.trim(),
+        titleSw: couponForm.titleSw.trim(),
+        type: couponForm.type,
+        value: Number(couponForm.value),
+        targetBarcode: couponForm.type === 'percent_product' ? couponForm.targetBarcode.trim() : undefined,
+        branchIds: couponForm.branchIds.length > 0 ? couponForm.branchIds : null,
+        minCartTotalKes: Number(couponForm.minCartTotalKes || 0),
+        startDate: new Date(`${couponForm.startDate}T00:00:00.000Z`).toISOString(),
+        endDate: new Date(`${couponForm.endDate}T23:59:59.999Z`).toISOString(),
+        maxTotalUses: couponForm.maxTotalUses.trim() === '' ? null : Number(couponForm.maxTotalUses),
+        maxUsesPerShopper: couponForm.maxUsesPerShopper.trim() === '' ? null : Number(couponForm.maxUsesPerShopper),
+        status: couponForm.status,
+        hiddenCodeOnly: couponForm.hiddenCodeOnly,
+      };
+      const url = editingCoupon ? `/api/owner/coupons/${editingCoupon.id}` : '/api/owner/coupons';
+      const method = editingCoupon ? 'PUT' : 'POST';
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCouponFormError(data?.error || 'Could not save coupon.');
+      } else {
+        setShowCouponModal(false);
+        setEditingCoupon(null);
+        await loadData();
+      }
+    } catch {
+      setCouponFormError('Network error saving coupon.');
+    } finally {
+      setIsSavingCoupon(false);
+    }
+  };
+
+  const handleToggleCouponStatus = async (cp: Coupon) => {
+    if (!token) return;
+    setCouponActionError(null);
+    const nextStatus = cp.status === 'active' ? 'paused' : 'active';
+    try {
+      const res = await fetch(`/api/owner/coupons/${cp.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCouponActionError(data?.error || 'Could not update coupon status.');
+      } else {
+        await loadData();
+      }
+    } catch {
+      setCouponActionError('Network error updating coupon.');
+    }
+  };
+
+  const handleDeleteCoupon = async (cp: Coupon) => {
+    if (!token) return;
+    setCouponActionError(null);
+    try {
+      const res = await fetch(`/api/owner/coupons/${cp.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCouponActionError(data?.error || 'Could not delete coupon.');
+      } else {
+        await loadData();
+      }
+    } catch {
+      setCouponActionError('Network error deleting coupon.');
     }
   };
 
@@ -1428,14 +1633,16 @@ export const OwnerView: React.FC = () => {
           ) : (
             <div className="space-y-3">
               {productIssues.map((iss) => {
-                const typeBadgeColor =
-                  iss.issueType === 'unmatched_scan'
-                    ? 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
-                    : iss.issueType === 'cashier_flag'
-                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                    : iss.issueType === 'zero_price' || iss.issueType === 'price_change'
-                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                    : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300';
+                const isMissingBarcodeReport = iss.issueType === 'missing_barcode_report';
+                const typeBadgeColor = isMissingBarcodeReport
+                  ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                  : iss.issueType === 'unmatched_scan'
+                  ? 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
+                  : iss.issueType === 'cashier_flag'
+                  ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                  : iss.issueType === 'zero_price' || iss.issueType === 'price_change'
+                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                  : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300';
 
                 return (
                   <div
@@ -1445,7 +1652,7 @@ export const OwnerView: React.FC = () => {
                     <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${typeBadgeColor}`}>
-                          {iss.issueType.replace('_', ' ')}
+                          {isMissingBarcodeReport ? t.missingBarcodeBadge : iss.issueType.replace('_', ' ')}
                         </span>
                         <span className="text-xs font-bold text-slate-900 dark:text-white">
                           {iss.productName || 'Unregistered Barcode'}
@@ -1453,6 +1660,18 @@ export const OwnerView: React.FC = () => {
                         <span className="text-[11px] font-mono text-slate-500">{iss.barcode}</span>
                       </div>
                       <p className="text-xs text-slate-700 dark:text-slate-300">{iss.detail}</p>
+                      {Array.isArray(iss.notes) && iss.notes.length > 0 && (
+                        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            {t.reportedNotesLabel}
+                          </p>
+                          {iss.notes.map((n, nIdx) => (
+                            <p key={nIdx} className="text-xs text-slate-700 dark:text-slate-200">
+                              “{n.text}” <span className="text-[10px] text-slate-400 font-mono">({new Date(n.reportedAt).toLocaleDateString()})</span>
+                            </p>
+                          ))}
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
                         <span>
                           Branch: <strong className="text-slate-700 dark:text-slate-200">{iss.branchName}</strong>
@@ -1469,30 +1688,39 @@ export const OwnerView: React.FC = () => {
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {!iss.productId ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setProductForm({
-                              barcode: iss.barcode,
-                              name: iss.productName || '',
-                              brand: '',
-                              category: 'General',
-                              basePrice: '',
-                              branchId: iss.branchId,
-                              branchPrice: '',
-                              stock: '50',
-                              lowStockThreshold: '10',
-                              aisle: '',
-                              shelf: '',
-                            });
-                            setProductFormError(null);
-                            setShowAddProductModal(true);
-                          }}
-                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>{t.issueAddProductBtn}</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProductForm({
+                                barcode: iss.barcode,
+                                name: iss.productName || '',
+                                brand: '',
+                                category: 'General',
+                                basePrice: '',
+                                branchId: iss.branchId,
+                                branchPrice: '',
+                                stock: '50',
+                                lowStockThreshold: '10',
+                                aisle: '',
+                                shelf: '',
+                              });
+                              setProductFormError(null);
+                              setShowAddProductModal(true);
+                            }}
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{t.addProductActionBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkIssueAlreadyAdded(iss)}
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100 text-xs font-bold text-emerald-800 dark:text-emerald-300 transition"
+                          >
+                            {t.alreadyAddedActionBtn}
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1609,6 +1837,163 @@ export const OwnerView: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+
+          {/* Coupons & Promo Codes CRUD Section */}
+          <div className="pt-6 border-t border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Tag className="w-4 h-4 text-emerald-600" />
+                  <span>{t.couponsSectionTitle}</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">{t.couponTillNotice}</p>
+              </div>
+              <button
+                type="button"
+                onClick={openCreateCouponModal}
+                className="min-h-[44px] py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{t.createCouponBtn}</span>
+              </button>
+            </div>
+
+            {couponActionError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                {couponActionError}
+              </div>
+            )}
+
+            {coupons.length === 0 ? (
+              <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
+                {t.dealsInBranchEmpty}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {coupons.map((cp) => {
+                  const branchScopeLabel =
+                    !cp.branchIds || cp.branchIds.length === 0
+                      ? t.couponAllBranchesLabel
+                      : cp.branchIds
+                          .map((bid) => branches.find((b) => b.id === bid)?.name || bid)
+                          .join(', ');
+                  const typeLabel =
+                    cp.type === 'percent_cart'
+                      ? `${cp.value}% off cart`
+                      : cp.type === 'fixed_kes_cart'
+                      ? `KES ${cp.value.toLocaleString()} off cart`
+                      : cp.type === 'bonus_points'
+                      ? `+${cp.value.toLocaleString()} ${t.loyaltyPointsUnit}`
+                      : `${cp.value}% off ${cp.targetBarcode || 'product'}`;
+
+                  return (
+                    <div
+                      key={cp.id}
+                      className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-black text-sm text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800">
+                            {cp.code}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {cp.hiddenCodeOnly && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                Hidden
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                                cp.status === 'active'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                              }`}
+                            >
+                              {cp.status === 'active' ? t.couponStatusActive : t.couponStatusPaused}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            {language === 'sw' ? cp.titleSw : cp.titleEn}
+                          </h3>
+                          <p className="text-[11px] text-slate-500">
+                            {language === 'sw' ? cp.titleEn : cp.titleSw}
+                          </p>
+                        </div>
+
+                        <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                          <p className="font-semibold text-emerald-700 dark:text-emerald-400">{typeLabel}</p>
+                          <p className="truncate">
+                            {t.branches}: <strong>{branchScopeLabel}</strong>
+                          </p>
+                          {cp.minCartTotalKes > 0 && (
+                            <p>
+                              Min spend: <strong>KES {cp.minCartTotalKes.toLocaleString()}</strong>
+                            </p>
+                          )}
+                          <p className="text-[11px] text-slate-400">
+                            {new Date(cp.startDate).toLocaleDateString()} – {new Date(cp.endDate).toLocaleDateString()}
+                            {cp.maxTotalUses !== null ? ` · Max ${cp.maxTotalUses} uses` : ''}
+                            {cp.maxUsesPerShopper !== null ? ` · ${cp.maxUsesPerShopper}/shopper` : ''}
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-center">
+                          <div>
+                            <span className="block text-[10px] text-slate-400">{t.couponUsesStat}</span>
+                            <span className="font-mono font-bold text-xs text-slate-900 dark:text-white tabular-nums">
+                              {cp.usedCount}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] text-slate-400">{t.couponTotalSavingStat}</span>
+                            <span className="font-mono font-bold text-xs text-emerald-600 tabular-nums">
+                              KES {cp.totalSavingKes.toLocaleString()}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] text-slate-400">{t.couponBonusGivenStat}</span>
+                            <span className="font-mono font-bold text-xs text-amber-600 tabular-nums">
+                              {cp.totalBonusPointsGiven.toLocaleString()}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditCouponModal(cp)}
+                          className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleCouponStatus(cp)}
+                          className="min-h-[44px] px-3 py-1.5 rounded-xl border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 inline-flex items-center gap-1"
+                        >
+                          {cp.status === 'active' ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                          <span>{cp.status === 'active' ? t.pauseCouponBtn : t.resumeCouponBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCoupon(cp)}
+                          aria-label={`Delete coupon ${cp.code}`}
+                          className="min-w-[44px] min-h-[44px] px-2.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center justify-center"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -3160,6 +3545,255 @@ export const OwnerView: React.FC = () => {
                   </button>
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Create / Edit Coupon & Promo Code */}
+      {showCouponModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {editingCoupon ? t.updateCouponBtn : t.createCouponBtn}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCouponModal(false)}
+                aria-label="Close"
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
+              {couponFormError && (
+                <div className="mb-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {couponFormError}
+                </div>
+              )}
+              <form onSubmit={handleSaveCoupon} className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponCodeLabel}</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={4}
+                      maxLength={16}
+                      pattern="[A-Za-z0-9]{4,16}"
+                      value={couponForm.code}
+                      onChange={(e) =>
+                        setCouponForm({
+                          ...couponForm,
+                          code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+                        })
+                      }
+                      placeholder="SAVE10"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono uppercase"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponTypeLabel}</label>
+                    <select
+                      value={couponForm.type}
+                      onChange={(e) => setCouponForm({ ...couponForm, type: e.target.value as CouponType })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    >
+                      <option value="percent_cart">{t.couponTypePercentCart}</option>
+                      <option value="fixed_kes_cart">{t.couponTypeFixedKesCart}</option>
+                      <option value="bonus_points">{t.couponTypeBonusPoints}</option>
+                      <option value="percent_product">{t.couponTypePercentProduct}</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponTitleEnLabel}</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={couponForm.titleEn}
+                      onChange={(e) => setCouponForm({ ...couponForm, titleEn: e.target.value })}
+                      placeholder="10% Off Your Cart"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponTitleSwLabel}</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={couponForm.titleSw}
+                      onChange={(e) => setCouponForm({ ...couponForm, titleSw: e.target.value })}
+                      placeholder="Punguzo la 10% kwa Toroli"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponValueLabel}</label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      max={couponForm.type === 'percent_cart' || couponForm.type === 'percent_product' ? 100 : undefined}
+                      value={couponForm.value}
+                      onChange={(e) => setCouponForm({ ...couponForm, value: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponMinCartLabel}</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={couponForm.minCartTotalKes}
+                      onChange={(e) => setCouponForm({ ...couponForm, minCartTotalKes: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                </div>
+
+                {couponForm.type === 'percent_product' && (
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponTargetProductLabel}</label>
+                    <input
+                      type="text"
+                      required
+                      list="owner-coupon-products-list"
+                      value={couponForm.targetBarcode}
+                      onChange={(e) => setCouponForm({ ...couponForm, targetBarcode: e.target.value })}
+                      placeholder="Enter or pick product barcode"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                    <datalist id="owner-coupon-products-list">
+                      {products.map((pr) => (
+                        <option key={pr.id} value={pr.barcode}>
+                          {pr.name} ({pr.barcode})
+                        </option>
+                      ))}
+                    </datalist>
+                  </div>
+                )}
+
+                <div>
+                  <label className="font-semibold block mb-1.5">{t.couponBranchesLabel}</label>
+                  <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 space-y-2 max-h-36 overflow-y-auto">
+                    <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={couponForm.branchIds.length === 0}
+                        onChange={() => setCouponForm({ ...couponForm, branchIds: [] })}
+                        className="rounded text-emerald-600"
+                      />
+                      <span>{t.couponAllBranchesLabel}</span>
+                    </label>
+                    {branches.map((br) => {
+                      const checked = couponForm.branchIds.includes(br.id);
+                      return (
+                        <label key={br.id} className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const nextIds = checked
+                                ? couponForm.branchIds.filter((id) => id !== br.id)
+                                : [...couponForm.branchIds, br.id];
+                              setCouponForm({ ...couponForm, branchIds: nextIds });
+                            }}
+                            className="rounded text-emerald-600"
+                          />
+                          <span>{br.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponStartDateLabel}</label>
+                    <input
+                      type="date"
+                      required
+                      value={couponForm.startDate}
+                      onChange={(e) => setCouponForm({ ...couponForm, startDate: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponEndDateLabel}</label>
+                    <input
+                      type="date"
+                      required
+                      value={couponForm.endDate}
+                      onChange={(e) => setCouponForm({ ...couponForm, endDate: e.target.value })}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponMaxTotalUsesLabel}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={couponForm.maxTotalUses}
+                      onChange={(e) => setCouponForm({ ...couponForm, maxTotalUses: e.target.value })}
+                      placeholder="Unlimited"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">{t.couponMaxPerShopperLabel}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={couponForm.maxUsesPerShopper}
+                      onChange={(e) => setCouponForm({ ...couponForm, maxUsesPerShopper: e.target.value })}
+                      placeholder="Unlimited"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={couponForm.hiddenCodeOnly}
+                    onChange={(e) => setCouponForm({ ...couponForm, hiddenCodeOnly: e.target.checked })}
+                    className="mt-0.5 rounded text-emerald-600"
+                  />
+                  <span className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug">
+                    {t.couponHiddenCodeOnlyLabel}
+                  </span>
+                </label>
+
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCouponModal(false)}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingCoupon}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                  >
+                    {isSavingCoupon ? 'Saving...' : editingCoupon ? t.updateCouponBtn : t.createCouponBtn}
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         </div>

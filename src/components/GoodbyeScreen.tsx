@@ -10,6 +10,8 @@ import {
   WifiOff,
   CheckCircle2,
   ReceiptText,
+  Tag,
+  Users,
 } from 'lucide-react';
 import { GoodbyeSummaryData } from '../types';
 import { useTranslation } from '../utils/i18n';
@@ -121,6 +123,57 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
                 </span>
               </div>
             </div>
+
+            {/* Applied Coupon Summary + Till Notice */}
+            {summary.appliedCouponCode && (
+              <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3.5 py-2.5 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-emerald-200">
+                    <Tag className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      {t.couponAppliedLabel}: <strong className="font-mono text-white">{summary.appliedCouponCode}</strong>
+                    </span>
+                  </span>
+                  <div className="text-right font-mono font-bold tabular-nums">
+                    {(summary.couponDiscountKes || 0) > 0 && (
+                      <span className="text-emerald-300">
+                        -KES {(summary.couponDiscountKes || 0).toLocaleString()}
+                      </span>
+                    )}
+                    {(summary.couponBonusPoints || 0) > 0 && (
+                      <span className="text-amber-300 ml-2">
+                        +{(summary.couponBonusPoints || 0).toLocaleString()} {t.loyaltyPointsUnit}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] text-emerald-100/90 leading-snug">{t.couponTillNotice}</p>
+              </div>
+            )}
+
+            {/* Shared Family Cart Per-Person Item Breakdown */}
+            {summary.isSharedCart && Array.isArray(summary.memberItemBreakdown) && summary.memberItemBreakdown.length > 0 && (
+              <div className="rounded-xl border border-sky-400/30 bg-sky-500/12 px-3.5 py-2.5 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-sky-200">
+                    <Users className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.sharedCartMemberBreakdownTitle}</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {summary.memberItemBreakdown.map((mb) => (
+                    <span
+                      key={mb.userId}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/70 border border-white/15 text-[11px] text-white font-semibold"
+                    >
+                      <span>{mb.name}</span>
+                      <span className="font-mono text-sky-300 tabular-nums">{mb.itemCount}</span>
+                    </span>
+                  ))}
+                </div>
+                <p className="text-[11px] text-sky-100/85">{t.sharedCartPointsOwnerOnlyHint}</p>
+              </div>
+            )}
 
             {/* Cart Code & Cashier Instruction */}
             <div className="rounded-xl border border-emerald-400/30 bg-emerald-950/45 px-4 py-3 text-center space-y-1.5">

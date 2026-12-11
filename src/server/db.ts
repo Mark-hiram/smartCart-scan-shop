@@ -10,6 +10,7 @@ import {
   Product,
   BranchProduct,
   Promotion,
+  Coupon,
   Cart,
   AuditLog,
   Announcement,
@@ -56,6 +57,7 @@ export interface DatabaseSchema {
   products: Product[];
   branchProducts: BranchProduct[];
   promotions: Promotion[];
+  coupons: Coupon[];
   carts: Cart[];
   auditLogs: AuditLog[];
   announcements: Announcement[];
@@ -73,6 +75,7 @@ export interface DatabaseSchema {
   scanEvents: ScanTelemetryEvent[];
   securityEvents: SecurityTelemetryEvent[];
   productIssues: ProductIssueRecord[];
+  shopperSelectedBranches: Record<string, string>; // callerId -> verified selected branchId
 }
 
 export function createDefaultLoyaltySettings(): LoyaltySettings {
@@ -173,6 +176,7 @@ export function createInitialDatabase(): DatabaseSchema {
     products: [],
     branchProducts: [],
     promotions: [],
+    coupons: [],
     carts: [],
     auditLogs: [],
     announcements: [],
@@ -190,6 +194,7 @@ export function createInitialDatabase(): DatabaseSchema {
     scanEvents: [],
     securityEvents: [],
     productIssues: [],
+    shopperSelectedBranches: {},
   };
 }
 
@@ -337,6 +342,14 @@ export class Database {
         }
         if (!Array.isArray(parsed.productIssues)) {
           parsed.productIssues = [];
+          needsSave = true;
+        }
+        if (!Array.isArray(parsed.coupons)) {
+          parsed.coupons = [];
+          needsSave = true;
+        }
+        if (!parsed.shopperSelectedBranches || typeof parsed.shopperSelectedBranches !== 'object' || Array.isArray(parsed.shopperSelectedBranches)) {
+          parsed.shopperSelectedBranches = {};
           needsSave = true;
         }
         if (!parsed.biometricCredentials || typeof parsed.biometricCredentials !== 'object' || Array.isArray(parsed.biometricCredentials)) {
@@ -555,6 +568,7 @@ export function validateDatabaseBackupPayload(
     products: obj.products as Product[],
     branchProducts: obj.branchProducts as BranchProduct[],
     promotions: obj.promotions as Promotion[],
+    coupons: Array.isArray(obj.coupons) ? (obj.coupons as Coupon[]) : [],
     carts: obj.carts as Cart[],
     auditLogs: obj.auditLogs as AuditLog[],
     announcements: obj.announcements as Announcement[],
@@ -590,6 +604,10 @@ export function validateDatabaseBackupPayload(
     scanEvents: Array.isArray(obj.scanEvents) ? (obj.scanEvents as ScanTelemetryEvent[]) : [],
     securityEvents: Array.isArray(obj.securityEvents) ? (obj.securityEvents as SecurityTelemetryEvent[]) : [],
     productIssues: Array.isArray(obj.productIssues) ? (obj.productIssues as ProductIssueRecord[]) : [],
+    shopperSelectedBranches:
+      obj.shopperSelectedBranches && typeof obj.shopperSelectedBranches === 'object' && !Array.isArray(obj.shopperSelectedBranches)
+        ? (obj.shopperSelectedBranches as Record<string, string>)
+        : {},
   };
 
   for (const u of users) {

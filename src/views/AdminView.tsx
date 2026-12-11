@@ -19,6 +19,7 @@ import {
   SystemHealthReport,
   AdminSupermarketDetail,
   VerificationChecklist,
+  Coupon,
 } from '../types';
 import {
   ShieldCheck,
@@ -62,6 +63,7 @@ import {
   Mail,
   Phone,
   AlertOctagon,
+  Tag,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { usePrefersReducedMotion } from '../hooks/useAnalyticsMotion';
@@ -138,6 +140,18 @@ export const AdminView: React.FC = () => {
   const [reportsData, setReportsData] = useState<any>(null);
   const [supermarkets, setSupermarkets] = useState<Supermarket[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [adminCoupons, setAdminCoupons] = useState<Coupon[]>([]);
+  const [adminCouponSummary, setAdminCouponSummary] = useState<{
+    totalCoupons: number;
+    activeCoupons: number;
+    pausedCoupons: number;
+    totalUses: number;
+    totalSavingKes: number;
+    totalBonusPointsGiven: number;
+  } | null>(null);
+  const [couponPauseReason, setCouponPauseReason] = useState<Record<string, string>>({});
+  const [couponModBusyId, setCouponModBusyId] = useState<string | null>(null);
+  const [couponModError, setCouponModError] = useState<string | null>(null);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -358,6 +372,16 @@ export const AdminView: React.FC = () => {
           if (hData) setHealthReport(hData);
         })
         .catch(() => {});
+
+      fetch('/api/admin/coupons', { headers: { Authorization: `Bearer ${token}` } })
+        .then((cRes) => (cRes.ok ? cRes.json() : null))
+        .then((cData) => {
+          if (cData) {
+            if (Array.isArray(cData.coupons)) setAdminCoupons(cData.coupons);
+            if (cData.summary) setAdminCouponSummary(cData.summary);
+          }
+        })
+        .catch(() => {});
     } catch (e) {
       console.error(e);
     }
@@ -419,6 +443,34 @@ export const AdminView: React.FC = () => {
       loadBackups();
     }
   }, [activeTab, token]);
+
+  const handleAdminToggleCouponPause = async (coupon: Coupon) => {
+    if (!token) return;
+    setCouponModBusyId(coupon.id);
+    setCouponModError(null);
+    const nextStatus = coupon.status === 'active' ? 'paused' : 'active';
+    try {
+      const res = await fetch(`/api/admin/coupons/${coupon.id}/pause`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          status: nextStatus,
+          reason: (couponPauseReason[coupon.id] || '').trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCouponModError(data?.error || 'Could not update coupon status.');
+      } else {
+        setCouponPauseReason((prev) => ({ ...prev, [coupon.id]: '' }));
+        await loadAdminData(dateRange);
+      }
+    } catch {
+      setCouponModError('Network error updating coupon status.');
+    } finally {
+      setCouponModBusyId(null);
+    }
+  };
 
   const handleDateRangeChange = async (nextRange: AnalyticsRange) => {
     setDateRange(nextRange);
@@ -1690,6 +1742,158 @@ export const AdminView: React.FC = () => {
                     </LineChart>
                   )}
                 </ResponsiveContainer>
+              </div>
+            )}
+          </section>
+
+          {/* Missing-Barcode Reports & Coupon Aggregates + Moderation (Zero Shopper PII) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                {t.missingBarcodeCountLabel}
+              </span>
+              <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                {metrics.missingBarcodeReportsCount ?? 0}
+              </p>
+              <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold mt-0.5 tabular-nums">
+                {t.missingBarcodeOpenLabel}: {metrics.unresolvedMissingBarcodeReportsCount ?? 0}
+              </p>
+            </div>
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                {t.couponTotalCountLabel}
+              </span>
+              <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                {adminCouponSummary?.totalCoupons ?? metrics.totalCoupons ?? 0}
+              </p>
+              <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5 tabular-nums">
+                {t.couponStatusActive}: {adminCouponSummary?.activeCoupons ?? metrics.activeCoupons ?? 0} · {t.couponStatusPaused}: {adminCouponSummary?.pausedCoupons ?? metrics.pausedCoupons ?? 0}
+              </p>
+            </div>
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                {t.couponUsesStat} / {t.couponTotalSavingStat}
+              </span>
+              <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+                KES {(adminCouponSummary?.totalSavingKes ?? metrics.totalCouponSavingsKes ?? 0).toLocaleString()}
+              </p>
+              <p className="text-[11px] text-slate-500 font-semibold mt-0.5 tabular-nums">
+                {t.couponUsesStat}: {adminCouponSummary?.totalUses ?? metrics.totalCouponUses ?? 0}
+              </p>
+            </div>
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-0">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                {t.couponBonusGivenStat}
+              </span>
+              <p className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1 tabular-nums">
+                {(adminCouponSummary?.totalBonusPointsGiven ?? metrics.totalCouponBonusPointsGiven ?? 0).toLocaleString()}
+              </p>
+              <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
+                {t.loyaltyPointsUnit}
+              </p>
+            </div>
+          </div>
+
+          <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Tag className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{t.couponAbuseModerationTitle}</span>
+              </h3>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Aggregated totals only — no shopper PII
+              </span>
+            </div>
+
+            {couponModError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                {couponModError}
+              </div>
+            )}
+
+            {adminCoupons.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">No coupons configured by supermarkets yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 border-b border-slate-200 dark:border-slate-800 font-semibold">
+                    <tr>
+                      <th className="p-3">{t.couponCodeLabel}</th>
+                      <th className="p-3">Supermarket</th>
+                      <th className="p-3">{t.couponTypeLabel}</th>
+                      <th className="p-3">{t.couponUsesStat}</th>
+                      <th className="p-3">{t.couponTotalSavingStat}</th>
+                      <th className="p-3">{t.couponBonusGivenStat}</th>
+                      <th className="p-3">Status</th>
+                      <th className="p-3 text-right">Moderation</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {adminCoupons.map((cp) => (
+                      <tr key={cp.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="p-3">
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">{cp.code}</span>
+                          <p className="text-[11px] text-slate-500 truncate max-w-[160px]">
+                            {language === 'sw' ? cp.titleSw : cp.titleEn}
+                          </p>
+                        </td>
+                        <td className="p-3 font-semibold text-slate-700 dark:text-slate-300">
+                          {cp.supermarketName || cp.supermarketId}
+                        </td>
+                        <td className="p-3 text-slate-600 dark:text-slate-300">
+                          {cp.type === 'percent_cart'
+                            ? `${cp.value}% cart`
+                            : cp.type === 'fixed_kes_cart'
+                            ? `KES ${cp.value} cart`
+                            : cp.type === 'bonus_points'
+                            ? `+${cp.value} pts`
+                            : `${cp.value}% item`}
+                        </td>
+                        <td className="p-3 font-mono tabular-nums">{cp.usedCount}</td>
+                        <td className="p-3 font-mono tabular-nums">KES {cp.totalSavingKes.toLocaleString()}</td>
+                        <td className="p-3 font-mono tabular-nums">{cp.totalBonusPointsGiven.toLocaleString()}</td>
+                        <td className="p-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              cp.status === 'active'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            }`}
+                          >
+                            {cp.status === 'active' ? t.couponStatusActive : t.couponStatusPaused}
+                          </span>
+                        </td>
+                        <td className="p-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              maxLength={120}
+                              value={couponPauseReason[cp.id] || ''}
+                              onChange={(e) =>
+                                setCouponPauseReason((prev) => ({ ...prev, [cp.id]: e.target.value }))
+                              }
+                              placeholder={t.pauseReasonPlaceholder}
+                              aria-label={t.pauseReasonPlaceholder}
+                              className="h-9 w-36 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={couponModBusyId === cp.id}
+                              onClick={() => void handleAdminToggleCouponPause(cp)}
+                              className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold text-white transition ${
+                                cp.status === 'active'
+                                  ? 'bg-amber-600 hover:bg-amber-700'
+                                  : 'bg-emerald-600 hover:bg-emerald-700'
+                              }`}
+                            >
+                              {cp.status === 'active' ? t.pauseCouponBtn : t.resumeCouponBtn}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>

@@ -55,6 +55,11 @@ import {
   Product,
   BranchProduct,
   Promotion,
+  Coupon,
+  CouponType,
+  PublicBranchCoupon,
+  SharedCartMember,
+  SharedCartNotice,
   AuditLog,
   Branch,
   Announcement,
@@ -333,6 +338,30 @@ const adminAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'admin_
 const ownerAnalyticsRateLimiter = createIpRateLimiter(60, 5 * 60 * 1000, 'owner_analytics');
 // Shopper price check & compare endpoint: max 25 requests per minute per IP
 const priceCheckRateLimiter = createIpRateLimiter(25, 60 * 1000, 'price_check');
+// Missing-barcode reports: max 20/day per shopper, 30/day per IP
+const missingBarcodeReportIpLimiter = createIpRateLimiter(30, 24 * 60 * 60 * 1000, 'missing_barcode_ip');
+const missingBarcodeReportUserLimiter = createUserOrIpRateLimiter(
+  20,
+  24 * 60 * 60 * 1000,
+  'missing_barcode_user',
+  'Missing-barcode report daily limit reached. Please try again tomorrow.'
+);
+// Coupon apply attempts: max 12/10min per shopper, 20/10min per IP
+const couponApplyIpLimiter = createIpRateLimiter(20, 10 * 60 * 1000, 'coupon_apply_ip');
+const couponApplyUserLimiter = createUserOrIpRateLimiter(
+  12,
+  10 * 60 * 1000,
+  'coupon_apply_user',
+  'Too many coupon attempts. Please wait a few minutes before trying another code.'
+);
+// Shared cart invite join attempts: max 12/15min per shopper, 20/15min per IP
+const sharedCartJoinIpLimiter = createIpRateLimiter(20, 15 * 60 * 1000, 'shared_cart_join_ip');
+const sharedCartJoinUserLimiter = createUserOrIpRateLimiter(
+  12,
+  15 * 60 * 1000,
+  'shared_cart_join_user',
+  'Too many invite code attempts. Please wait a few minutes before trying again.'
+);
 
 function createUserOrIpRateLimiter(maxRequests: number, windowMs: number, keyPrefix: string, errorMessage?: string) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -442,12 +471,14 @@ function recordProductIssue(
     productId?: string;
     productName?: string;
     detail?: string;
+    note?: string;
   }
-): void {
+): ProductIssueRecord {
   if (!Array.isArray(data.productIssues)) {
     data.productIssues = [];
   }
   const nowIso = new Date().toISOString();
+  const cleanNote = params.note ? stripHtmlTags(params.note).slice(0, 200) : '';
   const existing = data.productIssues.find(
     (item) =>
       item.supermarketId === params.supermarketId &&
@@ -464,8 +495,16 @@ function recordProductIssue(
     if (params.productId) existing.productId = params.productId;
     if (params.detail) existing.detail = params.detail;
     if (params.branchName) existing.branchName = params.branchName;
+    if (cleanNote) {
+      if (!Array.isArray(existing.notes)) existing.notes = [];
+      existing.notes.unshift({ text: cleanNote, reportedAt: nowIso });
+      if (existing.notes.length > 5) {
+        existing.notes = existing.notes.slice(0, 5);
+      }
+    }
+    return existing;
   } else {
-    data.productIssues.unshift({
+    const created: ProductIssueRecord = {
       id: `iss_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       supermarketId: params.supermarketId,
       branchId: params.branchId,
@@ -475,15 +514,18 @@ function recordProductIssue(
       productId: params.productId,
       productName: params.productName,
       detail: params.detail || '',
+      notes: cleanNote ? [{ text: cleanNote, reportedAt: nowIso }] : [],
       occurrenceCount: 1,
       firstSeenAt: nowIso,
       lastSeenAt: nowIso,
       dismissedAt: null,
       resolvedAt: null,
-    });
+    };
+    data.productIssues.unshift(created);
     if (data.productIssues.length > 2000) {
       data.productIssues = data.productIssues.slice(0, 2000);
     }
+    return created;
   }
 }
 
@@ -790,10 +832,122 @@ function computeItemDiscount(
   return { discount: 0 };
 }
 
-// Recalculate cart totals
-function recalculateCart(cart: Cart, branchId: string, promotions: Promotion[]) {
+const GENERIC_COUPON_ERROR = "This code can't be used";
+const COUPON_CODE_REGEX = /^[A-Z0-9]{4,16}$/;
+const MAX_SHARED_CART_MEMBERS = 5;
+const SHARED_CART_INVITE_TTL_MS = 2 * 60 * 60 * 1000;
+
+function normalizeCouponCode(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+}
+
+function getFirstNameOrNickname(name: string | undefined | null): string {
+  const cleaned = stripHtmlTags(String(name || '')).trim();
+  if (!cleaned) return 'Shopper';
+  if (cleaned.includes('@')) {
+    const local = cleaned.split('@')[0].replace(/[^A-Za-z0-9_-]/g, '').slice(0, 16);
+    return local || 'Shopper';
+  }
+  const firstToken = cleaned.split(/\s+/)[0].replace(/[^A-Za-z0-9'_-]/g, '');
+  return (firstToken || 'Shopper').slice(0, 24);
+}
+
+function setServerSelectedBranch(data: ReturnType<typeof db.getRaw>, callerId: string, branchId: string) {
+  if (!callerId || !branchId) return;
+  if (!data.shopperSelectedBranches || typeof data.shopperSelectedBranches !== 'object') {
+    data.shopperSelectedBranches = {};
+  }
+  data.shopperSelectedBranches[callerId] = branchId;
+  const keys = Object.keys(data.shopperSelectedBranches);
+  if (keys.length > 5000) {
+    for (const k of keys.slice(0, keys.length - 4000)) {
+      delete data.shopperSelectedBranches[k];
+    }
+  }
+}
+
+function evaluateCouponForCart(
+  coupons: Coupon[],
+  cart: Cart,
+  rawCode: string,
+  shopperKey: string,
+  options?: { skipUsageCheck?: boolean }
+):
+  | { valid: true; coupon: Coupon; discountKes: number; bonusPoints: number }
+  | { valid: false } {
+  const code = normalizeCouponCode(rawCode);
+  if (!COUPON_CODE_REGEX.test(code)) return { valid: false };
+  if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) return { valid: false };
+
+  const coupon = coupons.find((c) => c.supermarketId === cart.supermarketId && c.code === code);
+  if (!coupon) return { valid: false };
+  if (coupon.status !== 'active') return { valid: false };
+
+  const nowMs = Date.now();
+  const startMs = new Date(coupon.startDate).getTime();
+  const endMs = new Date(coupon.endDate).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || nowMs < startMs || nowMs > endMs) {
+    return { valid: false };
+  }
+
+  if (Array.isArray(coupon.branchIds) && coupon.branchIds.length > 0 && !coupon.branchIds.includes(cart.branchId)) {
+    return { valid: false };
+  }
+
+  if (!options?.skipUsageCheck) {
+    if (coupon.maxTotalUses !== null && coupon.usedCount >= coupon.maxTotalUses) {
+      return { valid: false };
+    }
+    if (coupon.maxUsesPerShopper !== null) {
+      const usedByShopper = coupon.redemptionsByShopper?.[shopperKey] || 0;
+      if (usedByShopper >= coupon.maxUsesPerShopper) {
+        return { valid: false };
+      }
+    }
+  }
+
+  const netCartAfterItemPromos = cart.items.reduce(
+    (sum, it) => sum + Math.max(0, Number(it.effectiveTotal) || 0),
+    0
+  );
+  if (netCartAfterItemPromos <= 0) return { valid: false };
+  if (coupon.minCartTotalKes > 0 && netCartAfterItemPromos < coupon.minCartTotalKes) {
+    return { valid: false };
+  }
+
+  let discountKes = 0;
+  let bonusPoints = 0;
+
+  if (coupon.type === 'percent_cart') {
+    discountKes = Math.min(netCartAfterItemPromos, Math.round((netCartAfterItemPromos * coupon.value) / 100));
+  } else if (coupon.type === 'fixed_kes_cart') {
+    discountKes = Math.min(netCartAfterItemPromos, Math.round(coupon.value));
+  } else if (coupon.type === 'percent_product') {
+    const matchingTotal = cart.items
+      .filter(
+        (it) =>
+          (coupon.targetBarcode && it.barcode === coupon.targetBarcode) ||
+          (coupon.targetProductId && it.productId === coupon.targetProductId)
+      )
+      .reduce((sum, it) => sum + Math.max(0, Number(it.effectiveTotal) || 0), 0);
+    if (matchingTotal <= 0) {
+      return { valid: false };
+    }
+    discountKes = Math.min(matchingTotal, Math.round((matchingTotal * coupon.value) / 100));
+  } else if (coupon.type === 'bonus_points') {
+    bonusPoints = Math.max(0, Math.round(coupon.value));
+  } else {
+    return { valid: false };
+  }
+
+  return { valid: true, coupon, discountKes, bonusPoints };
+}
+
+// Recalculate cart totals (item promotions + applied coupon)
+function recalculateCart(cart: Cart, branchId: string, promotions: Promotion[], coupons?: Coupon[]) {
+  const allCoupons = Array.isArray(coupons) ? coupons : db.getRaw().coupons || [];
   let subtotal = 0;
-  let totalDiscount = 0;
+  let promoDiscount = 0;
 
   cart.items.forEach((item) => {
     const itemSubtotal = item.lockedPrice * item.quantity;
@@ -804,12 +958,43 @@ function recalculateCart(cart: Cart, branchId: string, promotions: Promotion[]) 
     item.effectiveTotal = itemSubtotal - item.discount;
 
     subtotal += itemSubtotal;
-    totalDiscount += item.discount;
+    promoDiscount += item.discount;
   });
 
   cart.subtotal = subtotal;
-  cart.totalDiscount = totalDiscount;
-  cart.finalTotal = subtotal - totalDiscount;
+  cart.promoDiscountTotal = promoDiscount;
+
+  let couponDiscountKes = 0;
+  let couponBonusPoints = 0;
+  if (cart.appliedCouponCode) {
+    const evalResult = evaluateCouponForCart(allCoupons, cart, cart.appliedCouponCode, cart.shopperId, {
+      skipUsageCheck: Boolean(cart.couponRedemptionApplied),
+    });
+    if (evalResult.valid) {
+      cart.couponId = evalResult.coupon.id;
+      cart.couponTitleEn = evalResult.coupon.titleEn;
+      cart.couponTitleSw = evalResult.coupon.titleSw;
+      cart.couponType = evalResult.coupon.type;
+      couponDiscountKes = evalResult.discountKes;
+      couponBonusPoints = evalResult.bonusPoints;
+    } else if (cart.status === 'active') {
+      cart.appliedCouponCode = null;
+      cart.couponId = null;
+      cart.couponTitleEn = null;
+      cart.couponTitleSw = null;
+      cart.couponType = null;
+    }
+  } else {
+    cart.couponId = null;
+    cart.couponTitleEn = null;
+    cart.couponTitleSw = null;
+    cart.couponType = null;
+  }
+
+  cart.couponDiscountKes = couponDiscountKes;
+  cart.couponBonusPoints = couponBonusPoints;
+  cart.totalDiscount = promoDiscount + couponDiscountKes;
+  cart.finalTotal = Math.max(0, subtotal - cart.totalDiscount);
   cart.budgetSummary = computeBudgetSummary(cart.finalTotal, cart.budgetLimit);
   cart.updatedAt = new Date().toISOString();
 }
@@ -861,12 +1046,81 @@ function getShopperOrGuestId(req: Request, user: User | null): string {
   return `guest_${crypto.createHash('sha256').update(ip + Date.now().toString()).digest('hex').substring(0, 16)}`;
 }
 
+function isJoinedSharedMember(cart: Cart, user: User | null): boolean {
+  if (!user || user.role !== 'shopper' || user.status !== 'active') return false;
+  if (!Array.isArray(cart.sharedMembers) || cart.sharedMembers.length === 0) return false;
+  return cart.sharedMembers.some((m) => m.userId === user.id && m.role === 'member');
+}
+
+function hasActiveSharedInvite(cart: Cart): boolean {
+  return Boolean(
+    cart.sharedInviteCode &&
+      !cart.sharedInviteRevokedAt &&
+      cart.sharedInviteExpiresAt &&
+      new Date(cart.sharedInviteExpiresAt).getTime() > Date.now()
+  );
+}
+
+function serializeCartForCaller(cart: Cart, user: User | null, callerId: string): Cart {
+  const isOwner = cart.shopperId === callerId;
+  const isMember = Boolean(user && isJoinedSharedMember(cart, user));
+  const isSharedCart = Boolean(
+    (Array.isArray(cart.sharedMembers) && cart.sharedMembers.length > 1) || hasActiveSharedInvite(cart)
+  );
+  const safeMembers = Array.isArray(cart.sharedMembers)
+    ? cart.sharedMembers.map((m) => ({
+        userId: m.userId,
+        displayName: getFirstNameOrNickname(m.displayName),
+        role: m.role,
+        joinedAt: m.joinedAt,
+      }))
+    : undefined;
+
+  if (isMember && !isOwner) {
+    return {
+      ...cart,
+      shopperName: getFirstNameOrNickname(cart.shopperName),
+      shopperPhone: '',
+      sharedInviteCode: null,
+      sharedMembers: safeMembers,
+      isSharedCart,
+      isCartOwner: false,
+    };
+  }
+
+  return {
+    ...cart,
+    sharedMembers: safeMembers,
+    isSharedCart,
+    isCartOwner: isOwner,
+  };
+}
+
+function generateSharedInviteCode(carts: Cart[]): string {
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const activeCodes = new Set(
+    carts
+      .filter((c) => c.sharedInviteCode && c.status === 'active' && !c.sharedInviteRevokedAt)
+      .map((c) => String(c.sharedInviteCode).toUpperCase())
+  );
+  for (let attempt = 0; attempt < 200; attempt++) {
+    let suffix = '';
+    for (let i = 0; i < 6; i++) {
+      suffix += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    const candidate = `FAM-${suffix}`;
+    if (!activeCodes.has(candidate)) return candidate;
+  }
+  return `FAM-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
 function canAccessCart(user: User | null, cart: Cart, guestId?: string): boolean {
   if (user) {
     if (user.role === 'admin') return true;
     if (user.role === 'owner' && user.supermarketId === cart.supermarketId) return true;
     if (user.role === 'staff' && user.branchId === cart.branchId) return true;
     if (cart.shopperId === user.id) return true;
+    if (isJoinedSharedMember(cart, user)) return true;
     return false;
   }
   if (guestId && cart.shopperId === guestId && guestId !== 'guest') {
@@ -3583,6 +3837,31 @@ const buildServerCartSummary = (
     loyaltyBalance = getLedgerBalance(data, callerUser.id);
   }
 
+  const isSharedCart = Boolean(
+    (Array.isArray(cart.sharedMembers) && cart.sharedMembers.length > 1) ||
+      hasActiveSharedInvite(cart) ||
+      cart.sharedEndedAt
+  );
+  let memberItemBreakdown: Array<{ userId: string; name: string; itemCount: number }> | undefined;
+  if (isSharedCart) {
+    const memberMap = new Map<string, { userId: string; name: string; itemCount: number }>();
+    for (const it of cart.items) {
+      const uid = it.addedByUserId || cart.shopperId;
+      const fallbackMember = (cart.sharedMembers || []).find((m) => m.userId === uid);
+      const displayName = getFirstNameOrNickname(
+        it.addedByName || fallbackMember?.displayName || (uid === cart.shopperId ? cart.shopperName : 'Shopper')
+      );
+      const existing = memberMap.get(uid);
+      const qty = Math.max(0, Number(it.quantity) || 0);
+      if (existing) {
+        existing.itemCount += qty;
+      } else {
+        memberMap.set(uid, { userId: uid, name: displayName, itemCount: qty });
+      }
+    }
+    memberItemBreakdown = Array.from(memberMap.values());
+  }
+
   return {
     cartId: cart.id,
     shortCode: cart.shortCode,
@@ -3590,15 +3869,428 @@ const buildServerCartSummary = (
     itemCount,
     lineItemCount: cart.items.length,
     subtotal: cart.subtotal,
+    promoDiscountTotal: cart.promoDiscountTotal ?? cart.totalDiscount,
     totalDiscount: cart.totalDiscount,
     finalTotal: cart.finalTotal,
+    appliedCouponCode: cart.appliedCouponCode || null,
+    couponDiscountKes: cart.couponDiscountKes || 0,
+    couponBonusPoints: cart.couponBonusPoints || 0,
     branchId: cart.branchId,
     branchName: br?.name || '',
     supermarketName: sm?.name || '',
     loyaltyEarnedOnCart,
     loyaltyBalance,
+    isSharedCart,
+    memberItemBreakdown,
   };
 };
+
+// Register shopper's verified active store branch on server (prevents branch spoofing)
+app.post('/api/shopper/select-branch', (req, res) => {
+  const user = getAuthUser(req);
+  const callerId = getShopperOrGuestId(req, user);
+  const branchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : '';
+  if (!branchId) {
+    return res.status(400).json({ error: 'branchId is required' });
+  }
+  const data = db.getRaw();
+  const branch = data.branches.find((b) => b.id === branchId && b.isActive);
+  if (!branch) {
+    return res.status(404).json({ error: 'Active branch not found' });
+  }
+  const supermarket = data.supermarkets.find((s) => s.id === branch.supermarketId);
+  if (!supermarket || supermarket.status !== 'active') {
+    return res.status(404).json({ error: 'Store branch is currently unavailable' });
+  }
+  setServerSelectedBranch(data, callerId, branch.id);
+  db.save();
+  return res.json({ success: true, branchId: branch.id, supermarketId: branch.supermarketId });
+});
+
+// Missing-Barcode Report: shopper reports missing item at their server-verified active branch
+app.post(
+  '/api/shopper/missing-barcode-report',
+  missingBarcodeReportIpLimiter,
+  missingBarcodeReportUserLimiter,
+  (req, res) => {
+    const user = getAuthUser(req);
+    const callerId = getShopperOrGuestId(req, user);
+    const rawBarcode = typeof req.body?.barcode === 'string' ? req.body.barcode.trim() : '';
+    const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : '';
+    const rawNote = req.body?.note !== undefined && req.body?.note !== null ? String(req.body.note) : '';
+
+    if (rawNote.trim().length > 200) {
+      return res.status(400).json({ error: 'Note cannot exceed 200 characters.' });
+    }
+
+    const valResult = validateBarcode(rawBarcode);
+    if (!valResult.isValid) {
+      return res.status(400).json({
+        error: valResult.error || 'Please scan or enter a valid EAN-13, EAN-8, UPC-A, UPC-E, or Code 128 barcode.',
+      });
+    }
+
+    const data = db.getRaw();
+    const activeCart = data.carts.find(
+      (c) =>
+        c.status === 'active' &&
+        (c.shopperId === callerId || (user && isJoinedSharedMember(c, user)))
+    );
+    const recordedSelectedBranchId = data.shopperSelectedBranches?.[callerId] || '';
+    const trustedBranchId = activeCart?.branchId || recordedSelectedBranchId;
+
+    if (!trustedBranchId) {
+      return res.status(400).json({ error: 'Please select an active supermarket branch first.' });
+    }
+    if (requestedBranchId && requestedBranchId !== trustedBranchId) {
+      return res.status(403).json({
+        error: 'Branch mismatch: reports can only be submitted for your active selected branch.',
+      });
+    }
+
+    const branch = data.branches.find((b) => b.id === trustedBranchId && b.isActive);
+    if (!branch) {
+      return res.status(404).json({ error: 'Active store branch not found' });
+    }
+    const supermarket = data.supermarkets.find((s) => s.id === branch.supermarketId);
+    if (!supermarket || supermarket.status !== 'active') {
+      return res.status(404).json({ error: 'Store branch is currently unavailable' });
+    }
+
+    const cleanNote = stripHtmlTags(rawNote).slice(0, 200);
+    const issue = recordProductIssue(data, {
+      supermarketId: branch.supermarketId,
+      branchId: branch.id,
+      branchName: branch.name,
+      issueType: 'missing_barcode_report',
+      barcode: rawBarcode,
+      detail: cleanNote
+        ? `Shopper reported missing item (${rawBarcode}) at ${branch.name}: ${cleanNote}`
+        : `Shopper reported missing item (${rawBarcode}) at ${branch.name}`,
+      note: cleanNote,
+    });
+    db.save();
+
+    return res.status(201).json({
+      success: true,
+      reportId: issue.id,
+      barcode: issue.barcode,
+      branchId: branch.id,
+      branchName: branch.name,
+      occurrenceCount: issue.occurrenceCount,
+      lastSeenAt: issue.lastSeenAt,
+    });
+  }
+);
+
+// Public coupons for a specific branch (strictly that supermarket & branch, excludes hiddenCodeOnly)
+app.get('/api/shopper/coupons', (req, res) => {
+  const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+  if (!branchId) {
+    return res.status(400).json({ error: 'branchId is required' });
+  }
+  const data = db.getRaw();
+  const branch = data.branches.find((b) => b.id === branchId && b.isActive);
+  if (!branch) {
+    return res.status(404).json({ error: 'Branch not found' });
+  }
+  const supermarket = data.supermarkets.find((s) => s.id === branch.supermarketId);
+  if (!supermarket || supermarket.status !== 'active') {
+    return res.status(404).json({ error: 'Store branch is currently unavailable' });
+  }
+
+  const nowMs = Date.now();
+  const list: PublicBranchCoupon[] = (data.coupons || [])
+    .filter((c) => {
+      if (c.supermarketId !== branch.supermarketId) return false;
+      if (c.status !== 'active') return false;
+      if (c.hiddenCodeOnly) return false;
+      const startMs = new Date(c.startDate).getTime();
+      const endMs = new Date(c.endDate).getTime();
+      if (Number.isNaN(startMs) || Number.isNaN(endMs) || nowMs < startMs || nowMs > endMs) return false;
+      if (Array.isArray(c.branchIds) && c.branchIds.length > 0 && !c.branchIds.includes(branch.id)) return false;
+      if (c.maxTotalUses !== null && c.usedCount >= c.maxTotalUses) return false;
+      return true;
+    })
+    .map((c) => ({
+      id: c.id,
+      code: c.code,
+      titleEn: c.titleEn,
+      titleSw: c.titleSw,
+      type: c.type,
+      value: c.value,
+      targetBarcode: c.targetBarcode || null,
+      minCartTotalKes: c.minCartTotalKes || 0,
+      endDate: c.endDate,
+    }));
+
+  return res.json(list);
+});
+
+// Apply a coupon code to the shopper's active cart (rate-limited; returns identical generic error on all failures)
+app.post('/api/shopper/cart/coupon', couponApplyIpLimiter, couponApplyUserLimiter, (req, res) => {
+  const user = getAuthUser(req);
+  const callerId = getShopperOrGuestId(req, user);
+  const { cartId, branchId, code } = req.body || {};
+  const data = db.getRaw();
+
+  let cart: Cart | undefined;
+  if (cartId && typeof cartId === 'string') {
+    cart = data.carts.find((c) => c.id === cartId);
+  } else if (branchId && typeof branchId === 'string') {
+    cart =
+      data.carts.find(
+        (c) => c.status === 'active' && c.branchId === branchId && user && isJoinedSharedMember(c, user)
+      ) ||
+      data.carts.find(
+        (c) => c.status === 'active' && c.branchId === branchId && c.shopperId === callerId
+      );
+  }
+
+  if (!cart) {
+    return res.status(400).json({ error: GENERIC_COUPON_ERROR });
+  }
+  if (!canAccessCart(user, cart, callerId)) {
+    return res.status(403).json({ error: "Forbidden: You cannot modify another shopper's cart." });
+  }
+  if (cart.status !== 'active') {
+    return res.status(400).json({ error: GENERIC_COUPON_ERROR });
+  }
+
+  const evalRes = evaluateCouponForCart(data.coupons || [], cart, String(code || ''), cart.shopperId);
+  if (!evalRes.valid) {
+    return res.status(400).json({ error: GENERIC_COUPON_ERROR });
+  }
+
+  cart.appliedCouponCode = evalRes.coupon.code;
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
+  db.save();
+
+  return res.json(serializeCartForCaller(cart, user, callerId));
+});
+
+// Remove applied coupon from active cart
+app.delete('/api/shopper/cart/coupon', (req, res) => {
+  const user = getAuthUser(req);
+  const callerId = getShopperOrGuestId(req, user);
+  const cartId =
+    (typeof req.body?.cartId === 'string' && req.body.cartId) ||
+    (typeof req.query.cartId === 'string' && req.query.cartId) ||
+    '';
+
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === cartId);
+  if (!cart) return res.status(404).json({ error: 'Cart not found' });
+  if (!canAccessCart(user, cart, callerId)) {
+    return res.status(403).json({ error: "Forbidden: You cannot modify another shopper's cart." });
+  }
+  if (cart.status !== 'active') {
+    return res.status(400).json({ error: 'This cart is closed and cannot be modified.' });
+  }
+
+  cart.appliedCouponCode = null;
+  cart.couponId = null;
+  cart.couponTitleEn = null;
+  cart.couponTitleSw = null;
+  cart.couponType = null;
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
+  db.save();
+
+  return res.json(serializeCartForCaller(cart, user, callerId));
+});
+
+// Shared Family Cart: Owner creates/gets an expiring 2-hour invite code (signed-in shoppers only)
+app.post('/api/shopper/cart/:cartId/share', requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === req.params.cartId);
+  if (!cart) return res.status(404).json({ error: 'Cart not found' });
+
+  if (cart.shopperId !== user.id) {
+    return res.status(403).json({ error: 'Only the cart owner can invite others to this cart.' });
+  }
+  if (cart.status !== 'active') {
+    return res.status(400).json({ error: 'Only an active open cart can be shared.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  if (!Array.isArray(cart.sharedMembers) || cart.sharedMembers.length === 0) {
+    cart.sharedMembers = [
+      {
+        userId: user.id,
+        displayName: getFirstNameOrNickname(user.name),
+        role: 'owner',
+        joinedAt: cart.createdAt || nowIso,
+      },
+    ];
+  }
+
+  if (!hasActiveSharedInvite(cart)) {
+    cart.sharedInviteCode = generateSharedInviteCode(data.carts);
+    cart.sharedInviteExpiresAt = new Date(Date.now() + SHARED_CART_INVITE_TTL_MS).toISOString();
+    cart.sharedInviteRevokedAt = null;
+    cart.sharedEndedAt = null;
+  }
+
+  cart.updatedAt = nowIso;
+  db.save();
+
+  return res.json({
+    inviteCode: cart.sharedInviteCode,
+    expiresAt: cart.sharedInviteExpiresAt,
+    maxMembers: MAX_SHARED_CART_MEMBERS,
+    cart: serializeCartForCaller(cart, user, user.id),
+  });
+});
+
+// Shared Family Cart: Owner revokes invite and optionally ends sharing
+app.delete('/api/shopper/cart/:cartId/share', requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === req.params.cartId);
+  if (!cart) return res.status(404).json({ error: 'Cart not found' });
+
+  if (cart.shopperId !== user.id) {
+    return res.status(403).json({ error: 'Only the cart owner can manage sharing for this cart.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const endSharing = req.body?.endSharing === true || req.query?.endSharing === 'true';
+  cart.sharedInviteCode = null;
+  cart.sharedInviteExpiresAt = null;
+  cart.sharedInviteRevokedAt = nowIso;
+
+  if (endSharing) {
+    cart.sharedMembers = (cart.sharedMembers || []).filter((m) => m.role === 'owner');
+    cart.sharedEndedAt = nowIso;
+    if (!Array.isArray(cart.sharedNotices)) cart.sharedNotices = [];
+    cart.sharedNotices.unshift({
+      id: `scn_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      type: 'ended',
+      displayName: getFirstNameOrNickname(user.name),
+      createdAt: nowIso,
+    });
+    cart.sharedNotices = cart.sharedNotices.slice(0, 15);
+  }
+
+  cart.updatedAt = nowIso;
+  db.save();
+
+  return res.json({ success: true, cart: serializeCartForCaller(cart, user, user.id) });
+});
+
+// Shared Family Cart: Signed-in shopper joins an active cart using invite code
+app.post(
+  '/api/shopper/cart/join',
+  sharedCartJoinIpLimiter,
+  sharedCartJoinUserLimiter,
+  requireAuth,
+  requireRole(['shopper']),
+  (req, res) => {
+    const user = (req as any).user as User;
+    const rawCode = typeof req.body?.inviteCode === 'string' ? req.body.inviteCode.trim().toUpperCase() : '';
+    if (!rawCode) {
+      return res.status(400).json({ error: 'Please enter a valid shared cart invite code.' });
+    }
+
+    const data = db.getRaw();
+    const cart = data.carts.find(
+      (c) => c.sharedInviteCode && c.sharedInviteCode.toUpperCase() === rawCode
+    );
+    if (!cart || cart.sharedInviteRevokedAt || !cart.sharedInviteExpiresAt) {
+      return res.status(400).json({ error: 'Invalid or expired shared cart invite code.' });
+    }
+    if (cart.status !== 'active') {
+      return res.status(400).json({ error: 'This shared cart is already closed and cannot be joined.' });
+    }
+    if (new Date(cart.sharedInviteExpiresAt).getTime() <= Date.now()) {
+      return res.status(400).json({ error: 'This shared cart invite has expired.' });
+    }
+
+    const branch = data.branches.find((b) => b.id === cart.branchId && b.isActive);
+    const supermarket = branch ? data.supermarkets.find((s) => s.id === branch.supermarketId) : undefined;
+    if (!branch || !supermarket || supermarket.status !== 'active') {
+      return res.status(404).json({ error: 'This store branch is currently unavailable.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    if (!Array.isArray(cart.sharedMembers) || cart.sharedMembers.length === 0) {
+      cart.sharedMembers = [
+        {
+          userId: cart.shopperId,
+          displayName: getFirstNameOrNickname(cart.shopperName),
+          role: 'owner',
+          joinedAt: cart.createdAt || nowIso,
+        },
+      ];
+    }
+
+    const alreadyMember = cart.sharedMembers.some((m) => m.userId === user.id);
+    if (!alreadyMember) {
+      if (cart.sharedMembers.length >= MAX_SHARED_CART_MEMBERS) {
+        return res.status(400).json({
+          error: 'This shared cart is full (maximum 5 shoppers per cart).',
+        });
+      }
+      const memberDisplayName = getFirstNameOrNickname(user.name);
+      cart.sharedMembers.push({
+        userId: user.id,
+        displayName: memberDisplayName,
+        role: 'member',
+        joinedAt: nowIso,
+      });
+      if (!Array.isArray(cart.sharedNotices)) cart.sharedNotices = [];
+      cart.sharedNotices.unshift({
+        id: `scn_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        type: 'joined',
+        displayName: memberDisplayName,
+        createdAt: nowIso,
+      });
+      cart.sharedNotices = cart.sharedNotices.slice(0, 15);
+      cart.updatedAt = nowIso;
+    }
+
+    setServerSelectedBranch(data, user.id, branch.id);
+    db.save();
+
+    return res.json({
+      success: true,
+      cart: serializeCartForCaller(cart, user, user.id),
+      branch,
+    });
+  }
+);
+
+// Shared Family Cart: Joined member leaves the shared cart
+app.post('/api/shopper/cart/:cartId/leave', requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === req.params.cartId);
+  if (!cart) return res.status(404).json({ error: 'Cart not found' });
+
+  if (cart.shopperId === user.id) {
+    return res.status(400).json({ error: 'As the cart owner, use End sharing instead of Leave.' });
+  }
+  if (!isJoinedSharedMember(cart, user)) {
+    return res.status(403).json({ error: 'You are not a member of this shared cart.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const displayName = getFirstNameOrNickname(user.name);
+  cart.sharedMembers = (cart.sharedMembers || []).filter((m) => m.userId !== user.id);
+  if (!Array.isArray(cart.sharedNotices)) cart.sharedNotices = [];
+  cart.sharedNotices.unshift({
+    id: `scn_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    type: 'left',
+    displayName,
+    createdAt: nowIso,
+  });
+  cart.sharedNotices = cart.sharedNotices.slice(0, 15);
+  cart.updatedAt = nowIso;
+  db.save();
+
+  return res.json({ success: true });
+});
 
 app.get('/api/shopper/cart', (req, res) => {
   const user = getAuthUser(req);
@@ -3612,20 +4304,34 @@ app.get('/api/shopper/cart', (req, res) => {
       return res.status(404).json({ error: 'Cart not found' });
     }
     if (!canAccessCart(user, specificCart, callerId)) {
-      return res.status(403).json({ error: 'Forbidden: You cannot view another shopper\'s cart.' });
+      return res.status(403).json({ error: "Forbidden: You cannot view another shopper's cart." });
     }
-    return res.json(specificCart);
+    setServerSelectedBranch(data, callerId, specificCart.branchId);
+    return res.json(serializeCartForCaller(specificCart, user, callerId));
   }
 
+  const targetBranchId = typeof branchId === 'string' && branchId.trim() ? branchId.trim() : '';
+
+  // Prioritize active joined shared cart if shopper is currently in one for this branch
   let cart = data.carts.find(
     (c) =>
-      c.shopperId === callerId &&
       c.status === 'active' &&
-      (!branchId || c.branchId === branchId)
+      user &&
+      isJoinedSharedMember(c, user) &&
+      (!targetBranchId || c.branchId === targetBranchId)
   );
 
-  if (!cart && branchId) {
-    const branch = data.branches.find((b) => b.id === branchId);
+  if (!cart) {
+    cart = data.carts.find(
+      (c) =>
+        c.shopperId === callerId &&
+        c.status === 'active' &&
+        (!targetBranchId || c.branchId === targetBranchId)
+    );
+  }
+
+  if (!cart && targetBranchId) {
+    const branch = data.branches.find((b) => b.id === targetBranchId);
     if (branch) {
       const defaultCap =
         user?.role === 'shopper' && typeof user.defaultBudgetKes === 'number' && user.defaultBudgetKes > 0
@@ -3642,6 +4348,7 @@ app.get('/api/shopper/cart', (req, res) => {
         status: 'active',
         items: [],
         subtotal: 0,
+        promoDiscountTotal: 0,
         totalDiscount: 0,
         finalTotal: 0,
         budgetLimit: defaultCap,
@@ -3650,15 +4357,19 @@ app.get('/api/shopper/cart', (req, res) => {
         updatedAt: new Date().toISOString(),
       };
       data.carts.push(cart);
+      setServerSelectedBranch(data, callerId, branch.id);
       db.save();
     }
+  } else if (cart) {
+    setServerSelectedBranch(data, callerId, cart.branchId);
+    db.save();
   }
 
   if (cart && !cart.budgetSummary) {
     cart.budgetSummary = computeBudgetSummary(cart.finalTotal, cart.budgetLimit);
   }
 
-  res.json(cart || null);
+  res.json(cart ? serializeCartForCaller(cart, user, callerId) : null);
 });
 
 // Start a fresh active empty cart (used after finishing a cart on the Goodbye screen)
@@ -3673,6 +4384,8 @@ app.post('/api/shopper/cart/new', (req, res) => {
   const data = db.getRaw();
   const branch = data.branches.find((b) => b.id === branchId);
   if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+  setServerSelectedBranch(data, callerId, branch.id);
 
   const defaultCap =
     user?.role === 'shopper' && typeof user.defaultBudgetKes === 'number' && user.defaultBudgetKes > 0
@@ -3690,11 +4403,11 @@ app.post('/api/shopper/cart/new', (req, res) => {
     if ((existingEmpty.budgetLimit === null || existingEmpty.budgetLimit === undefined) && defaultCap !== null) {
       existingEmpty.budgetLimit = defaultCap;
       existingEmpty.budgetSummary = computeBudgetSummary(existingEmpty.finalTotal, defaultCap);
-      db.save();
     } else if (!existingEmpty.budgetSummary) {
       existingEmpty.budgetSummary = computeBudgetSummary(existingEmpty.finalTotal, existingEmpty.budgetLimit);
     }
-    return res.json(existingEmpty);
+    db.save();
+    return res.json(serializeCartForCaller(existingEmpty, user, callerId));
   }
 
   const newCart: Cart = {
@@ -3708,6 +4421,7 @@ app.post('/api/shopper/cart/new', (req, res) => {
     status: 'active',
     items: [],
     subtotal: 0,
+    promoDiscountTotal: 0,
     totalDiscount: 0,
     finalTotal: 0,
     budgetLimit: defaultCap,
@@ -3718,10 +4432,10 @@ app.post('/api/shopper/cart/new', (req, res) => {
   data.carts.push(newCart);
   db.save();
 
-  res.json(newCart);
+  res.json(serializeCartForCaller(newCart, user, callerId));
 });
 
-// Server-authoritative summary for an owned cart (active, locked, verified, or completed)
+// Server-authoritative summary for an owned/shared cart (active, locked, verified, or completed)
 app.get('/api/shopper/cart/summary', (req, res) => {
   const user = getAuthUser(req);
   const callerId = getShopperOrGuestId(req, user);
@@ -3733,13 +4447,13 @@ app.get('/api/shopper/cart/summary', (req, res) => {
     cart = data.carts.find((c) => c.id === cartId);
     if (!cart) return res.status(404).json({ error: 'Cart not found' });
     if (!canAccessCart(user, cart, callerId)) {
-      return res.status(403).json({ error: 'Forbidden: You cannot view another shopper\'s cart.' });
+      return res.status(403).json({ error: "Forbidden: You cannot view another shopper's cart." });
     }
   } else {
     cart = data.carts
       .filter(
         (c) =>
-          c.shopperId === callerId &&
+          (c.shopperId === callerId || (user && isJoinedSharedMember(c, user))) &&
           c.items.length > 0 &&
           (!branchId || c.branchId === branchId)
       )
@@ -3748,7 +4462,7 @@ app.get('/api/shopper/cart/summary', (req, res) => {
   }
 
   return res.json({
-    cart,
+    cart: serializeCartForCaller(cart, user, callerId),
     summary: buildServerCartSummary(data, cart, user),
   });
 });
@@ -3808,12 +4522,20 @@ app.post('/api/shopper/cart/add', (req, res) => {
   }
 
   if (!cart) {
-    cart = data.carts.find(
-      (c) =>
-        c.shopperId === callerId &&
-        c.branchId === branchId &&
-        c.status === 'active'
-    );
+    cart =
+      data.carts.find(
+        (c) =>
+          c.status === 'active' &&
+          c.branchId === branchId &&
+          user &&
+          isJoinedSharedMember(c, user)
+      ) ||
+      data.carts.find(
+        (c) =>
+          c.shopperId === callerId &&
+          c.branchId === branchId &&
+          c.status === 'active'
+      );
   }
 
   if (!cart) {
@@ -3832,6 +4554,7 @@ app.post('/api/shopper/cart/add', (req, res) => {
       status: 'active',
       items: [],
       subtotal: 0,
+      promoDiscountTotal: 0,
       totalDiscount: 0,
       finalTotal: 0,
       budgetLimit: defaultCap,
@@ -3842,11 +4565,18 @@ app.post('/api/shopper/cart/add', (req, res) => {
     data.carts.push(cart);
   }
 
+  setServerSelectedBranch(data, callerId, branch.id);
+  const adderDisplayName = getFirstNameOrNickname(user?.name || 'Shopper');
+
   const effectiveAisle = (bp?.aisleOverride || product.aisle || '').trim();
   const effectiveShelf = (bp?.shelfOverride || product.shelf || '').trim();
-  const existingItem = cart.items.find((i) => i.barcode === cleanBarcode);
+  const existingItem = cart.items.find(
+    (i) => i.barcode === cleanBarcode && (i.addedByUserId || cart.shopperId) === callerId
+  );
   if (existingItem) {
     existingItem.quantity += quantity;
+    if (!existingItem.addedByUserId) existingItem.addedByUserId = callerId;
+    if (!existingItem.addedByName) existingItem.addedByName = adderDisplayName;
   } else {
     const newItem: CartItem = {
       id: `ci_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
@@ -3864,11 +4594,13 @@ app.post('/api/shopper/cart/add', (req, res) => {
       effectiveTotal: currentBranchPrice * quantity,
       scannedAt: new Date().toISOString(),
       verifiedByCashier: false,
+      addedByUserId: callerId,
+      addedByName: adderDisplayName,
     };
     cart.items.push(newItem);
   }
 
-  recalculateCart(cart, branchId, data.promotions);
+  recalculateCart(cart, branchId, data.promotions, data.coupons || []);
 
   // Auto-tick matching unticked shopping list items owned/editable by this shopper
   const nowIso = new Date().toISOString();
@@ -3899,7 +4631,7 @@ app.post('/api/shopper/cart/add', (req, res) => {
   });
   db.save();
 
-  res.json(cart);
+  res.json(serializeCartForCaller(cart, user, callerId));
 });
 
 // Update item quantity with ownership verification & closed-cart lock guard
@@ -3911,9 +4643,9 @@ app.put('/api/shopper/cart/quantity', (req, res) => {
   const cart = data.carts.find((c) => c.id === cartId);
   if (!cart) return res.status(404).json({ error: 'Cart not found' });
 
-  // Ownership verification: shopper can only modify their own cart
+  // Ownership verification: shopper can only modify their own/shared cart
   if (!canAccessCart(user, cart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot modify another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot modify another shopper's cart." });
   }
 
   if (cart.status !== 'active') {
@@ -3923,16 +4655,24 @@ app.put('/api/shopper/cart/quantity', (req, res) => {
   const itemIndex = cart.items.findIndex((i) => i.id === itemId);
   if (itemIndex === -1) return res.status(404).json({ error: 'Item not in cart' });
 
+  const targetItem = cart.items[itemIndex];
+  const itemAddedBy = targetItem.addedByUserId || cart.shopperId;
+  if (user?.role === 'shopper' && cart.shopperId !== user.id && itemAddedBy !== callerId) {
+    return res.status(403).json({
+      error: 'In a shared cart, you can only change or remove items that you added.',
+    });
+  }
+
   if (quantity <= 0) {
     cart.items.splice(itemIndex, 1);
   } else {
     cart.items[itemIndex].quantity = quantity;
   }
 
-  recalculateCart(cart, cart.branchId, data.promotions);
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
   db.save();
 
-  res.json(cart);
+  res.json(serializeCartForCaller(cart, user, callerId));
 });
 
 // Get or save default shopper budget (signed-in shoppers only)
@@ -4100,6 +4840,17 @@ app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (r
       c.shopperName = 'Deleted Shopper';
       c.shopperPhone = '';
     }
+    if (Array.isArray(c.sharedMembers)) {
+      c.sharedMembers = c.sharedMembers.map((m) =>
+        m.userId === user.id ? { ...m, userId: anonymizedId, displayName: 'Shopper' } : m
+      );
+    }
+    for (const it of c.items || []) {
+      if (it.addedByUserId === user.id) {
+        it.addedByUserId = anonymizedId;
+        it.addedByName = 'Shopper';
+      }
+    }
   }
 
   for (const lt of data.loyaltyTransactions || []) {
@@ -4189,9 +4940,12 @@ app.post('/api/shopper/cart/budget', (req, res) => {
   const cart = data.carts.find((c) => c.id === cartId);
   if (!cart) return res.status(404).json({ error: 'Cart not found' });
 
-  // Ownership verification
+  // Ownership verification: only cart owner can edit budget
   if (!canAccessCart(user, cart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot modify another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot modify another shopper's cart." });
+  }
+  if (cart.shopperId !== callerId) {
+    return res.status(403).json({ error: 'Only the cart owner can change the budget limit.' });
   }
 
   if (cart.status !== 'active') {
@@ -4209,9 +4963,9 @@ app.post('/api/shopper/cart/budget', (req, res) => {
 
   cart.budgetLimit = normalizedLimit;
   // Always compute totals & budget status using server's locked prices (never browser values)
-  recalculateCart(cart, cart.branchId, data.promotions);
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
   db.save();
-  res.json(cart);
+  res.json(serializeCartForCaller(cart, user, callerId));
 });
 
 // Shared idempotent cart closing helper used by both /lock and /finish
@@ -4227,6 +4981,8 @@ const closeShopperCart = (
     cart.status = 'locked';
     if (!cart.shortCode) cart.shortCode = generateShortCode(cart.branchId);
     cart.finishedAt = cart.finishedAt || nowIso;
+    cart.sharedInviteCode = null;
+    cart.sharedInviteExpiresAt = null;
     cart.updatedAt = nowIso;
     db.save();
   } else {
@@ -4256,9 +5012,12 @@ app.post('/api/shopper/cart/lock', (req, res) => {
   const cart = data.carts.find((c) => c.id === cartId);
   if (!cart) return res.status(404).json({ error: 'Cart not found' });
 
-  // Ownership verification
+  // Ownership verification: only cart owner can finish/lock
   if (!canAccessCart(user, cart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot lock another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot lock another shopper's cart." });
+  }
+  if (cart.shopperId !== callerId) {
+    return res.status(403).json({ error: 'Only the cart owner can lock or finish this shared cart.' });
   }
 
   if (cart.items.length === 0) {
@@ -4269,7 +5028,7 @@ app.post('/api/shopper/cart/lock', (req, res) => {
   }
 
   const closed = closeShopperCart(data, cart, user);
-  res.json(closed.cart);
+  res.json(serializeCartForCaller(closed.cart, user, callerId));
 });
 
 // Finish shopping cleanly & idempotently -> closes cart & returns authoritative server summary
@@ -4285,9 +5044,12 @@ app.post('/api/shopper/cart/finish', (req, res) => {
   const cart = data.carts.find((c) => c.id === cartId);
   if (!cart) return res.status(404).json({ error: 'Cart not found' });
 
-  // Ownership verification
+  // Ownership verification: only cart owner can finish shared cart
   if (!canAccessCart(user, cart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot finish another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot finish another shopper's cart." });
+  }
+  if (cart.shopperId !== callerId) {
+    return res.status(403).json({ error: 'Only the cart owner can finish this shared cart.' });
   }
 
   if (cart.items.length === 0) {
@@ -4301,7 +5063,7 @@ app.post('/api/shopper/cart/finish', (req, res) => {
   res.json({
     success: true,
     alreadyClosed: closed.alreadyClosed,
-    cart: closed.cart,
+    cart: serializeCartForCaller(closed.cart, user, callerId),
     summary: closed.summary,
   });
 });
@@ -4326,7 +5088,7 @@ app.post('/api/shopper/cart/sync', (req, res) => {
     : undefined;
 
   if (serverCart && !canAccessCart(user, serverCart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot sync into another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot sync into another shopper's cart." });
   }
 
   // Never allow client sync to alter or forge an already closed/verified/completed/flagged/cancelled cart
@@ -4342,15 +5104,24 @@ app.post('/api/shopper/cart/sync', (req, res) => {
   }
 
   // Strictly limit client-supplied cart status to shopper-owned pre-till states only
-  const safeClientStatus: Cart['status'] = payload.status === 'locked' ? 'locked' : 'active';
+  const safeClientStatus: Cart['status'] =
+    serverCart && serverCart.shopperId !== callerId
+      ? serverCart.status
+      : payload.status === 'locked'
+      ? 'locked'
+      : 'active';
 
   if (!serverCart) {
-    serverCart = data.carts.find(
-      (c) =>
-        c.shopperId === callerId &&
-        c.branchId === branchId &&
-        c.status === 'active'
-    );
+    serverCart =
+      data.carts.find(
+        (c) => c.status === 'active' && c.branchId === branchId && user && isJoinedSharedMember(c, user)
+      ) ||
+      data.carts.find(
+        (c) =>
+          c.shopperId === callerId &&
+          c.branchId === branchId &&
+          c.status === 'active'
+      );
   }
 
   const normalizeSyncedItems = (rawItems: any[]): CartItem[] => {
@@ -4387,6 +5158,11 @@ app.post('/api/shopper/cart/sync', (req, res) => {
           effectiveTotal: authoritativePrice * qty,
           scannedAt: typeof raw.scannedAt === 'string' ? raw.scannedAt : new Date().toISOString(),
           verifiedByCashier: false,
+          addedByUserId: typeof raw.addedByUserId === 'string' ? raw.addedByUserId : callerId,
+          addedByName:
+            typeof raw.addedByName === 'string' && raw.addedByName
+              ? getFirstNameOrNickname(raw.addedByName)
+              : getFirstNameOrNickname(user?.name || 'Shopper'),
         });
       }
     }
@@ -4414,6 +5190,7 @@ app.post('/api/shopper/cart/sync', (req, res) => {
       status: safeClientStatus,
       items: Array.isArray(payload.items) ? normalizeSyncedItems(payload.items) : [],
       subtotal: 0,
+      promoDiscountTotal: 0,
       totalDiscount: 0,
       finalTotal: 0,
       budgetLimit: safeBudgetLimit,
@@ -4423,18 +5200,36 @@ app.post('/api/shopper/cart/sync', (req, res) => {
       updatedAt: new Date().toISOString(),
     };
     data.carts.push(serverCart);
+  } else if (serverCart.shopperId !== callerId) {
+    // Shared cart member syncing offline scans only merges their own items
+    if (Array.isArray(payload.items)) {
+      const othersItems = serverCart.items.filter(
+        (it) => (it.addedByUserId || serverCart!.shopperId) !== callerId
+      );
+      const mySynced = normalizeSyncedItems(payload.items).filter(
+        (it) => !it.addedByUserId || it.addedByUserId === callerId
+      );
+      serverCart.items = [...othersItems, ...mySynced];
+    }
+    serverCart.syncedAt = new Date().toISOString();
   } else {
     if (Array.isArray(payload.items)) serverCart.items = normalizeSyncedItems(payload.items);
     if (payload.budgetLimit !== undefined) serverCart.budgetLimit = safeBudgetLimit;
     serverCart.status = safeClientStatus;
+    if (safeClientStatus === 'locked') {
+      serverCart.sharedInviteCode = null;
+      serverCart.sharedInviteExpiresAt = null;
+    }
     serverCart.isOfflineCreated = true;
     serverCart.syncedAt = new Date().toISOString();
   }
 
-  recalculateCart(serverCart, serverCart.branchId, data.promotions);
+  setServerSelectedBranch(data, callerId, serverCart.branchId);
+  recalculateCart(serverCart, serverCart.branchId, data.promotions, data.coupons || []);
   db.save();
 
-  res.json(req.body?.offlineCart ? { success: true, cart: serverCart } : serverCart);
+  const serialized = serializeCartForCaller(serverCart, user, callerId);
+  res.json(req.body?.offlineCart ? { success: true, cart: serialized } : serialized);
 });
 
 app.delete('/api/shopper/cart/:id', (req, res) => {
@@ -4445,7 +5240,10 @@ app.delete('/api/shopper/cart/:id', (req, res) => {
   if (!cart) return res.status(404).json({ error: 'Cart not found' });
 
   if (!canAccessCart(user, cart, callerId)) {
-    return res.status(403).json({ error: 'Forbidden: You cannot modify another shopper\'s cart.' });
+    return res.status(403).json({ error: "Forbidden: You cannot modify another shopper's cart." });
+  }
+  if (cart.shopperId !== callerId) {
+    return res.status(403).json({ error: 'Only the cart owner can clear a shared cart.' });
   }
 
   if (cart.status !== 'active') {
@@ -4453,10 +5251,11 @@ app.delete('/api/shopper/cart/:id', (req, res) => {
   }
 
   cart.items = [];
-  recalculateCart(cart, cart.branchId, data.promotions);
+  cart.appliedCouponCode = null;
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
   cart.status = 'active';
   db.save();
-  return res.json(cart);
+  return res.json(serializeCartForCaller(cart, user, callerId));
 });
 
 // ==========================================
@@ -5437,17 +6236,44 @@ app.post('/api/cashier/verify', requireAuth, (req, res) => {
   cart.status = 'verified';
   cart.verifiedByStaffId = user.id;
   cart.verifiedAt = new Date().toISOString();
+  cart.sharedInviteCode = null;
+  cart.sharedInviteExpiresAt = null;
   cart.updatedAt = new Date().toISOString();
+
+  // Re-evaluate cart totals (keeps applied coupon exact on verification)
+  recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
 
   // Award Loyalty Points strictly on cashier verification (idempotent, configurable rates/caps/min spend)
   const pointsEarned = awardPointsForVerifiedCart(data, cart, user);
+
+  // Idempotently record coupon redemption stats ONLY once cashier verifies the cart
+  if (cart.appliedCouponCode && !cart.couponRedemptionApplied) {
+    const appliedCoupon = (data.coupons || []).find(
+      (c) =>
+        (cart.couponId && c.id === cart.couponId) ||
+        (c.supermarketId === cart.supermarketId && c.code === cart.appliedCouponCode)
+    );
+    if (appliedCoupon) {
+      const couponPtsCredited = Math.min(cart.couponBonusPoints || 0, pointsEarned);
+      appliedCoupon.usedCount = (appliedCoupon.usedCount || 0) + 1;
+      appliedCoupon.totalSavingKes = (appliedCoupon.totalSavingKes || 0) + (cart.couponDiscountKes || 0);
+      appliedCoupon.totalBonusPointsGiven = (appliedCoupon.totalBonusPointsGiven || 0) + couponPtsCredited;
+      if (!appliedCoupon.redemptionsByShopper || typeof appliedCoupon.redemptionsByShopper !== 'object') {
+        appliedCoupon.redemptionsByShopper = {};
+      }
+      appliedCoupon.redemptionsByShopper[cart.shopperId] =
+        (appliedCoupon.redemptionsByShopper[cart.shopperId] || 0) + 1;
+      appliedCoupon.updatedAt = new Date().toISOString();
+      cart.couponRedemptionApplied = true;
+    }
+  }
 
   logAudit(
     user,
     'CART_VERIFIED',
     'cart',
     cart.id,
-    `Cart ${cart.shortCode} verified by ${user.name}${pointsEarned > 0 ? ` (+${pointsEarned} loyalty pts)` : ''}`,
+    `Cart ${cart.shortCode} verified by ${user.name}${pointsEarned > 0 ? ` (+${pointsEarned} loyalty pts)` : ''}${cart.appliedCouponCode ? ` [Coupon ${cart.appliedCouponCode}]` : ''}`,
     cart.supermarketId,
     cart.branchId
   );
@@ -6227,15 +7053,17 @@ app.post('/api/owner/products', requireAuth, requireRole(['owner', 'admin']), (r
     }
   }
 
-  // Mark any matching unmatched_scan issues resolved now that product exists
+  // Mark any matching unmatched_scan and missing_barcode_report issues resolved now that product exists
   for (const iss of data.productIssues || []) {
     if (
       iss.supermarketId === targetSmId &&
       iss.barcode === cleanBarcode &&
-      iss.issueType === 'unmatched_scan' &&
+      (iss.issueType === 'unmatched_scan' || iss.issueType === 'missing_barcode_report') &&
       !iss.resolvedAt
     ) {
       iss.resolvedAt = nowIso;
+      iss.resolutionStatus = 'resolved';
+      iss.resolvedByUserId = user.id;
     }
   }
 
@@ -6315,8 +7143,10 @@ app.get('/api/owner/issues', requireAuth, (req, res) => {
       productId: iss.productId,
       productName: iss.productName,
       detail: iss.detail,
+      notes: Array.isArray(iss.notes) ? iss.notes : undefined,
       occurrenceCount: iss.occurrenceCount || 1,
       lastSeenAt: iss.lastSeenAt,
+      resolutionStatus: iss.resolutionStatus,
     });
   }
 
@@ -6443,7 +7273,7 @@ app.post('/api/owner/issues/dismiss', requireAuth, requireRole(['owner', 'admin'
   logAudit(
     user,
     'PRODUCT_ISSUE_DISMISSED',
-    'product',
+    'issue',
     target.barcode,
     `Dismissed ${target.issueType} alert for barcode ${target.barcode}`,
     target.supermarketId,
@@ -6451,6 +7281,47 @@ app.post('/api/owner/issues/dismiss', requireAuth, requireRole(['owner', 'admin'
   );
   db.save();
   res.json({ success: true });
+});
+
+app.post('/api/owner/issues/already-added', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const { issueId, branchId, barcode } = req.body || {};
+  const data = db.getRaw();
+  if (!Array.isArray(data.productIssues)) data.productIssues = [];
+
+  const target = issueId
+    ? data.productIssues.find((i) => i.id === issueId)
+    : data.productIssues.find(
+        (i) =>
+          i.branchId === branchId &&
+          i.barcode === barcode &&
+          (i.issueType === 'missing_barcode_report' || i.issueType === 'unmatched_scan') &&
+          !i.resolvedAt
+      );
+
+  if (!target) {
+    return res.status(404).json({ error: 'Issue record not found.' });
+  }
+  if (user.role !== 'admin' && target.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot modify issue for another supermarket.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  target.resolvedAt = nowIso;
+  target.resolutionStatus = 'already_added';
+  target.resolvedByUserId = user.id;
+
+  logAudit(
+    user,
+    'PRODUCT_ISSUE_ALREADY_ADDED',
+    'issue',
+    target.barcode,
+    `Marked ${target.issueType} (${target.barcode}) as already added`,
+    target.supermarketId,
+    target.branchId
+  );
+  db.save();
+  return res.json({ success: true });
 });
 
 // CSV Export Catalogue with distinct Aisle and Shelf columns
@@ -6931,6 +7802,20 @@ app.post('/api/owner/products/csv-import', requireAuth, requireRole(['owner', 'a
         existingBp.shelfOverride = row.shelf || null;
       }
     }
+
+    // Resolve matching missing_barcode_report and unmatched_scan issues
+    for (const iss of data.productIssues || []) {
+      if (
+        iss.supermarketId === targetSmId &&
+        iss.barcode === row.barcode &&
+        (iss.issueType === 'unmatched_scan' || iss.issueType === 'missing_barcode_report') &&
+        !iss.resolvedAt
+      ) {
+        iss.resolvedAt = nowIso;
+        iss.resolutionStatus = 'resolved';
+        iss.resolvedByUserId = user.id;
+      }
+    }
   });
 
   logAudit(
@@ -7217,6 +8102,356 @@ app.put('/api/owner/promotions/:id/toggle', requireAuth, (req, res) => {
   db.save();
 
   res.json(promo);
+});
+
+// ==========================================
+// 7B. COUPONS & PROMO CODES (OWNER + ADMIN)
+// ==========================================
+
+function sanitizeCouponForResponse(c: Coupon, data: ReturnType<typeof db.getRaw>) {
+  const sm = data.supermarkets.find((s) => s.id === c.supermarketId);
+  const { redemptionsByShopper: _omitted, ...safe } = c;
+  return {
+    ...safe,
+    supermarketName: sm?.name || c.supermarketName || '',
+  };
+}
+
+function normalizeDateBoundaryIso(raw: string, boundary: 'start' | 'end'): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}${boundary === 'start' ? 'T00:00:00.000Z' : 'T23:59:59.999Z'}`;
+  }
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+// Owner/Admin list coupons for supermarket (staff blocked -> 403)
+app.get('/api/owner/coupons', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'owner' && req.query.supermarketId && req.query.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot access coupons for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? (req.query.supermarketId as string) : user.supermarketId;
+  if (!targetSmId) {
+    return res.status(400).json({ error: 'Supermarket ID is required.' });
+  }
+  const data = db.getRaw();
+  const list = (data.coupons || [])
+    .filter((c) => c.supermarketId === targetSmId)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((c) => sanitizeCouponForResponse(c, data));
+  return res.json(list);
+});
+
+// Owner/Admin create coupon (staff blocked -> 403)
+app.post('/api/owner/coupons', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'owner' && req.body?.supermarketId && req.body.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot manage coupons for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? req.body?.supermarketId : user.supermarketId;
+  if (!targetSmId) {
+    return res.status(400).json({ error: 'Supermarket ID is required.' });
+  }
+
+  const data = db.getRaw();
+  if (!Array.isArray(data.coupons)) data.coupons = [];
+
+  const body = req.body || {};
+  const code = normalizeCouponCode(body.code);
+  if (!COUPON_CODE_REGEX.test(code)) {
+    return res.status(400).json({ error: 'Coupon code must be 4–16 uppercase letters or digits (A–Z, 0–9).' });
+  }
+  if (data.coupons.some((c) => c.supermarketId === targetSmId && c.code === code)) {
+    return res.status(409).json({ error: `A coupon with code "${code}" already exists for this supermarket.` });
+  }
+
+  const titleEn = stripHtmlTags(String(body.titleEn || '')).slice(0, 120);
+  const titleSw = stripHtmlTags(String(body.titleSw || '')).slice(0, 120);
+  if (!titleEn || !titleSw) {
+    return res.status(400).json({ error: 'Both English and Swahili coupon titles are required.' });
+  }
+
+  const type = body.type as CouponType;
+  if (!['percent_cart', 'fixed_kes_cart', 'bonus_points', 'percent_product'].includes(type)) {
+    return res.status(400).json({ error: 'Invalid coupon type.' });
+  }
+
+  const value = Number(body.value);
+  if (!Number.isFinite(value) || value <= 0) {
+    return res.status(400).json({ error: 'Coupon value must be a positive number.' });
+  }
+  if ((type === 'percent_cart' || type === 'percent_product') && (value < 1 || value > 100)) {
+    return res.status(400).json({ error: 'Percentage coupon value must be between 1 and 100.' });
+  }
+  if (type === 'fixed_kes_cart' && value > 1000000) {
+    return res.status(400).json({ error: 'Fixed discount value is too large.' });
+  }
+  if (type === 'bonus_points' && (!Number.isInteger(value) || value < 1 || value > 100000)) {
+    return res.status(400).json({ error: 'Bonus points must be a whole number between 1 and 100,000.' });
+  }
+
+  let targetProductId: string | null = null;
+  let targetBarcode: string | null = null;
+  if (type === 'percent_product') {
+    const rawBc = typeof body.targetBarcode === 'string' ? body.targetBarcode.trim() : '';
+    const rawPid = typeof body.targetProductId === 'string' ? body.targetProductId.trim() : '';
+    const prod = data.products.find(
+      (p) => p.supermarketId === targetSmId && ((rawBc && p.barcode === rawBc) || (rawPid && p.id === rawPid))
+    );
+    if (!prod) {
+      return res.status(400).json({ error: 'Selected product was not found in this supermarket catalogue.' });
+    }
+    targetProductId = prod.id;
+    targetBarcode = prod.barcode;
+  }
+
+  let branchIds: string[] | null = null;
+  if (Array.isArray(body.branchIds) && body.branchIds.length > 0) {
+    const validIds: string[] = [];
+    for (const bid of body.branchIds) {
+      if (typeof bid !== 'string' || !bid.trim()) continue;
+      const br = data.branches.find((b) => b.id === bid.trim() && b.supermarketId === targetSmId);
+      if (!br) {
+        return res.status(403).json({ error: 'All chosen branches must belong to your supermarket.' });
+      }
+      validIds.push(br.id);
+    }
+    branchIds = validIds.length > 0 ? Array.from(new Set(validIds)) : null;
+  }
+
+  const minCartTotalKes = Math.max(0, Number(body.minCartTotalKes) || 0);
+  const startDateIso =
+    normalizeDateBoundaryIso(body.startDate || new Date().toISOString().slice(0, 10), 'start') ||
+    new Date().toISOString();
+  const endDateIso =
+    normalizeDateBoundaryIso(
+      body.endDate || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+      'end'
+    ) || new Date(Date.now() + 30 * 86400000).toISOString();
+
+  if (new Date(endDateIso).getTime() < new Date(startDateIso).getTime()) {
+    return res.status(400).json({ error: 'Coupon end date must be after the start date.' });
+  }
+
+  const maxTotalUses =
+    body.maxTotalUses === null || body.maxTotalUses === undefined || body.maxTotalUses === ''
+      ? null
+      : Math.floor(Number(body.maxTotalUses));
+  if (maxTotalUses !== null && (!Number.isFinite(maxTotalUses) || maxTotalUses < 1)) {
+    return res.status(400).json({ error: 'Max total uses must be at least 1 or blank for unlimited.' });
+  }
+
+  const maxUsesPerShopper =
+    body.maxUsesPerShopper === null || body.maxUsesPerShopper === undefined || body.maxUsesPerShopper === ''
+      ? null
+      : Math.floor(Number(body.maxUsesPerShopper));
+  if (maxUsesPerShopper !== null && (!Number.isFinite(maxUsesPerShopper) || maxUsesPerShopper < 1)) {
+    return res.status(400).json({ error: 'Max uses per shopper must be at least 1 or blank for unlimited.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const newCoupon: Coupon = {
+    id: `cpn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    supermarketId: targetSmId,
+    branchIds,
+    code,
+    titleEn,
+    titleSw,
+    type,
+    value: Math.round(value),
+    targetProductId,
+    targetBarcode,
+    minCartTotalKes: Math.round(minCartTotalKes),
+    startDate: startDateIso,
+    endDate: endDateIso,
+    maxTotalUses,
+    maxUsesPerShopper,
+    status: body.status === 'paused' ? 'paused' : 'active',
+    hiddenCodeOnly: Boolean(body.hiddenCodeOnly),
+    usedCount: 0,
+    totalSavingKes: 0,
+    totalBonusPointsGiven: 0,
+    redemptionsByShopper: {},
+    createdByUserId: user.id,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  data.coupons.unshift(newCoupon);
+  logAudit(
+    user,
+    'COUPON_CREATED',
+    'coupon',
+    newCoupon.id,
+    `Created coupon ${newCoupon.code} (${newCoupon.type}, value=${newCoupon.value})`,
+    targetSmId
+  );
+  db.save();
+
+  return res.status(201).json(sanitizeCouponForResponse(newCoupon, data));
+});
+
+// Owner/Admin update coupon (staff blocked -> 403)
+app.put('/api/owner/coupons/:id', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const coupon = (data.coupons || []).find((c) => c.id === req.params.id);
+  if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
+
+  if (user.role !== 'admin' && coupon.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot update coupon for another supermarket.' });
+  }
+
+  const body = req.body || {};
+  if (body.code !== undefined) {
+    const nextCode = normalizeCouponCode(body.code);
+    if (!COUPON_CODE_REGEX.test(nextCode)) {
+      return res.status(400).json({ error: 'Coupon code must be 4–16 uppercase letters or digits (A–Z, 0–9).' });
+    }
+    if (
+      nextCode !== coupon.code &&
+      data.coupons.some((c) => c.supermarketId === coupon.supermarketId && c.code === nextCode && c.id !== coupon.id)
+    ) {
+      return res.status(409).json({ error: `A coupon with code "${nextCode}" already exists.` });
+    }
+    coupon.code = nextCode;
+  }
+
+  if (body.titleEn !== undefined) {
+    const tEn = stripHtmlTags(String(body.titleEn)).slice(0, 120);
+    if (!tEn) return res.status(400).json({ error: 'English title is required.' });
+    coupon.titleEn = tEn;
+  }
+  if (body.titleSw !== undefined) {
+    const tSw = stripHtmlTags(String(body.titleSw)).slice(0, 120);
+    if (!tSw) return res.status(400).json({ error: 'Swahili title is required.' });
+    coupon.titleSw = tSw;
+  }
+
+  if (body.type !== undefined) {
+    if (!['percent_cart', 'fixed_kes_cart', 'bonus_points', 'percent_product'].includes(body.type)) {
+      return res.status(400).json({ error: 'Invalid coupon type.' });
+    }
+    coupon.type = body.type;
+  }
+
+  if (body.value !== undefined) {
+    const value = Number(body.value);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: 'Coupon value must be positive.' });
+    }
+    if ((coupon.type === 'percent_cart' || coupon.type === 'percent_product') && (value < 1 || value > 100)) {
+      return res.status(400).json({ error: 'Percentage discount must be between 1 and 100.' });
+    }
+    coupon.value = Math.round(value);
+  }
+
+  if (coupon.type === 'percent_product' && (body.targetBarcode !== undefined || body.targetProductId !== undefined)) {
+    const rawBc = typeof body.targetBarcode === 'string' ? body.targetBarcode.trim() : '';
+    const rawPid = typeof body.targetProductId === 'string' ? body.targetProductId.trim() : '';
+    const prod = data.products.find(
+      (p) => p.supermarketId === coupon.supermarketId && ((rawBc && p.barcode === rawBc) || (rawPid && p.id === rawPid))
+    );
+    if (!prod) {
+      return res.status(400).json({ error: 'Selected product was not found in this supermarket catalogue.' });
+    }
+    coupon.targetProductId = prod.id;
+    coupon.targetBarcode = prod.barcode;
+  } else if (coupon.type !== 'percent_product') {
+    coupon.targetProductId = null;
+    coupon.targetBarcode = null;
+  }
+
+  if (body.branchIds !== undefined) {
+    if (Array.isArray(body.branchIds) && body.branchIds.length > 0) {
+      const validIds: string[] = [];
+      for (const bid of body.branchIds) {
+        if (typeof bid !== 'string' || !bid.trim()) continue;
+        const br = data.branches.find((b) => b.id === bid.trim() && b.supermarketId === coupon.supermarketId);
+        if (!br) return res.status(403).json({ error: 'Invalid branch selection for this supermarket.' });
+        validIds.push(br.id);
+      }
+      coupon.branchIds = validIds.length > 0 ? Array.from(new Set(validIds)) : null;
+    } else {
+      coupon.branchIds = null;
+    }
+  }
+
+  if (body.minCartTotalKes !== undefined) {
+    coupon.minCartTotalKes = Math.max(0, Math.round(Number(body.minCartTotalKes) || 0));
+  }
+  if (body.startDate !== undefined) {
+    const sIso = normalizeDateBoundaryIso(body.startDate, 'start');
+    if (!sIso) return res.status(400).json({ error: 'Invalid start date.' });
+    coupon.startDate = sIso;
+  }
+  if (body.endDate !== undefined) {
+    const eIso = normalizeDateBoundaryIso(body.endDate, 'end');
+    if (!eIso) return res.status(400).json({ error: 'Invalid end date.' });
+    coupon.endDate = eIso;
+  }
+  if (new Date(coupon.endDate).getTime() < new Date(coupon.startDate).getTime()) {
+    return res.status(400).json({ error: 'Coupon end date must be after start date.' });
+  }
+  if (body.maxTotalUses !== undefined) {
+    coupon.maxTotalUses =
+      body.maxTotalUses === null || body.maxTotalUses === '' ? null : Math.max(1, Math.floor(Number(body.maxTotalUses)));
+  }
+  if (body.maxUsesPerShopper !== undefined) {
+    coupon.maxUsesPerShopper =
+      body.maxUsesPerShopper === null || body.maxUsesPerShopper === ''
+        ? null
+        : Math.max(1, Math.floor(Number(body.maxUsesPerShopper)));
+  }
+  if (body.status === 'active' || body.status === 'paused') {
+    coupon.status = body.status;
+  }
+  if (body.hiddenCodeOnly !== undefined) {
+    coupon.hiddenCodeOnly = Boolean(body.hiddenCodeOnly);
+  }
+
+  coupon.updatedAt = new Date().toISOString();
+  logAudit(
+    user,
+    'COUPON_UPDATED',
+    'coupon',
+    coupon.id,
+    `Updated coupon ${coupon.code} (status=${coupon.status})`,
+    coupon.supermarketId
+  );
+  db.save();
+
+  return res.json(sanitizeCouponForResponse(coupon, data));
+});
+
+// Owner/Admin delete coupon (staff blocked -> 403)
+app.delete('/api/owner/coupons/:id', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const idx = (data.coupons || []).findIndex((c) => c.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Coupon not found' });
+
+  const coupon = data.coupons[idx];
+  if (user.role !== 'admin' && coupon.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot delete coupon for another supermarket.' });
+  }
+
+  data.coupons.splice(idx, 1);
+  logAudit(
+    user,
+    'COUPON_DELETED',
+    'coupon',
+    coupon.id,
+    `Deleted coupon ${coupon.code}`,
+    coupon.supermarketId
+  );
+  db.save();
+
+  return res.json({ success: true });
 });
 
 // ==========================================
@@ -7590,6 +8825,10 @@ app.get('/api/owner/analytics/csv', ownerAnalyticsRateLimiter, requireAuth, requ
 
 app.get('/api/admin/metrics', requireAuth, requireRole(['admin']), (req, res) => {
   const data = db.getRaw();
+  const coupons = data.coupons || [];
+  const missingReports = (data.productIssues || []).filter((i) => i.issueType === 'missing_barcode_report');
+  const unresolvedMissingReports = missingReports.filter((i) => !i.resolvedAt && !i.dismissedAt);
+
   res.json({
     totalChains: data.supermarkets.length,
     totalBranches: data.branches.length,
@@ -7597,7 +8836,60 @@ app.get('/api/admin/metrics', requireAuth, requireRole(['admin']), (req, res) =>
     totalStaff: data.users.filter((u) => u.role === 'staff' || u.role === 'owner').length,
     totalCarts: data.carts.length,
     totalItemsScanned: data.carts.reduce((acc, cur) => acc + cur.items.reduce((sum, it) => sum + it.quantity, 0), 0),
+    missingBarcodeReportsCount: missingReports.length,
+    unresolvedMissingBarcodeReportsCount: unresolvedMissingReports.length,
+    totalCoupons: coupons.length,
+    activeCoupons: coupons.filter((c) => c.status === 'active').length,
+    pausedCoupons: coupons.filter((c) => c.status === 'paused').length,
+    totalCouponUses: coupons.reduce((sum, c) => sum + (c.usedCount || 0), 0),
+    totalCouponSavingsKes: coupons.reduce((sum, c) => sum + (c.totalSavingKes || 0), 0),
+    totalCouponBonusPointsGiven: coupons.reduce((sum, c) => sum + (c.totalBonusPointsGiven || 0), 0),
   });
+});
+
+// Admin-only Coupon Aggregates & Abuse Moderation (zero shopper PII)
+app.get('/api/admin/coupons', requireAuth, requireRole(['admin']), (req, res) => {
+  const data = db.getRaw();
+  const coupons = (data.coupons || [])
+    .slice()
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((c) => sanitizeCouponForResponse(c, data));
+
+  return res.json({
+    summary: {
+      totalCoupons: coupons.length,
+      activeCoupons: coupons.filter((c) => c.status === 'active').length,
+      pausedCoupons: coupons.filter((c) => c.status === 'paused').length,
+      totalUses: coupons.reduce((sum, c) => sum + (c.usedCount || 0), 0),
+      totalSavingKes: coupons.reduce((sum, c) => sum + (c.totalSavingKes || 0), 0),
+      totalBonusPointsGiven: coupons.reduce((sum, c) => sum + (c.totalBonusPointsGiven || 0), 0),
+    },
+    coupons,
+  });
+});
+
+app.put('/api/admin/coupons/:id/pause', requireAuth, requireRole(['admin']), (req, res) => {
+  const adminUser = (req as any).user as User;
+  const data = db.getRaw();
+  const coupon = (data.coupons || []).find((c) => c.id === req.params.id);
+  if (!coupon) return res.status(404).json({ error: 'Coupon not found' });
+
+  const desiredStatus = req.body?.status === 'active' ? 'active' : 'paused';
+  const reason = stripHtmlTags(String(req.body?.reason || '')).slice(0, 200);
+  coupon.status = desiredStatus;
+  coupon.updatedAt = new Date().toISOString();
+
+  logAudit(
+    adminUser,
+    desiredStatus === 'paused' ? 'ADMIN_COUPON_PAUSED' : 'ADMIN_COUPON_RESUMED',
+    'coupon',
+    coupon.id,
+    `Admin set coupon ${coupon.code} to ${desiredStatus}${reason ? `: ${reason}` : ''}`,
+    coupon.supermarketId
+  );
+  db.save();
+
+  return res.json(sanitizeCouponForResponse(coupon, data));
 });
 
 // Admin-only Aggregated Analytics Endpoint (60s server cache, strict zero-PII outputs, rate limited)
@@ -9094,18 +10386,23 @@ function awardPointsForVerifiedCart(
   }
 
   const settings = data.loyaltySettings;
-  if (cart.finalTotal < Math.max(0, settings.minCartValueKes)) {
+  const qualifiesBasePoints = cart.finalTotal >= Math.max(0, settings.minCartValueKes);
+  const couponBonusPts = Math.max(0, Number(cart.couponBonusPoints) || 0);
+
+  if (!qualifiesBasePoints && couponBonusPts <= 0) {
     cart.loyaltyPointsEarned = 0;
     return 0;
   }
 
   const lifetimeBefore = getLifetimeEarnedPoints(data, shopperUser.id);
   const tierInfo = computeTierFromLifetime(lifetimeBefore, settings);
-  const spendPoints = Math.floor(cart.finalTotal / Math.max(1, settings.pointsPerKesAmount));
-  const rawPoints = Math.max(
-    0,
-    spendPoints + Math.max(0, settings.bonusPointsPerVerifiedCart) + Math.max(0, tierInfo.tierBonusPerCart)
-  );
+  const spendPoints = qualifiesBasePoints
+    ? Math.floor(cart.finalTotal / Math.max(1, settings.pointsPerKesAmount))
+    : 0;
+  const baseCartBonus = qualifiesBasePoints
+    ? Math.max(0, settings.bonusPointsPerVerifiedCart) + Math.max(0, tierInfo.tierBonusPerCart)
+    : 0;
+  const rawPoints = Math.max(0, spendPoints + baseCartBonus + couponBonusPts);
 
   const { earnedToday, earnedThisMonth } = getEarnedWindowTotals(data, shopperUser.id);
   const dailyRemaining = Math.max(0, settings.dailyCapPoints - earnedToday);
@@ -9166,6 +10463,37 @@ function awardPointsForVerifiedCart(
   return awardedPoints;
 }
 
+function reverseCouponRedemptionForCart(
+  data: ReturnType<typeof db.getRaw>,
+  cart: Cart,
+  netPointsBeforeReverse: number
+) {
+  if (!cart.appliedCouponCode || !cart.couponRedemptionApplied || cart.couponRedemptionReversed) {
+    return;
+  }
+  const coupon = (data.coupons || []).find(
+    (c) =>
+      (cart.couponId && c.id === cart.couponId) ||
+      (c.supermarketId === cart.supermarketId && c.code === cart.appliedCouponCode)
+  );
+  if (coupon) {
+    coupon.usedCount = Math.max(0, (coupon.usedCount || 0) - 1);
+    coupon.totalSavingKes = Math.max(0, (coupon.totalSavingKes || 0) - (cart.couponDiscountKes || 0));
+    const bonusReversed = Math.min(cart.couponBonusPoints || 0, Math.max(0, netPointsBeforeReverse));
+    coupon.totalBonusPointsGiven = Math.max(0, (coupon.totalBonusPointsGiven || 0) - bonusReversed);
+    if (coupon.redemptionsByShopper && coupon.redemptionsByShopper[cart.shopperId]) {
+      const nextCount = coupon.redemptionsByShopper[cart.shopperId] - 1;
+      if (nextCount <= 0) {
+        delete coupon.redemptionsByShopper[cart.shopperId];
+      } else {
+        coupon.redemptionsByShopper[cart.shopperId] = nextCount;
+      }
+    }
+    coupon.updatedAt = new Date().toISOString();
+  }
+  cart.couponRedemptionReversed = true;
+}
+
 function reversePointsForCart(
   data: ReturnType<typeof db.getRaw>,
   cart: Cart,
@@ -9177,6 +10505,8 @@ function reversePointsForCart(
   const netAwarded = cartEntries
     .filter((e) => e.type === 'earn' || e.type === 'reversal')
     .reduce((s, e) => s + e.amount, 0);
+
+  reverseCouponRedemptionForCart(data, cart, netAwarded);
 
   if (netAwarded <= 0) return 0;
 

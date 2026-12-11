@@ -319,6 +319,63 @@ export interface Promotion {
   isActive: boolean;
 }
 
+export type CouponType = 'percent_cart' | 'fixed_kes_cart' | 'bonus_points' | 'percent_product';
+export type CouponStatus = 'active' | 'paused';
+
+export interface Coupon {
+  id: string;
+  supermarketId: string;
+  supermarketName?: string;
+  branchIds: string[] | null; // null or empty means all branches of this supermarket
+  code: string; // A-Z, 0-9, 4-16 chars
+  titleEn: string;
+  titleSw: string;
+  type: CouponType;
+  value: number; // % off (1-100), KES off (>0), or bonus loyalty points (>0)
+  targetProductId?: string | null;
+  targetBarcode?: string | null;
+  minCartTotalKes: number;
+  startDate: string;
+  endDate: string;
+  maxTotalUses: number | null;
+  maxUsesPerShopper: number | null;
+  status: CouponStatus;
+  hiddenCodeOnly: boolean;
+  usedCount: number;
+  totalSavingKes: number;
+  totalBonusPointsGiven: number;
+  redemptionsByShopper?: Record<string, number>;
+  createdByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicBranchCoupon {
+  id: string;
+  code: string;
+  titleEn: string;
+  titleSw: string;
+  type: CouponType;
+  value: number;
+  targetBarcode?: string | null;
+  minCartTotalKes: number;
+  endDate: string;
+}
+
+export interface SharedCartMember {
+  userId: string;
+  displayName: string; // First name or nickname only
+  role: 'owner' | 'member';
+  joinedAt: string;
+}
+
+export interface SharedCartNotice {
+  id: string;
+  type: 'joined' | 'left' | 'ended';
+  displayName: string;
+  createdAt: string;
+}
+
 export interface CartItem {
   id: string;
   productId: string;
@@ -337,6 +394,8 @@ export interface CartItem {
   promoName?: string;
   scannedAt: string;
   verifiedByCashier?: boolean;
+  addedByUserId?: string;
+  addedByName?: string;
 }
 
 export type CartStatus = 'active' | 'locked' | 'verified' | 'flagged' | 'completed' | 'cancelled';
@@ -510,8 +569,18 @@ export interface Cart {
   status: CartStatus;
   items: CartItem[];
   subtotal: number;
+  promoDiscountTotal?: number;
   totalDiscount: number;
   finalTotal: number;
+  appliedCouponCode?: string | null;
+  couponId?: string | null;
+  couponTitleEn?: string | null;
+  couponTitleSw?: string | null;
+  couponType?: CouponType | null;
+  couponDiscountKes?: number;
+  couponBonusPoints?: number;
+  couponRedemptionApplied?: boolean;
+  couponRedemptionReversed?: boolean;
   budgetLimit?: number | null;
   budgetSummary?: CartBudgetSummary;
   loyaltyPointsEarned?: number;
@@ -522,6 +591,14 @@ export interface Cart {
   verifiedAt?: string;
   finishedAt?: string;
   mismatchNotes?: string;
+  sharedInviteCode?: string | null;
+  sharedInviteExpiresAt?: string | null;
+  sharedInviteRevokedAt?: string | null;
+  sharedMembers?: SharedCartMember[];
+  sharedNotices?: SharedCartNotice[];
+  sharedEndedAt?: string | null;
+  isSharedCart?: boolean;
+  isCartOwner?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -533,8 +610,12 @@ export interface GoodbyeSummaryData {
   itemCount: number;
   lineItemCount: number;
   subtotal: number;
+  promoDiscountTotal?: number;
   totalDiscount: number;
   finalTotal: number;
+  appliedCouponCode?: string | null;
+  couponDiscountKes?: number;
+  couponBonusPoints?: number;
   branchId?: string;
   branchName?: string;
   supermarketName?: string;
@@ -543,6 +624,8 @@ export interface GoodbyeSummaryData {
   pendingOfflineFinish?: boolean;
   signedOutAfterShopping?: boolean;
   source?: 'finish_button' | 'sign_out';
+  isSharedCart?: boolean;
+  memberItemBreakdown?: Array<{ userId: string; name: string; itemCount: number }>;
 }
 
 export interface TransactionReceipt extends Cart {
@@ -571,6 +654,8 @@ export interface AuditLog {
     | 'supermarket'
     | 'branch'
     | 'promotion'
+    | 'coupon'
+    | 'issue'
     | 'cart'
     | 'user'
     | 'loyalty'
@@ -1037,10 +1122,16 @@ export interface BuyAgainResponse {
 
 export type ProductIssueType =
   | 'unmatched_scan'
+  | 'missing_barcode_report'
   | 'zero_price'
   | 'price_change'
   | 'cashier_flag'
   | 'low_stock';
+
+export interface ProductIssueNote {
+  text: string;
+  reportedAt: string;
+}
 
 export interface ProductIssueRecord {
   id: string;
@@ -1053,12 +1144,15 @@ export interface ProductIssueRecord {
   issueType: ProductIssueType;
   detail: string;
   details?: string;
+  notes?: ProductIssueNote[];
   occurrenceCount: number;
   firstSeenAt?: string;
   lastSeenAt: string;
   dismissedAt?: string | null;
   dismissedByUserId?: string | null;
   resolvedAt?: string | null;
+  resolvedByUserId?: string | null;
+  resolutionStatus?: 'resolved' | 'dismissed' | 'already_added';
 }
 
 export interface ProductIssueAlert {
@@ -1071,10 +1165,12 @@ export interface ProductIssueAlert {
   productName?: string;
   issueType: ProductIssueType;
   detail: string;
+  notes?: ProductIssueNote[];
   occurrenceCount: number;
   lastSeenAt: string;
   currentPrice?: number | null;
   currentStock?: number | null;
+  resolutionStatus?: 'resolved' | 'dismissed' | 'already_added';
 }
 
 export interface CsvImportPreviewRow {

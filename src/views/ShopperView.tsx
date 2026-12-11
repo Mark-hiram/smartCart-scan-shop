@@ -44,6 +44,7 @@ import {
   formatAisleDisplayLabel,
   groupAndOrderShoppingListItems,
 } from '../utils/shoppingHelpers';
+import QRCode from 'qrcode';
 import {
   EnrichedProduct,
   Cart,
@@ -51,6 +52,7 @@ import {
   CartItem,
   Product,
   Promotion,
+  PublicBranchCoupon,
   ShoppingList,
   ShoppingListItem,
   LoyaltyPointsSummary,
@@ -71,6 +73,7 @@ import {
   AlertTriangle,
   QrCode,
   Tag,
+  Ticket,
   CheckCircle,
   Clock,
   ListChecks,
@@ -87,6 +90,8 @@ import {
   Check,
   RefreshCw,
   Users,
+  UserPlus,
+  LogOut,
   History,
   Lock,
   Unlock,
@@ -129,7 +134,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   onShopperActivityChange,
   onOpenUnlockModal,
 }) => {
-  const { branch, supermarket, user, token } = useAuth();
+  const { branch, supermarket, user, token, setBranch } = useAuth();
   const { t, language } = useTranslation();
 
   const [activeTab, setActiveTab] = useState<ShopperTab>(initialTab);
@@ -220,11 +225,36 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   const cartRef = useRef<Cart | null>(null);
   const syncInFlightRef = useRef<Promise<void> | null>(null);
 
+  // Missing-barcode report state
+  const [missingReportBarcode, setMissingReportBarcode] = useState<string | null>(null);
+  const [missingReportNote, setMissingReportNote] = useState('');
+  const [missingReportSubmitting, setMissingReportSubmitting] = useState(false);
+  const [missingReportSentMsg, setMissingReportSentMsg] = useState<string | null>(null);
+  const [missingReportError, setMissingReportError] = useState<string | null>(null);
+
+  // Coupons & promo codes state
+  const [branchCoupons, setBranchCoupons] = useState<PublicBranchCoupon[]>([]);
+  const [couponInput, setCouponInput] = useState('');
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
+  const [isCouponScannerOpen, setIsCouponScannerOpen] = useState(false);
+
+  // Shared Family Cart state
+  const [showSharedCartModal, setShowSharedCartModal] = useState(false);
+  const [sharedInviteInput, setSharedInviteInput] = useState('');
+  const [sharedCartQrDataUrl, setSharedCartQrDataUrl] = useState<string | null>(null);
+  const [sharedCartError, setSharedCartError] = useState<string | null>(null);
+  const [sharedCartBusy, setSharedCartBusy] = useState(false);
+  const [copyInviteFeedback, setCopyInviteFeedback] = useState<string | null>(null);
+  const [pendingUrlInviteCode, setPendingUrlInviteCode] = useState<string | null>(null);
+
   useBodyScrollLock(
     showCreateListModal ||
       (showImportHistoryModal && Boolean(selectedList)) ||
       showFinishConfirmModal ||
-      isAccountPrivacyOpen
+      isAccountPrivacyOpen ||
+      showSharedCartModal ||
+      isCouponScannerOpen
   );
 
   useEffect(() => {
@@ -422,6 +452,21 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             );
           } catch {}
         }
+      }
+    } catch {}
+  };
+
+  // Load active public coupons for selected branch (excludes hiddenCodeOnly)
+  const loadBranchCoupons = async () => {
+    if (!branch || !navigator.onLine) {
+      if (!branch) setBranchCoupons([]);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/shopper/coupons?branchId=${encodeURIComponent(branch.id)}`);
+      if (res.ok) {
+        const data: PublicBranchCoupon[] = await res.json();
+        setBranchCoupons(Array.isArray(data) ? data : []);
       }
     } catch {}
   };
@@ -841,10 +886,20 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   }, [user?.id, token]);
 
   useEffect(() => {
-    if (!branch) return;
+    if (!branch) {
+      setBranchCoupons([]);
+      return;
+    }
     let cancelled = false;
 
     const bootstrapBranchState = async () => {
+      if (navigator.onLine) {
+        void fetch('/api/shopper/select-branch', {
+          method: 'POST',
+          headers: getGuestHeaders(),
+          body: JSON.stringify({ branchId: branch.id }),
+        }).catch(() => {});
+      }
       await loadBranchProducts();
       const pending = await getOfflineQueue(branch.id, currentCallerId);
       if (cancelled) return;
@@ -861,6 +916,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       }
 
       if (!cancelled) {
+        void loadBranchCoupons();
         loadDefaultBudget();
         loadFavourites();
         loadShoppingLists();
@@ -905,6 +961,82 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     window.addEventListener('hashchange', checkHashForSharedList);
     return () => window.removeEventListener('hashchange', checkHashForSharedList);
   }, [user?.id, token]);
+
+  // Parse ?cartInvite=FAM-XXXXXX URL query param once on mount
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawInvite = params.get('cartInvite');
+      if (rawInvite && rawInvite.trim()) {
+        const code = rawInvite.trim().toUpperCase();
+        params.delete('cartInvite');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+        setPendingUrlInviteCode(code);
+        setSharedInviteInput(code);
+      }
+    } catch {}
+  }, []);
+
+  // Generate QR code data URL when an active shared cart invite exists
+  useEffect(() => {
+    let cancelled = false;
+    if (!cart?.sharedInviteCode) {
+      setSharedCartQrDataUrl(null);
+      return;
+    }
+    const shareUrl = `${window.location.origin}/?cartInvite=${encodeURIComponent(cart.sharedInviteCode)}`;
+    QRCode.toDataURL(shareUrl, { width: 220, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setSharedCartQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setSharedCartQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cart?.sharedInviteCode]);
+
+  // Short-polling (~3.5s) while actively collaborating in a Shared Family Cart
+  useEffect(() => {
+    if (
+      !branch ||
+      !cart ||
+      cart.status !== 'active' ||
+      isOffline ||
+      !navigator.onLine ||
+      queuedOps.length > 0 ||
+      user?.role !== 'shopper' ||
+      !token
+    ) {
+      return;
+    }
+    const isCollaborative = Boolean(
+      cart.isSharedCart ||
+        cart.sharedInviteCode ||
+        (cart.sharedMembers && cart.sharedMembers.length > 1)
+    );
+    if (!isCollaborative) return;
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void loadCart(cart.id);
+    }, 3500);
+    return () => window.clearInterval(intervalId);
+  }, [
+    branch?.id,
+    cart?.id,
+    cart?.status,
+    cart?.isSharedCart,
+    cart?.sharedInviteCode,
+    cart?.sharedMembers?.length,
+    isOffline,
+    queuedOps.length,
+    user?.role,
+    token,
+  ]);
 
   // Helper: auto-tick matching shopping list items whenever a product is scanned/added to cart
   const autoTickMatchingListItems = async (
@@ -1039,6 +1171,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     await enqueueBarcodeScan({
       branchId: activeBranch.id,
       callerId: currentCallerId,
+      cartId: baseCart.id.startsWith('offline-cart-') ? undefined : baseCart.id,
       barcode: product.barcode,
       productName: product.name,
       quantity: quantityToAdd,
@@ -1066,6 +1199,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         await enqueueBarcodeScan({
           branchId: branch.id,
           callerId: currentCallerId,
+          cartId: cart?.id && !cart.id.startsWith('offline-cart-') ? cart.id : undefined,
           barcode,
           quantity,
         });
@@ -1096,6 +1230,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           await enqueueBarcodeScan({
             branchId: branch.id,
             callerId: currentCallerId,
+            cartId: cart?.id && !cart.id.startsWith('offline-cart-') ? cart.id : undefined,
             barcode,
             quantity,
           });
@@ -1108,6 +1243,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
       const updatedCart = await res.json();
       if (res.ok) {
+        setMissingReportBarcode(null);
+        setMissingReportSentMsg(null);
+        setMissingReportError(null);
         setCart(updatedCart);
         await saveOfflineCartSnapshot(branch.id, currentCallerId, updatedCart);
         const matchedCartItem = updatedCart?.items?.find((it: CartItem) => it.barcode === barcode);
@@ -1120,6 +1258,12 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         await autoTickMatchingListItems(barcode, resolvedName, false);
         triggerScanSuccessHaptic();
       } else {
+        if (res.status === 404) {
+          setMissingReportBarcode(barcode);
+          setMissingReportNote('');
+          setMissingReportSentMsg(null);
+          setMissingReportError(null);
+        }
         showScanError(updatedCart.error || t.noProductFound);
       }
     } catch (err: any) {
@@ -1131,6 +1275,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           await enqueueBarcodeScan({
             branchId: branch.id,
             callerId: currentCallerId,
+            cartId: cart?.id && !cart.id.startsWith('offline-cart-') ? cart.id : undefined,
             barcode,
             quantity,
           });
@@ -1170,6 +1315,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         });
         const data = await res.json();
         if (res.ok) {
+          setMissingReportBarcode(null);
+          setMissingReportSentMsg(null);
+          setMissingReportError(null);
           setPriceCheckData({
             product: data.product,
             branchPrice: data.branchPrice,
@@ -1182,6 +1330,12 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           triggerPriceCheckHaptic();
           return;
         } else {
+          if (res.status === 404) {
+            setMissingReportBarcode(barcode);
+            setMissingReportNote('');
+            setMissingReportSentMsg(null);
+            setMissingReportError(null);
+          }
           showScanError(data?.error || t.noProductFound);
           return;
         }
@@ -1384,6 +1538,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     await enqueueOfflineOperation({
       branchId: branchKey,
       callerId: currentCallerId,
+      cartId: currentCart.id.startsWith('offline-cart-') ? undefined : currentCart.id,
       action: 'update_qty',
       itemId,
       barcode: targetItem?.barcode,
@@ -1395,9 +1550,18 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     setSyncStatus('queued');
   };
 
-  // Quantity adjustments (Online or queued in IndexedDB when offline)
+  // Quantity adjustments (Online or queued in IndexedDB when offline; enforces item ownership in shared carts)
   const handleUpdateQuantity = async (itemId: string, newQty: number) => {
     if (!cart) return;
+    const targetItem = cart.items.find((it) => it.id === itemId);
+    if (
+      cart.isSharedCart &&
+      targetItem &&
+      (targetItem.addedByUserId || cart.shopperId) !== currentCallerId
+    ) {
+      showScanError(t.sharedCartOwnItemsOnlyHint);
+      return;
+    }
 
     if (isOffline || !navigator.onLine || queuedOps.length > 0) {
       await applyOfflineQuantityUpdate(cart, itemId, newQty);
@@ -1423,6 +1587,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         setCart(updated);
         const branchKey = branch?.id || cart.branchId;
         await saveOfflineCartSnapshot(branchKey, currentCallerId, updated);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        if (errData?.error) showScanError(errData.error);
       }
     } catch (err) {
       if (isNetworkOfflineError(err)) {
@@ -1432,8 +1599,16 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
   };
 
+  const isCartOwner =
+    !cart ||
+    (cart.isCartOwner !== undefined ? cart.isCartOwner : cart.shopperId === currentCallerId);
+
   // Update budget limit & optional saved default budget via BudgetAlert
   const handleUpdateBudgetLimit = async (limit: number | null, saveAsDefault = false) => {
+    if (cart && !isCartOwner) {
+      showScanError(t.sharedCartOwnItemsOnlyHint);
+      return;
+    }
     if (saveAsDefault) {
       setDefaultBudgetKes(limit);
       try {
@@ -1472,6 +1647,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       await enqueueOfflineOperation({
         branchId: branchKey,
         callerId: currentCallerId,
+        cartId: cart.id.startsWith('offline-cart-') ? undefined : cart.id,
         action: 'set_budget',
         budgetLimit: limit,
       });
@@ -1511,7 +1687,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
   // Finish shopping -> close cart on server (or queue offline) and open Goodbye screen
   const handleConfirmFinishShopping = async () => {
-    if (!cart || cart.items.length === 0 || isFinishingCart) return;
+    if (!cart || cart.items.length === 0 || isFinishingCart || !isCartOwner) return;
     const branchKey = branch?.id || cart.branchId;
     setIsFinishingCart(true);
 
@@ -1534,6 +1710,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         subtotal: cart.subtotal,
         totalDiscount: cart.totalDiscount,
         finalTotal: cart.finalTotal,
+        appliedCouponCode: cart.appliedCouponCode || null,
+        couponDiscountKes: cart.couponDiscountKes || 0,
+        couponBonusPoints: cart.couponBonusPoints || 0,
         branchId: branchKey,
         branchName: branch?.name || '',
         supermarketName: supermarket?.name || '',
@@ -1541,6 +1720,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         loyaltyBalance: balance,
         pendingOfflineFinish: true,
         source: 'finish_button',
+        isSharedCart: Boolean(cart.isSharedCart),
       };
     };
 
@@ -1553,6 +1733,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         await enqueueOfflineOperation({
           branchId: branchKey,
           callerId: currentCallerId,
+          cartId: cart.id.startsWith('offline-cart-') ? undefined : cart.id,
           action: 'finish_cart',
         });
       }
@@ -1608,9 +1789,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
   };
 
-  // Empty cart
+  // Empty cart (owner only)
   const handleClearCart = async () => {
-    if (!cart || !confirm('Are you sure you want to empty your cart?')) return;
+    if (!cart || !isCartOwner || !confirm('Are you sure you want to empty your cart?')) return;
     const branchKey = branch?.id || cart.branchId;
 
     const clearLocally = async () => {
@@ -1628,6 +1809,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         await enqueueOfflineOperation({
           branchId: branchKey,
           callerId: currentCallerId,
+          cartId: cart.id,
           action: 'clear_cart',
         });
       }
@@ -1660,6 +1842,258 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       }
     }
   };
+
+  // Feature 1: Missing-Barcode Report submission
+  const handleSubmitMissingBarcode = async () => {
+    if (!branch || !missingReportBarcode || missingReportSubmitting) return;
+    setMissingReportSubmitting(true);
+    setMissingReportError(null);
+    try {
+      const res = await fetch('/api/shopper/missing-barcode-report', {
+        method: 'POST',
+        headers: getGuestHeaders(),
+        body: JSON.stringify({
+          barcode: missingReportBarcode,
+          branchId: branch.id,
+          note: missingReportNote.trim().slice(0, 200),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMissingReportError(data?.error || 'Could not report missing item.');
+        return;
+      }
+      setMissingReportSentMsg(t.tellTheShopSentMsg);
+      setMissingReportBarcode(null);
+      setMissingReportNote('');
+      setTimeout(() => setMissingReportSentMsg(null), 5000);
+    } catch {
+      setMissingReportError('Network error while sending report.');
+    } finally {
+      setMissingReportSubmitting(false);
+    }
+  };
+
+  // Feature 2: Coupon apply & remove handlers
+  const handleApplyCoupon = async (codeOverride?: string, switchToCart = false) => {
+    if (!branch || isApplyingCoupon) return;
+    const code = (codeOverride ?? couponInput).trim().toUpperCase();
+    if (!code) {
+      setCouponError(t.couponGenericError);
+      return;
+    }
+    setIsApplyingCoupon(true);
+    setCouponError(null);
+    try {
+      const res = await fetch('/api/shopper/cart/coupon', {
+        method: 'POST',
+        headers: getGuestHeaders(),
+        body: JSON.stringify({
+          cartId: cart?.id && !cart.id.startsWith('offline-cart-') ? cart.id : undefined,
+          branchId: branch.id,
+          code,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCouponError(res.status === 429 && data?.error ? data.error : t.couponGenericError);
+        return;
+      }
+      setCart(data);
+      await saveOfflineCartSnapshot(branch.id, currentCallerId, data);
+      setCouponInput('');
+      setCouponError(null);
+      setIsCouponScannerOpen(false);
+      if (switchToCart) setActiveTab('cart');
+    } catch {
+      setCouponError(t.couponGenericError);
+    } finally {
+      setIsApplyingCoupon(false);
+    }
+  };
+
+  const handleRemoveCoupon = async () => {
+    if (!cart || !branch || isApplyingCoupon) return;
+    setIsApplyingCoupon(true);
+    setCouponError(null);
+    try {
+      const res = await fetch('/api/shopper/cart/coupon', {
+        method: 'DELETE',
+        headers: getGuestHeaders(),
+        body: JSON.stringify({ cartId: cart.id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setCart(data);
+        await saveOfflineCartSnapshot(branch.id, currentCallerId, data);
+      }
+    } catch {} finally {
+      setIsApplyingCoupon(false);
+    }
+  };
+
+  // Feature 3: Shared Family Cart handlers
+  const handleCreateSharedCartInvite = async () => {
+    if (!branch) return;
+    if (!user || user.role !== 'shopper' || !token) {
+      setSharedCartError(t.sharedCartSignInRequired);
+      return;
+    }
+    setSharedCartBusy(true);
+    setSharedCartError(null);
+    try {
+      let targetCartId = cart?.id && !cart.id.startsWith('offline-cart-') ? cart.id : '';
+      if (!targetCartId) {
+        const initRes = await fetch(`/api/shopper/cart?branchId=${encodeURIComponent(branch.id)}`, {
+          headers: getGuestHeaders(),
+        });
+        if (initRes.ok) {
+          const initialized = await initRes.json();
+          if (initialized?.id) {
+            targetCartId = initialized.id;
+            setCart(initialized);
+          }
+        }
+      }
+      if (!targetCartId) {
+        setSharedCartError('Could not initialize cart for sharing.');
+        return;
+      }
+      const res = await fetch(`/api/shopper/cart/${targetCartId}/share`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSharedCartError(data?.error || 'Could not create invite.');
+        return;
+      }
+      if (data.cart) {
+        setCart(data.cart);
+        await saveOfflineCartSnapshot(branch.id, currentCallerId, data.cart);
+      }
+    } catch {
+      setSharedCartError('Network error creating shared cart invite.');
+    } finally {
+      setSharedCartBusy(false);
+    }
+  };
+
+  const handleRevokeOrEndSharing = async (endSharing: boolean) => {
+    if (!cart || !token) return;
+    if (endSharing && !confirm(t.sharedCartEndSharingConfirm)) return;
+    setSharedCartBusy(true);
+    setSharedCartError(null);
+    try {
+      const res = await fetch(`/api/shopper/cart/${cart.id}/share`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ endSharing }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSharedCartError(data?.error || 'Could not update sharing.');
+        return;
+      }
+      if (data.cart) {
+        setCart(data.cart);
+        if (branch) await saveOfflineCartSnapshot(branch.id, currentCallerId, data.cart);
+      }
+    } catch {
+      setSharedCartError('Network error updating sharing.');
+    } finally {
+      setSharedCartBusy(false);
+    }
+  };
+
+  const handleJoinSharedCart = async (codeOverride?: string) => {
+    if (!user || user.role !== 'shopper' || !token) {
+      setSharedCartError(t.sharedCartSignInRequired);
+      return;
+    }
+    const inviteCode = (codeOverride ?? sharedInviteInput).trim().toUpperCase();
+    if (!inviteCode) {
+      setSharedCartError(t.sharedCartJoinPlaceholder);
+      return;
+    }
+    setSharedCartBusy(true);
+    setSharedCartError(null);
+    try {
+      const res = await fetch('/api/shopper/cart/join', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ inviteCode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSharedCartError(data?.error || 'Could not join shared cart.');
+        return;
+      }
+      if (data.branch) {
+        setBranch(data.branch);
+      }
+      if (data.cart) {
+        setCart(data.cart);
+        const branchKey = data.branch?.id || data.cart.branchId || branch?.id;
+        if (branchKey) await saveOfflineCartSnapshot(branchKey, currentCallerId, data.cart);
+      }
+      setSharedInviteInput('');
+      setShowSharedCartModal(false);
+      setActiveTab('cart');
+    } catch {
+      setSharedCartError('Network error joining shared cart.');
+    } finally {
+      setSharedCartBusy(false);
+    }
+  };
+
+  const handleLeaveSharedCart = async () => {
+    if (!cart || !token || isCartOwner) return;
+    setSharedCartBusy(true);
+    setSharedCartError(null);
+    try {
+      const res = await fetch(`/api/shopper/cart/${cart.id}/leave`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSharedCartError(data?.error || 'Could not leave shared cart.');
+        return;
+      }
+      setCart(null);
+      setShowSharedCartModal(false);
+      await loadCart();
+    } catch {
+      setSharedCartError('Network error leaving shared cart.');
+    } finally {
+      setSharedCartBusy(false);
+    }
+  };
+
+  // Auto-join pending URL invite when signed in as shopper (or prompt sign-in if guest)
+  useEffect(() => {
+    if (!pendingUrlInviteCode) return;
+    if (user?.role === 'shopper' && token) {
+      const code = pendingUrlInviteCode;
+      setPendingUrlInviteCode(null);
+      void handleJoinSharedCart(code);
+    } else if (!user) {
+      setShowSharedCartModal(true);
+    }
+  }, [pendingUrlInviteCode, user?.id, user?.role, token]);
 
   // Phase 2: Re-add past cart items
   const handleReAddPastCart = async (pastCartId: string) => {
@@ -2692,6 +3126,88 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         </div>
       )}
 
+      {/* Missing-Barcode Confirmation Banner */}
+      {missingReportSentMsg && (
+        <div
+          role="status"
+          className="mb-3 p-3 rounded-2xl bg-emerald-600 text-white text-xs font-semibold flex items-center justify-between gap-2 shadow-sm"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{missingReportSentMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMissingReportSentMsg(null)}
+            aria-label={t.closeLabel}
+            className="p-1 rounded-lg hover:bg-emerald-700"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Missing-Barcode Prompt ("We don't have this item yet" -> Tell the shop) */}
+      {branch && missingReportBarcode && (
+        <div className="mb-3 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2.5 shadow-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-xs font-extrabold text-amber-950 dark:text-amber-100">
+                {t.missingItemTitle}
+              </p>
+              <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                {t.missingItemBarcodeLabel}:{' '}
+                <span className="font-mono font-bold px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900 text-slate-900 dark:text-white">
+                  {missingReportBarcode}
+                </span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMissingReportBarcode(null);
+                setMissingReportNote('');
+                setMissingReportError(null);
+              }}
+              aria-label={t.closeLabel}
+              className="p-1.5 rounded-xl text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <input
+            type="text"
+            maxLength={200}
+            value={missingReportNote}
+            onChange={(e) => setMissingReportNote(e.target.value)}
+            placeholder={t.tellTheShopNotePlaceholder}
+            aria-label={t.tellTheShopNotePlaceholder}
+            className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white focus:outline-emerald-500"
+          />
+
+          {missingReportError && (
+            <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+              {missingReportError}
+            </p>
+          )}
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-mono text-amber-800/80 dark:text-amber-300/80">
+              {missingReportNote.length}/200
+            </span>
+            <button
+              type="button"
+              disabled={missingReportSubmitting}
+              onClick={() => void handleSubmitMissingBarcode()}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold transition shadow-xs"
+            >
+              {t.tellTheShopBtn}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sync Notification Banner */}
       {syncNotice && (
         <div className="mb-3 p-3 rounded-2xl bg-emerald-600 text-white text-xs font-semibold flex items-center gap-2 shadow-sm animate-in fade-in">
@@ -2838,6 +3354,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             defaultBudget={defaultBudgetKes}
             onUpdateBudget={handleUpdateBudgetLimit}
             currency="KES"
+            readOnly={!isCartOwner}
           />
         </div>
       )}
@@ -3095,58 +3612,120 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               </span>
             </div>
 
-            {branchDeals.length === 0 ? (
+            {branchDeals.length === 0 && branchCoupons.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">{t.noDealsInBranch}</p>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {branchDeals.map((deal) => {
-                  const original = deal.branchPrice ?? deal.basePrice;
-                  const saving = Math.max(0, original - deal.effectivePrice);
-                  return (
-                    <div
-                      key={deal.id}
-                      className="p-3 rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 flex flex-col justify-between gap-2"
-                    >
-                      <div className="space-y-1">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold">
-                          <Tag className="w-2.5 h-2.5" aria-hidden="true" />
-                          {deal.activePromotion?.name || t.specialOfferWord}
-                        </span>
-                        <p className="text-xs font-bold text-slate-900 dark:text-white leading-snug line-clamp-2">
-                          {deal.name}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <div>
-                          <div className="flex items-baseline gap-1.5">
-                            <span className="text-sm font-black font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
-                              KES {deal.effectivePrice.toLocaleString()}
-                            </span>
-                            {saving > 0 && (
-                              <span className="text-[10px] line-through text-slate-400 font-mono tabular-nums">
-                                KES {original.toLocaleString()}
-                              </span>
-                            )}
-                          </div>
-                          {saving > 0 && (
-                            <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                              {t.promoSavingBadge.replace('{n}', saving.toLocaleString())}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void addBarcodeToCart(deal.barcode, 1)}
-                          aria-label={`${t.addToCart}: ${deal.name}`}
-                          className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 text-white text-xs font-bold shrink-0 transition"
+              <div className="space-y-3">
+                {branchDeals.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {branchDeals.map((deal) => {
+                      const original = deal.branchPrice ?? deal.basePrice;
+                      const saving = Math.max(0, original - deal.effectivePrice);
+                      return (
+                        <div
+                          key={deal.id}
+                          className="p-3 rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 flex flex-col justify-between gap-2"
                         >
-                          {t.addToCart}
-                        </button>
-                      </div>
+                          <div className="space-y-1">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold">
+                              <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                              {deal.activePromotion?.name || t.specialOfferWord}
+                            </span>
+                            <p className="text-xs font-bold text-slate-900 dark:text-white leading-snug line-clamp-2">
+                              {deal.name}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <div>
+                              <div className="flex items-baseline gap-1.5">
+                                <span className="text-sm font-black font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                  KES {deal.effectivePrice.toLocaleString()}
+                                </span>
+                                {saving > 0 && (
+                                  <span className="text-[10px] line-through text-slate-400 font-mono tabular-nums">
+                                    KES {original.toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                              {saving > 0 && (
+                                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                  {t.promoSavingBadge.replace('{n}', saving.toLocaleString())}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void addBarcodeToCart(deal.barcode, 1)}
+                              aria-label={`${t.addToCart}: ${deal.name}`}
+                              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 text-white text-xs font-bold shrink-0 transition"
+                            >
+                              {t.addToCart}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {branchCoupons.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                      <Ticket className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                      <span>{t.couponsSectionTitle}</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {branchCoupons.map((cp) => {
+                        const title = language === 'sw' ? (cp.titleSw || cp.titleEn) : cp.titleEn;
+                        const isApplied = cart?.appliedCouponCode === cp.code;
+                        const rewardSummary =
+                          cp.type === 'percent_cart' || cp.type === 'percent_product'
+                            ? `${cp.value}% OFF`
+                            : cp.type === 'fixed_kes_cart'
+                            ? `KES ${cp.value.toLocaleString()} OFF`
+                            : `+${cp.value} ${t.loyaltyPointsUnit}`;
+                        return (
+                          <div
+                            key={cp.id}
+                            className="p-3 rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[11px] font-extrabold px-2 py-0.5 rounded bg-emerald-700 text-white">
+                                  {cp.code}
+                                </span>
+                                <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                                  {rewardSummary}
+                                </span>
+                              </div>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-white truncate mt-1">
+                                {title}
+                              </p>
+                              {cp.minCartTotalKes > 0 && (
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  {t.couponMinCartLabel}: KES {cp.minCartTotalKes.toLocaleString()}
+                                </p>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isApplyingCoupon || isApplied}
+                              onClick={() => void handleApplyCoupon(cp.code, true)}
+                              className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold shrink-0 transition ${
+                                isApplied
+                                  ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 cursor-default'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              {isApplied ? t.couponAppliedLabel : t.applyCouponBtn}
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -3254,7 +3833,23 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 {t.yourCart}
               </h2>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSharedCartError(null);
+                  setShowSharedCartModal(true);
+                }}
+                className="min-h-[44px] px-3 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-bold inline-flex items-center gap-1.5 transition shrink-0"
+              >
+                <Users className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{t.shopTogetherBtn}</span>
+                {cart?.sharedMembers && cart.sharedMembers.length > 1 && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-mono">
+                    {cart.sharedMembers.length}
+                  </span>
+                )}
+              </button>
               {(isSyncingCart || queuedOps.length > 0 || (cart && cart.isOfflineCreated)) && (
                 <button
                   type="button"
@@ -3266,7 +3861,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   <span>{isSyncingCart ? t.syncingCartStatus : t.syncCartNow}</span>
                 </button>
               )}
-              {cart && cart.items.length > 0 && (
+              {isCartOwner && cart && cart.items.length > 0 && (
                 <button
                   type="button"
                   onClick={handleClearCart}
@@ -3278,6 +3873,73 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               )}
             </div>
           </div>
+
+          {/* Active Shared Family Cart Banner */}
+          {cart && (cart.isSharedCart || cart.sharedInviteCode || (cart.sharedMembers && cart.sharedMembers.length > 1)) && (
+            <div className="p-3.5 rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                  <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                    {t.sharedCartTitle}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold">
+                    {t.sharedCartLiveSyncBadge}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSharedCartError(null);
+                    setShowSharedCartModal(true);
+                  }}
+                  className="min-h-[36px] px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                >
+                  {cart.sharedInviteCode || t.shopTogetherBtn}
+                </button>
+              </div>
+
+              {cart.sharedMembers && cart.sharedMembers.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {cart.sharedMembers.map((m) => (
+                    <span
+                      key={m.userId}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                    >
+                      <span>{m.displayName}</span>
+                      {m.role === 'owner' && (
+                        <span className="text-[9px] uppercase font-bold text-emerald-600 dark:text-emerald-400">
+                          {t.sharedCartOwnerTag}
+                        </span>
+                      )}
+                      {m.userId === currentCallerId && (
+                        <span className="text-[9px] font-bold text-slate-400">
+                          ({t.sharedCartYouTag})
+                        </span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {cart.sharedNotices && cart.sharedNotices.length > 0 && (
+                <p className="text-[11px] text-emerald-800 dark:text-emerald-300 font-medium">
+                  {(cart.sharedNotices[0].type === 'joined'
+                    ? t.sharedCartJoinedNotice
+                    : cart.sharedNotices[0].type === 'left'
+                    ? t.sharedCartLeftNotice
+                    : t.sharedCartEndedNotice
+                  ).replace('{name}', cart.sharedNotices[0].displayName)}
+                </p>
+              )}
+
+              {!isCartOwner && (
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {t.sharedCartOwnItemsOnlyHint} · {t.sharedCartPointsOwnerOnlyHint}
+                </p>
+              )}
+            </div>
+          )}
 
           <VoiceCartControl
             products={products}
@@ -3294,6 +3956,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   0,
                   (item.originalBasePrice - item.lockedPrice) * item.quantity
                 );
+                const canModifyItem =
+                  !cart.isSharedCart || (item.addedByUserId || cart.shopperId) === currentCallerId;
                 return (
                   <div
                     key={item.id}
@@ -3304,7 +3968,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                         <p className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
                           {item.name}
                         </p>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400 mt-1">
                           <span className="font-mono tabular-nums">{item.barcode}</span>
                           <span>·</span>
                           <span className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300">
@@ -3312,6 +3976,11 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                             {formatAisleDisplayLabel(item.aisle) || item.category || t.otherAisleGroup}
                             {item.shelf ? ` · ${t.shelfWord} ${item.shelf}` : ''}
                           </span>
+                          {(cart.isSharedCart || item.addedByName) && item.addedByName && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300 font-semibold">
+                              {t.sharedCartAddedBy} {item.addedByName}
+                            </span>
+                          )}
                         </div>
                         {(item.promoName || totalItemSaving > 0) && (
                           <div className="flex flex-wrap items-center gap-1.5 mt-1">
@@ -3343,7 +4012,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                     {/* Quantity Stepper, Favourite & Delete (>= 44px touch targets) */}
                     <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
                       <span className="text-[10px] text-slate-400 italic">
-                        {t.priceLockedAtScan}
+                        {canModifyItem ? t.priceLockedAtScan : t.sharedCartOwnItemsOnlyHint}
                       </span>
 
                       <div className="flex items-center gap-1.5">
@@ -3356,41 +4025,123 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           <Heart className={`w-4 h-4 ${isFav ? 'fill-rose-500' : ''}`} />
                         </button>
 
-                        <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateQuantity(item.id, item.quantity - 1)}
-                            aria-label={`Decrease quantity for ${item.name}`}
-                            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
-                          >
-                            <Minus className="w-3.5 h-3.5" />
-                          </button>
-                          <span className="w-8 text-center text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateQuantity(item.id, item.quantity + 1)}
-                            aria-label={`Increase quantity for ${item.name}`}
-                            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {canModifyItem ? (
+                          <>
+                            <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-800">
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQuantity(item.id, item.quantity - 1)}
+                                aria-label={`Decrease quantity for ${item.name}`}
+                                className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="w-8 text-center text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                                {item.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQuantity(item.id, item.quantity + 1)}
+                                aria-label={`Increase quantity for ${item.name}`}
+                                className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQuantity(item.id, 0)}
-                          aria-label={`${t.delete} ${item.name}`}
-                          className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-rose-600 transition rounded-xl"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQuantity(item.id, 0)}
+                              aria-label={`${t.delete} ${item.name}`}
+                              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-rose-600 transition rounded-xl"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
+                        ) : (
+                          <span className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold font-mono text-slate-600 dark:text-slate-300">
+                            × {item.quantity}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
                 );
               })}
+
+              {/* Coupon & Promo Code Entry Box */}
+              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="shopper-coupon-code-input"
+                    className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5"
+                  >
+                    <Ticket className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <span>{t.couponCodeLabel}</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setIsCouponScannerOpen(true)}
+                    className="min-h-[36px] px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                  >
+                    <QrCode className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                    <span>{t.scanCouponBtn}</span>
+                  </button>
+                </div>
+
+                {cart.appliedCouponCode ? (
+                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-emerald-900 dark:text-emerald-100">
+                        {t.couponAppliedLabel}:{' '}
+                        <span className="font-mono">{cart.appliedCouponCode}</span>
+                      </p>
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {(cart.couponDiscountKes || 0) > 0 && `- KES ${(cart.couponDiscountKes || 0).toLocaleString()} `}
+                        {(cart.couponBonusPoints || 0) > 0 && `+${cart.couponBonusPoints} ${t.loyaltyPointsUnit}`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isApplyingCoupon}
+                      onClick={() => void handleRemoveCoupon()}
+                      className="min-h-[44px] px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-bold shrink-0"
+                    >
+                      {t.removeCouponBtn}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="shopper-coupon-code-input"
+                      type="text"
+                      maxLength={16}
+                      value={couponInput}
+                      onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                      placeholder={t.couponCodePlaceholder}
+                      className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono font-bold uppercase text-slate-900 dark:text-white focus:outline-emerald-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={isApplyingCoupon}
+                      onClick={() => void handleApplyCoupon()}
+                      className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shrink-0 transition"
+                    >
+                      {t.applyCouponBtn}
+                    </button>
+                  </div>
+                )}
+
+                {couponError && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    {couponError}
+                  </p>
+                )}
+
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {t.couponTillNotice}
+                </p>
+              </div>
 
               {/* Running Total Card & Finish Button */}
               <div className="p-4 rounded-3xl bg-slate-900 text-white shadow-xl space-y-3 mt-4">
@@ -3399,10 +4150,24 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                     <span>{t.subtotal}</span>
                     <span className="font-mono tabular-nums">KES {cart.subtotal.toLocaleString()}</span>
                   </div>
-                  {cart.totalDiscount > 0 && (
+                  {(cart.promoDiscountTotal ?? cart.totalDiscount) > 0 && (
                     <div className="flex justify-between text-emerald-400 font-semibold">
                       <span>{t.promoSavings}</span>
-                      <span className="font-mono tabular-nums">- KES {cart.totalDiscount.toLocaleString()}</span>
+                      <span className="font-mono tabular-nums">
+                        - KES {(cart.promoDiscountTotal ?? (cart.totalDiscount - (cart.couponDiscountKes || 0))).toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+                  {cart.appliedCouponCode && (cart.couponDiscountKes || 0) > 0 && (
+                    <div className="flex justify-between text-emerald-400 font-semibold">
+                      <span>{t.couponAppliedLabel} ({cart.appliedCouponCode})</span>
+                      <span className="font-mono tabular-nums">- KES {(cart.couponDiscountKes || 0).toLocaleString()}</span>
+                    </div>
+                  )}
+                  {cart.appliedCouponCode && (cart.couponBonusPoints || 0) > 0 && (
+                    <div className="flex justify-between text-amber-300 font-semibold">
+                      <span>{t.couponBonusPointsLine}</span>
+                      <span className="font-mono tabular-nums">+{cart.couponBonusPoints} {t.loyaltyPointsUnit}</span>
                     </div>
                   )}
                   <div className="flex items-baseline justify-between gap-2 text-base font-black text-white pt-2 border-t border-slate-800">
@@ -3420,19 +4185,36 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   </div>
                 </div>
 
-                <div className="text-[10px] text-slate-400 text-center leading-relaxed">
-                  {t.checkoutNotice}
+                <div className="text-[10px] text-slate-400 text-center leading-relaxed space-y-1">
+                  <p>{t.checkoutNotice}</p>
+                  <p className="text-emerald-300/90">{t.couponTillNotice}</p>
                 </div>
 
                 <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowFinishConfirmModal(true)}
-                    className="w-full min-h-[48px] rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-slate-950 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20"
-                  >
-                    <CheckCircle className="w-4 h-4" aria-hidden="true" />
-                    <span>{t.finishShoppingBtn}</span>
-                  </button>
+                  {isCartOwner ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowFinishConfirmModal(true)}
+                      className="w-full min-h-[48px] rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-slate-950 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20"
+                    >
+                      <CheckCircle className="w-4 h-4" aria-hidden="true" />
+                      <span>{t.finishShoppingBtn}</span>
+                    </button>
+                  ) : (
+                    <div className="p-3 rounded-2xl bg-slate-800/80 border border-slate-700 text-center space-y-2">
+                      <p className="text-[11px] text-slate-300">
+                        {t.sharedCartPointsOwnerOnlyHint}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleLeaveSharedCart()}
+                        className="w-full min-h-[44px] rounded-xl border border-rose-500/40 text-rose-300 hover:bg-rose-950/40 font-semibold text-xs flex items-center justify-center gap-1.5"
+                      >
+                        <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{t.sharedCartLeaveBtn}</span>
+                      </button>
+                    </div>
+                  )}
 
                   <button
                     type="button"
@@ -3454,13 +4236,26 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
                 {t.emptyCartDesc}
               </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('scan')}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition"
-              >
-                {t.startScanningBtn}
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('scan')}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition"
+                >
+                  {t.startScanningBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSharedCartError(null);
+                    setShowSharedCartModal(true);
+                  }}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-xs inline-flex items-center gap-1.5 transition"
+                >
+                  <UserPlus className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                  <span>{t.sharedCartJoinBtn}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -5084,6 +5879,289 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         }}
         onOpenUnlockModal={onOpenUnlockModal}
       />
+
+      {/* Shared Family Cart Modal (Invite QR, Code, Members & Join) */}
+      {showSharedCartModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Users className="w-5 h-5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    {t.sharedCartTitle}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t.sharedCartMaxMembersHint}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSharedCartModal(false)}
+                aria-label={t.closeLabel}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto overscroll-y-contain space-y-4 flex-1 min-h-0">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {t.sharedCartSubtitle}
+              </p>
+
+              {!user || user.role !== 'shopper' || !token ? (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3 text-center">
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    {t.sharedCartSignInRequired}
+                  </p>
+                  {onRequestSignIn && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSharedCartModal(false);
+                        onRequestSignIn();
+                      }}
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
+                    >
+                      {t.receiptSignInBtn}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {/* Invite / Active Share Management (Owner) */}
+                  {isCartOwner && branch && (
+                    <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 space-y-3">
+                      {cart?.sharedInviteCode ? (
+                        <>
+                          <div className="flex flex-col items-center gap-2 text-center">
+                            {sharedCartQrDataUrl && (
+                              <img
+                                src={sharedCartQrDataUrl}
+                                alt={cart.sharedInviteCode}
+                                className="w-40 h-40 rounded-2xl bg-white p-2 border border-slate-200"
+                              />
+                            )}
+                            <div>
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
+                                {t.sharedCartInviteCodeLabel}
+                              </span>
+                              <span className="text-xl font-black font-mono tracking-widest text-emerald-700 dark:text-emerald-300">
+                                {cart.sharedInviteCode}
+                              </span>
+                              {cart.sharedInviteExpiresAt && (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                  {t.sharedCartExpiresLabel}:{' '}
+                                  {new Date(cart.sharedInviteExpiresAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!cart.sharedInviteCode) return;
+                                void navigator.clipboard?.writeText(cart.sharedInviteCode);
+                                setCopyInviteFeedback(t.sharedCartCopyCodeBtn);
+                                setTimeout(() => setCopyInviteFeedback(null), 2000);
+                              }}
+                              className="min-h-[44px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+                            >
+                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{t.sharedCartCopyCodeBtn}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!cart.sharedInviteCode) return;
+                                const url = `${window.location.origin}/?cartInvite=${encodeURIComponent(cart.sharedInviteCode)}`;
+                                void navigator.clipboard?.writeText(url);
+                                setCopyInviteFeedback(t.sharedCartCopyLinkBtn);
+                                setTimeout(() => setCopyInviteFeedback(null), 2000);
+                              }}
+                              className="min-h-[44px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+                            >
+                              <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{t.sharedCartCopyLinkBtn}</span>
+                            </button>
+                          </div>
+
+                          {copyInviteFeedback && (
+                            <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 text-center">
+                              {copyInviteFeedback} ✓
+                            </p>
+                          )}
+
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={sharedCartBusy}
+                              onClick={() => void handleRevokeOrEndSharing(false)}
+                              className="flex-1 min-h-[44px] px-3 rounded-xl border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs font-bold"
+                            >
+                              {t.sharedCartRevokeInviteBtn}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sharedCartBusy}
+                              onClick={() => void handleRevokeOrEndSharing(true)}
+                              className="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                            >
+                              {t.sharedCartEndSharingBtn}
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="space-y-2">
+                          <button
+                            type="button"
+                            disabled={sharedCartBusy}
+                            onClick={() => void handleCreateSharedCartInvite()}
+                            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 transition"
+                          >
+                            <UserPlus className="w-4 h-4" aria-hidden="true" />
+                            <span>{t.sharedCartCreateInviteBtn}</span>
+                          </button>
+                          {cart?.isSharedCart && (
+                            <button
+                              type="button"
+                              disabled={sharedCartBusy}
+                              onClick={() => void handleRevokeOrEndSharing(true)}
+                              className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-xs font-bold"
+                            >
+                              {t.sharedCartEndSharingBtn}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Active Members List */}
+                  {cart?.sharedMembers && cart.sharedMembers.length > 0 && (
+                    <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
+                      <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                        {t.sharedCartMembersLabel} ({cart.sharedMembers.length}/5)
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {cart.sharedMembers.map((m) => (
+                          <span
+                            key={m.userId}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                          >
+                            <span>{m.displayName}</span>
+                            {m.role === 'owner' && (
+                              <span className="text-[10px] font-bold text-emerald-600">
+                                ({t.sharedCartOwnerTag})
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                      {!isCartOwner && (
+                        <button
+                          type="button"
+                          disabled={sharedCartBusy}
+                          onClick={() => void handleLeaveSharedCart()}
+                          className="w-full min-h-[44px] mt-1 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center justify-center gap-1.5"
+                        >
+                          <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{t.sharedCartLeaveBtn}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Join Another Family Cart by Invite Code */}
+                  <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2.5">
+                    <label
+                      htmlFor="shared-cart-join-input"
+                      className="text-xs font-extrabold text-slate-900 dark:text-white block"
+                    >
+                      {t.sharedCartJoinLabel}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="shared-cart-join-input"
+                        type="text"
+                        maxLength={20}
+                        value={sharedInviteInput}
+                        onChange={(e) => setSharedInviteInput(e.target.value.toUpperCase())}
+                        placeholder={t.sharedCartJoinPlaceholder}
+                        className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono font-bold uppercase text-slate-900 dark:text-white focus:outline-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={sharedCartBusy}
+                        onClick={() => void handleJoinSharedCart()}
+                        className="min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                      >
+                        {t.sharedCartJoinBtn}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.sharedCartPointsOwnerOnlyHint}
+                    </p>
+                  </div>
+
+                  {sharedCartError && (
+                    <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                      {sharedCartError}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Coupon Scanner Modal */}
+      {isCouponScannerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl p-4 border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <Ticket className="w-4 h-4 text-emerald-600" aria-hidden="true" />
+                <span>{t.scanCouponBtn}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsCouponScannerOpen(false)}
+                aria-label={t.closeLabel}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <BarcodeScanner
+              onScan={(scannedCode) => {
+                const cleaned = scannedCode.trim().toUpperCase();
+                if (cleaned) {
+                  setCouponInput(cleaned);
+                  void handleApplyCoupon(cleaned);
+                }
+              }}
+              sampleBarcodes={[]}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

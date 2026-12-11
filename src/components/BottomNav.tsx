@@ -20,6 +20,20 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   cartRunningTotal,
 }) => {
   const { t } = useTranslation();
+  const prevCountRef = React.useRef<number>(cartItemCount);
+  const [badgePulseTick, setBadgePulseTick] = React.useState(0);
+  const [isPulsingBadge, setIsPulsingBadge] = React.useState(false);
+
+  React.useEffect(() => {
+    if (cartItemCount > prevCountRef.current) {
+      setBadgePulseTick((n) => n + 1);
+      setIsPulsingBadge(true);
+      const timer = setTimeout(() => setIsPulsingBadge(false), 600);
+      prevCountRef.current = cartItemCount;
+      return () => clearTimeout(timer);
+    }
+    prevCountRef.current = cartItemCount;
+  }, [cartItemCount]);
 
   const tabs: { id: ShopperTab; label: string; icon: React.ReactNode; badge?: string | number }[] = [
     {
@@ -74,7 +88,15 @@ export const BottomNav: React.FC<BottomNavProps> = ({
               <div className="relative">
                 {tab.icon}
                 {tab.badge !== undefined && (
-                  <span className="absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center tabular-nums">
+                  <span
+                    key={tab.id === 'cart' ? `cart-badge-${badgePulseTick}` : undefined}
+                    onAnimationEnd={() => {
+                      if (tab.id === 'cart') setIsPulsingBadge(false);
+                    }}
+                    className={`absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center tabular-nums ${
+                      tab.id === 'cart' && isPulsingBadge ? 'animate-cart-badge-pulse' : ''
+                    }`}
+                  >
                     {tab.badge}
                   </span>
                 )}

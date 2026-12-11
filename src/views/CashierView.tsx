@@ -25,6 +25,7 @@ import {
   Zap,
   MapPin,
   ExternalLink,
+  Users,
 } from 'lucide-react';
 import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
@@ -521,11 +522,17 @@ export const CashierView: React.FC = () => {
             <div className="bg-white dark:bg-slate-900 rounded-3xl border-2 border-emerald-500/40 shadow-lg overflow-hidden space-y-0">
               <div className="p-5 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-2xl font-black font-mono text-emerald-600">{activeCart.shortCode}</span>
                     <span className="text-xs font-bold uppercase px-2.5 py-1 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100">
                       {activeCart.status}
                     </span>
+                    {(activeCart.isSharedCart || (activeCart.sharedMembers && activeCart.sharedMembers.length > 1)) && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                        <Users className="w-3 h-3" />
+                        <span>{t.sharedCartTitle} ({activeCart.sharedMembers?.length || 1})</span>
+                      </span>
+                    )}
                   </div>
                   <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 mt-1">
                     {activeCart.shopperName} · {cartBranch?.name}
@@ -544,6 +551,32 @@ export const CashierView: React.FC = () => {
                 </div>
               </div>
 
+              {activeCart.appliedCouponCode && (
+                <div className="px-5 py-3 bg-emerald-50 dark:bg-emerald-950/35 border-b border-emerald-200 dark:border-emerald-900 text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-emerald-900 dark:text-emerald-200">
+                      <Tag className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>
+                        {t.couponAppliedLabel}: <strong className="font-mono">{activeCart.appliedCouponCode}</strong>
+                      </span>
+                    </span>
+                    <div className="font-mono font-bold tabular-nums">
+                      {(activeCart.couponDiscountKes || 0) > 0 && (
+                        <span className="text-emerald-700 dark:text-emerald-300">
+                          -KES {(activeCart.couponDiscountKes || 0).toLocaleString()}
+                        </span>
+                      )}
+                      {(activeCart.couponBonusPoints || 0) > 0 && (
+                        <span className="text-amber-700 dark:text-amber-300 ml-2">
+                          +{(activeCart.couponBonusPoints || 0).toLocaleString()} {t.loyaltyPointsUnit}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-emerald-800 dark:text-emerald-300">{t.couponTillNotice}</p>
+                </div>
+              )}
+
               <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
                 {activeCart.items.map((item) => (
                   <div key={item.id} className="p-4 sm:p-5 flex items-center justify-between gap-4">
@@ -555,6 +588,11 @@ export const CashierView: React.FC = () => {
                         Qty {item.quantity} × KES {item.lockedPrice.toLocaleString()}
                         {item.discount > 0 ? ` (−KES ${item.discount.toLocaleString()})` : ''}
                       </p>
+                      {(activeCart.isSharedCart || (activeCart.sharedMembers && activeCart.sharedMembers.length > 1)) && item.addedByName && (
+                        <p className="text-[11px] text-sky-700 dark:text-sky-300 font-semibold mt-0.5">
+                          {t.sharedCartAddedBy}: {item.addedByName}
+                        </p>
+                      )}
                     </div>
                     <p className="text-base font-black text-slate-900 dark:text-white tabular-nums shrink-0">
                       KES {item.effectiveTotal.toLocaleString()}
@@ -610,7 +648,7 @@ export const CashierView: React.FC = () => {
               {/* Cart Header Card */}
               <div className="p-5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xl font-black font-mono tracking-wider text-emerald-600">
                       {activeCart.shortCode}
                     </span>
@@ -627,6 +665,12 @@ export const CashierView: React.FC = () => {
                     >
                       {activeCart.status}
                     </span>
+                    {(activeCart.isSharedCart || (activeCart.sharedMembers && activeCart.sharedMembers.length > 1)) && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                        <Users className="w-3 h-3" />
+                        <span>{t.sharedCartTitle} ({activeCart.sharedMembers?.length || 1})</span>
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 text-xs text-slate-500 mt-1">
@@ -660,6 +704,32 @@ export const CashierView: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {activeCart.appliedCouponCode && (
+                <div className="px-5 py-3 bg-emerald-50 dark:bg-emerald-950/35 border-b border-emerald-200 dark:border-emerald-900 text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-emerald-900 dark:text-emerald-200">
+                      <Tag className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>
+                        {t.couponAppliedLabel}: <strong className="font-mono">{activeCart.appliedCouponCode}</strong>
+                      </span>
+                    </span>
+                    <div className="font-mono font-bold tabular-nums">
+                      {(activeCart.couponDiscountKes || 0) > 0 && (
+                        <span className="text-emerald-700 dark:text-emerald-300">
+                          -KES {(activeCart.couponDiscountKes || 0).toLocaleString()}
+                        </span>
+                      )}
+                      {(activeCart.couponBonusPoints || 0) > 0 && (
+                        <span className="text-amber-700 dark:text-amber-300 ml-2">
+                          +{(activeCart.couponBonusPoints || 0).toLocaleString()} {t.loyaltyPointsUnit}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-emerald-800 dark:text-emerald-300">{t.couponTillNotice}</p>
+                </div>
+              )}
 
               {/* Verification Progress Bar */}
               <div className="px-5 py-3 bg-slate-100/60 dark:bg-slate-800/80 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
@@ -704,7 +774,7 @@ export const CashierView: React.FC = () => {
                         >
                           {item.name}
                         </p>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400 mt-1">
                           <span className="font-mono tabular-nums">{item.barcode}</span>
                           <span>·</span>
                           <span className="font-medium text-slate-600 dark:text-slate-300">
@@ -712,6 +782,14 @@ export const CashierView: React.FC = () => {
                           </span>
                           <span>·</span>
                           <span>Aisle {item.aisle || '—'} · Shelf {item.shelf || '—'}</span>
+                          {(activeCart.isSharedCart || (activeCart.sharedMembers && activeCart.sharedMembers.length > 1)) && item.addedByName && (
+                            <>
+                              <span>·</span>
+                              <span className="text-sky-600 dark:text-sky-400 font-semibold">
+                                {t.sharedCartAddedBy}: {item.addedByName}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>

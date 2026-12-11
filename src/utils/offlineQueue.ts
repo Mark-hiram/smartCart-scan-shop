@@ -20,6 +20,7 @@ export interface OfflineQueueOperation {
   action: OfflineQueueActionType;
   barcode?: string;
   productName?: string;
+  cartId?: string;
   itemId?: string;
   quantity?: number;
   budgetLimit?: number | null;
@@ -43,6 +44,7 @@ export interface EnqueueBarcodeScanParams {
   branchId: string;
   callerId: string;
   barcode: string;
+  cartId?: string;
   quantity?: number;
   productName?: string;
   clientScanId?: string;
@@ -366,6 +368,7 @@ export async function enqueueBarcodeScan(
     action: 'scan_add',
     barcode: cleanBarcode,
     productName: params.productName || cleanBarcode,
+    cartId: params.cartId,
     quantity: qty,
     clientScanId: params.clientScanId,
   });
@@ -535,12 +538,15 @@ export async function syncOfflineQueue(
     const offlineListIdMap = new Map<string, string>();
     const headers = options.getHeaders();
 
-    const ensureServerCart = async (): Promise<Cart | null> => {
-      if (workingCart && !workingCart.id.startsWith('offline-cart-')) {
+    const ensureServerCart = async (preferredCartId?: string): Promise<Cart | null> => {
+      if (workingCart && !workingCart.id.startsWith('offline-cart-') && (!preferredCartId || workingCart.id === preferredCartId)) {
         return workingCart;
       }
+      const cartQuery = preferredCartId
+        ? `branchId=${encodeURIComponent(options.branchId)}&cartId=${encodeURIComponent(preferredCartId)}`
+        : `branchId=${encodeURIComponent(options.branchId)}`;
       const res = await fetchWithTimeout(
-        `/api/shopper/cart?branchId=${encodeURIComponent(options.branchId)}`,
+        `/api/shopper/cart?${cartQuery}`,
         { headers },
         timeoutMs,
         fetchFn
@@ -582,14 +588,14 @@ export async function syncOfflineQueue(
                 branchId: options.branchId,
                 barcode: op.barcode,
                 quantity: op.quantity ?? 1,
-                cartId: activeServerCart?.id,
+                cartId: op.cartId || activeServerCart?.id,
               }),
             },
             timeoutMs,
             fetchFn
           );
         } else if (op.action === 'update_qty') {
-          const serverCart = await ensureServerCart();
+          const serverCart = await ensureServerCart(op.cartId);
           if (serverCart) {
             const matchedItem = serverCart.items.find(
               (it) => it.id === op.itemId || (op.barcode && it.barcode === op.barcode)

@@ -19,6 +19,7 @@ export interface BudgetAlertProps {
   currency?: string;
   className?: string;
   showDetailsOnlyWhenSet?: boolean;
+  readOnly?: boolean;
 }
 
 export const BudgetAlert: React.FC<BudgetAlertProps> = ({
@@ -28,6 +29,7 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
   onUpdateBudget,
   currency = 'KES',
   className = '',
+  readOnly = false,
 }) => {
   const { t } = useTranslation();
 
@@ -203,22 +205,24 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setIsEditing(!isEditing);
-              setInputValue(hasLimit ? String(limit) : defaultBudget ? String(defaultBudget) : '');
-            }}
-            aria-label={hasLimit ? t.adjustLabel : t.setBudget}
-            className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 transition active:scale-95 ${
-              isEditing
-                ? 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
-            }`}
-          >
-            <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{hasLimit ? t.adjustLabel : t.setBudget}</span>
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsEditing(!isEditing);
+                setInputValue(hasLimit ? String(limit) : defaultBudget ? String(defaultBudget) : '');
+              }}
+              aria-label={hasLimit ? t.adjustLabel : t.setBudget}
+              className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 transition active:scale-95 ${
+                isEditing
+                  ? 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{hasLimit ? t.adjustLabel : t.setBudget}</span>
+            </button>
+          )}
         </div>
 
         {/* Real-time Visual Progress Gauge */}
@@ -291,7 +295,7 @@ export const BudgetAlert: React.FC<BudgetAlertProps> = ({
         )}
 
         {/* Interactive Configuration Form */}
-        {isEditing && (
+        {!readOnly && isEditing && (
           <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800/80 space-y-3 animate-in fade-in motion-reduce:animate-none">
             <div>
               <label
