@@ -88,6 +88,8 @@ import {
   FeedbackCategory,
   BarcodeFormat,
   WebAuthnCredentialRecord,
+  PushTokenRecord,
+  MobileAppConfig,
 } from './src/types';
 import {
   bufferToBase64Url,
@@ -254,16 +256,163 @@ function getAppBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
+function getAllowedMobileCorsOrigins(): Set<string> {
+  const raw = process.env.MOBILE_ALLOWED_ORIGINS || '';
+  const set = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'null') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'capacitor:' || parsed.protocol === 'ionic:') {
+        set.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin strings
+    }
+  }
+  return set;
+}
+
+function isOriginAllowed(origin: string, req: Request): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized || normalized === '*' || normalized.toLowerCase() === 'null') return false;
+
+  const sameOriginProto = ((req.headers['x-forwarded-proto'] as string) || req.protocol || 'http').split(',')[0].trim();
+  const sameOriginHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  if (sameOriginHost && normalized === `${sameOriginProto}://${sameOriginHost}`) {
+    return true;
+  }
+
+  const configuredAppUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
+  if (configuredAppUrl) {
+    try {
+      if (normalized === new URL(configuredAppUrl).origin) return true;
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
+  return getAllowedMobileCorsOrigins().has(normalized);
+}
+
+// Configurable CORS allow-list (MOBILE_ALLOWED_ORIGINS empty by default).
+// Native apps omit Origin and are unaffected; unknown browser origins are refused on API routes.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const originHeader = req.headers.origin;
+  if (!originHeader || typeof originHeader !== 'string') {
+    return next();
+  }
+
+  const isApiOrPreflight = req.path.startsWith('/api/') || req.path === '/healthz' || req.method === 'OPTIONS';
+  if (!isApiOrPreflight) {
+    return next();
+  }
+
+  if (isOriginAllowed(originHeader, req)) {
+    res.setHeader('Access-Control-Allow-Origin', originHeader.trim());
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Guest-Id, X-Client-Type, X-Client-Platform'
+    );
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  }
+
+  return res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+});
+
+// Public Mobile App Configuration Endpoint (returns zero secrets or user PII)
+app.get('/api/v1/app-config', (_req, res) => {
+  const payload: MobileAppConfig = {
+    minSupportedAppVersion: process.env.MOBILE_MIN_APP_VERSION?.trim() || '1.0.0',
+    currentAppVersion: process.env.MOBILE_CURRENT_APP_VERSION?.trim() || '1.0.0',
+    maintenanceMessage: process.env.MOBILE_MAINTENANCE_MESSAGE?.trim() || '',
+    supportedLanguages: ['en', 'sw'],
+    privacyVersion: LEGAL_DOCUMENTS_VERSION,
+    termsVersion: LEGAL_DOCUMENTS_VERSION,
+    noPaymentInApp: true,
+  };
+  res.json(payload);
+});
+
+// Versioned /api/v1 prefix alias mapping strictly to shopper-compatible endpoints
+const V1_SHOPPER_ALLOWED_PREFIXES = [
+  '/auth/',
+  '/shopper/',
+  '/supermarkets',
+  '/branches',
+  '/rewards',
+  '/announcements',
+  '/feedback',
+  '/support',
+];
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (!req.path.startsWith('/api/v1/')) {
+    return next();
+  }
+  if (req.path === '/api/v1/app-config') {
+    return next();
+  }
+  const subPathWithQuery = req.url.slice('/api/v1'.length);
+  const subPathOnly = req.path.slice('/api/v1'.length);
+  const isAllowed = V1_SHOPPER_ALLOWED_PREFIXES.some(
+    (prefix) =>
+      subPathOnly === prefix ||
+      subPathOnly.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)
+  );
+  if (!isAllowed) {
+    return res.status(404).json({ error: 'Endpoint not available on shopper v1 API.' });
+  }
+  (req as any).isV1Api = true;
+  req.url = `/api${subPathWithQuery}`;
+  next();
+});
+
+// Reject explicit invalid/expired/revoked bearer headers on shopper endpoints instead of falling back to guest
+app.use('/api/shopper', (req: Request, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const caller = getAuthUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Unauthorized: Session expired or invalid. Please sign in again.' });
+    }
+  }
+  next();
+});
+
+// Refuse mobile-style bearer tokens on web-only portals (admin, owner, staff/cashier, reports, audit logs)
+app.use(['/api/admin', '/api/owner', '/api/cashier', '/api/reports', '/api/audit-logs'], (req: Request, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const rawToken = authHeader.split(' ')[1] || '';
+    const existingSession = sessions.get(rawToken);
+    if (rawToken.startsWith('mob_') || existingSession?.clientType === 'mobile') {
+      return res.status(403).json({
+        error: 'Forbidden: Admin, owner, and staff portals stay web-only and refuse mobile tokens.',
+      });
+    }
+  }
+  next();
+});
+
 // Health check endpoint for Render / load balancers (unauthenticated, exposes no data)
 app.get('/healthz', (_req, res) => {
   res.json({ ok: true });
 });
 
-// Session record interface with sliding inactivity timeout
+// Session record interface with sliding inactivity timeout & sessionVersion check
 export interface SessionRecord {
   token: string;
   userId: string;
   portal: string;
+  clientType: 'web' | 'mobile';
+  sessionVersion: number;
   createdAt: number;
   expiresAt: number;
 }
@@ -404,6 +553,13 @@ const adminDocDownloadLimiter = createUserOrIpRateLimiter(
   15 * 60 * 1000,
   'admin_doc_dl',
   'Too many document download requests. Please wait a few minutes.'
+);
+// Shopper mobile push token registration/revocation: max 15 requests per hour per user/IP
+const pushTokenRateLimiter = createUserOrIpRateLimiter(
+  15,
+  60 * 60 * 1000,
+  'push_token',
+  'Too many push device registration updates. Please try again later.'
 );
 
 const applyEmailRateBucket = new Map<string, { count: number; resetAt: number }>();
@@ -609,6 +765,11 @@ function revokeUserSessions(userId: string) {
       sessions.delete(token);
     }
   }
+  const data = db.getRaw();
+  const dbUser = data.users.find((u) => u.id === userId);
+  if (dbUser) {
+    dbUser.sessionVersion = (dbUser.sessionVersion ?? 1) + 1;
+  }
 }
 
 function revokeSupermarketSessions(supermarketId: string) {
@@ -619,6 +780,9 @@ function revokeSupermarketSessions(supermarketId: string) {
     if (smUserIds.has(session.userId)) {
       sessions.delete(token);
     }
+  }
+  for (const smUser of smUsers) {
+    smUser.sessionVersion = (smUser.sessionVersion ?? 1) + 1;
   }
 }
 
@@ -634,6 +798,13 @@ setInterval(cleanupExpiredSessions, 15 * 60 * 1000).unref();
 
 if (isTrustProxyEnabled()) {
   app.set('trust proxy', 1);
+}
+
+function isMobileClientRequest(req: Request): boolean {
+  if ((req as any).isV1Api) return true;
+  const bodyType = typeof req.body?.clientType === 'string' ? req.body.clientType.trim().toLowerCase() : '';
+  const hdrType = String(req.headers['x-client-type'] || req.headers['x-client-platform'] || '').trim().toLowerCase();
+  return bodyType === 'mobile' || bodyType === 'flutter' || hdrType === 'mobile' || hdrType === 'flutter';
 }
 
 // Helper to authenticate user from Authorization header
@@ -656,8 +827,20 @@ function getAuthUser(req: Request): User | null {
     return null;
   }
 
+  // Enforce sessionVersion match so password changes/revocations invalidate old tokens immediately
+  if ((user.sessionVersion ?? 1) !== session.sessionVersion) {
+    sessions.delete(token);
+    return null;
+  }
+
   // Enforce strict portal binding: a session created for one portal cannot impersonate another
   if (session.portal !== PORTAL_BY_ROLE[user.role]) {
+    sessions.delete(token);
+    return null;
+  }
+
+  // Strictly confine mobile-style bearer tokens to the shopper portal only
+  if ((session.clientType === 'mobile' || token.startsWith('mob_')) && (user.role !== 'shopper' || session.portal !== 'shopper')) {
     sessions.delete(token);
     return null;
   }
@@ -695,7 +878,7 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (!user) {
     return res.status(401).json({ error: 'Unauthorized. Please log in.' });
   }
-  const routePath = req.originalUrl.split('?')[0];
+  const routePath = req.path;
   if (user.mustChangePassword && !ALLOWED_PENDING_PASSWORD_PATHS.has(routePath)) {
     return res.status(403).json({
       error: 'You must change your temporary password before continuing.',
@@ -717,6 +900,9 @@ function requireRole(allowedRoles: string[]) {
     const allowedPortals = allowedRoles.map((r) => PORTAL_BY_ROLE[r]).filter(Boolean);
     if (session && !allowedPortals.includes(session.portal)) {
       return res.status(403).json({ error: 'Forbidden: Session portal not authorized for this route.' });
+    }
+    if ((session?.clientType === 'mobile' || session?.token?.startsWith('mob_')) && !allowedRoles.includes('shopper')) {
+      return res.status(403).json({ error: 'Forbidden: Mobile tokens are only valid for the shopper portal.' });
     }
     next();
   };
@@ -1329,7 +1515,11 @@ app.post('/api/admin/change-first-password', requireAuth, requireRole(['admin'])
   }
 
   // Revoke any other existing admin sessions when password changes
+  dbUser && (dbUser.sessionVersion = (dbUser.sessionVersion ?? 1) + 1);
   const currentSession = (req as any).session as SessionRecord | undefined;
+  if (currentSession && dbUser) {
+    currentSession.sessionVersion = dbUser.sessionVersion ?? 1;
+  }
   for (const [tok, sess] of sessions.entries()) {
     if (sess.userId === user.id && (!currentSession || tok !== currentSession.token)) {
       sessions.delete(tok);
@@ -1450,6 +1640,13 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
   const selectedPortal = portal && validPortals.includes(portal) ? portal : (portal ? null : 'shopper');
   if (!selectedPortal) {
     return res.status(400).json({ error: 'Valid portal parameter (shopper, staff, management, admin) is required' });
+  }
+
+  const mobileClient = isMobileClientRequest(req);
+  if (mobileClient && selectedPortal !== 'shopper') {
+    return res.status(403).json({
+      error: 'Admin, owner and staff portals stay web-only and refuse mobile tokens.',
+    });
   }
 
   const cleanIdentifier = identifier.trim().toLowerCase();
@@ -1608,12 +1805,17 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
   memoryFailedAttempts.delete(cleanIdentifier);
   db.save();
 
-  const token = `tok_${crypto.randomBytes(24).toString('hex')}`;
+  const sessionVersion = user!.sessionVersion ?? 1;
+  user!.sessionVersion = sessionVersion;
+  const clientType: 'web' | 'mobile' = mobileClient ? 'mobile' : 'web';
+  const token = `${clientType === 'mobile' ? 'mob' : 'tok'}_${crypto.randomBytes(24).toString('hex')}`;
   const duration = getSessionDurationMs(selectedPortal, user!.role);
   sessions.set(token, {
     token,
     userId: user!.id,
     portal: selectedPortal,
+    clientType,
+    sessionVersion,
     createdAt: Date.now(),
     expiresAt: Date.now() + duration,
   });
@@ -1730,12 +1932,16 @@ app.post('/api/auth/register', sensitiveOpsRateLimiter, (req, res) => {
   logAudit(newUser, 'SHOPPER_REGISTERED', 'staff', userId, `Shopper ${newUser.name} registered`);
   db.save();
 
-  const token = `tok_${crypto.randomBytes(24).toString('hex')}`;
+  const clientType: 'web' | 'mobile' = isMobileClientRequest(req) ? 'mobile' : 'web';
+  newUser.sessionVersion = 1;
+  const token = `${clientType === 'mobile' ? 'mob' : 'tok'}_${crypto.randomBytes(24).toString('hex')}`;
   const duration = getSessionDurationMs('shopper', 'shopper');
   sessions.set(token, {
     token,
     userId: newUser.id,
     portal: 'shopper',
+    clientType,
+    sessionVersion: 1,
     createdAt: Date.now(),
     expiresAt: Date.now() + duration,
   });
@@ -1746,12 +1952,21 @@ app.post('/api/auth/register', sensitiveOpsRateLimiter, (req, res) => {
   });
 });
 
-// Logout endpoint: deletes caller's session from store
+// Logout endpoint: deletes caller's session from store and optionally revokes a device push token
 app.post('/api/auth/logout', (req, res) => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
+    const sess = sessions.get(token);
     sessions.delete(token);
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    if (sess && deviceId) {
+      const data = db.getRaw();
+      if (data.pushTokens?.[sess.userId]) {
+        data.pushTokens[sess.userId] = data.pushTokens[sess.userId].filter((t) => t.deviceId !== deviceId);
+        db.save();
+      }
+    }
   }
   res.json({ success: true, message: 'Logged out successfully.' });
 });
@@ -2061,7 +2276,11 @@ app.post('/api/auth/change-required-password', requireAuth, (req, res) => {
   dbUser.lockedUntil = null;
 
   // Revoke any other existing sessions for this user, keeping current session valid
+  dbUser.sessionVersion = (dbUser.sessionVersion ?? 1) + 1;
   const currentSession = (req as any).session as SessionRecord | undefined;
+  if (currentSession) {
+    currentSession.sessionVersion = dbUser.sessionVersion;
+  }
   for (const [tok, sess] of sessions.entries()) {
     if (sess.userId === dbUser.id && (!currentSession || tok !== currentSession.token)) {
       sessions.delete(tok);
@@ -2261,14 +2480,19 @@ function findUserByIdentifierForPortal(
 function issueUnlockSessionPayload(
   user: User,
   selectedPortal: PortalType | 'admin',
-  data: ReturnType<typeof db.getRaw>
+  data: ReturnType<typeof db.getRaw>,
+  clientType: 'web' | 'mobile' = 'web'
 ) {
-  const token = `tok_${crypto.randomBytes(24).toString('hex')}`;
+  const sessionVersion = user.sessionVersion ?? 1;
+  user.sessionVersion = sessionVersion;
+  const token = `${clientType === 'mobile' ? 'mob' : 'tok'}_${crypto.randomBytes(24).toString('hex')}`;
   const duration = getSessionDurationMs(selectedPortal, user.role);
   sessions.set(token, {
     token,
     userId: user.id,
     portal: selectedPortal,
+    clientType,
+    sessionVersion,
     createdAt: Date.now(),
     expiresAt: Date.now() + duration,
   });
@@ -2545,6 +2769,11 @@ app.post('/api/auth/unlock/webauthn/verify', loginRateLimiter, async (req, res) 
   if (!selectedPortal) {
     return res.status(400).json({ error: 'Valid portal parameter is required.' });
   }
+  if (isMobileClientRequest(req) && selectedPortal !== 'shopper') {
+    return res.status(403).json({
+      error: 'Admin, owner and staff portals stay web-only and refuse mobile tokens.',
+    });
+  }
 
   pruneExpiredWebAuthnChallenges();
   const pending = webauthnChallenges.get(String(challenge));
@@ -2647,7 +2876,9 @@ app.post('/api/auth/unlock/webauthn/verify', loginRateLimiter, async (req, res) 
   }
   db.save();
 
-  return res.json(issueUnlockSessionPayload(user, selectedPortal, data));
+  return res.json(
+    issueUnlockSessionPayload(user, selectedPortal, data, isMobileClientRequest(req) ? 'mobile' : 'web')
+  );
 });
 
 app.post('/api/auth/unlock/voice/enroll', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
@@ -2726,6 +2957,11 @@ app.post('/api/auth/unlock/voice/verify', loginRateLimiter, async (req, res) => 
     | null;
   if (!selectedPortal) {
     return res.status(400).json({ error: 'Valid portal parameter is required.' });
+  }
+  if (isMobileClientRequest(req) && selectedPortal !== 'shopper') {
+    return res.status(403).json({
+      error: 'Admin, owner and staff portals stay web-only and refuse mobile tokens.',
+    });
   }
 
   const data = db.getRaw();
@@ -2848,7 +3084,9 @@ app.post('/api/auth/unlock/voice/verify', loginRateLimiter, async (req, res) => 
   }
   db.save();
 
-  return res.json(issueUnlockSessionPayload(user, selectedPortal, data));
+  return res.json(
+    issueUnlockSessionPayload(user, selectedPortal, data, isMobileClientRequest(req) ? 'mobile' : 'web')
+  );
 });
 
 app.delete('/api/auth/unlock/methods/:method', requireAuth, sensitiveOpsRateLimiter, (req, res) => {
@@ -4769,7 +5007,7 @@ app.get('/api/shopper/account/export', requireAuth, requireRole(['shopper']), (r
 });
 
 // Self-Service Account Deletion (Password confirmation required; anonymises history; revokes all sessions; admin protected)
-app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (req, res) => {
+const handleShopperAccountDelete = (req: Request, res: Response) => {
   const user = (req as any).user as User;
 
   // Hard safeguard: admin and non-shoppers can never be deleted via this endpoint
@@ -4810,6 +5048,7 @@ app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (r
   if (data.voiceUnlockProfiles) delete data.voiceUnlockProfiles[user.id];
   if (data.favourites) delete data.favourites[user.id];
   if (data.loyaltyBalances) delete data.loyaltyBalances[user.id];
+  if (data.pushTokens) delete data.pushTokens[user.id];
   if (data.resetCodes) {
     for (const [key, rec] of Object.entries(data.resetCodes)) {
       if (
@@ -4929,7 +5168,132 @@ app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, (r
     success: true,
     message: 'Your account has been permanently deleted and your personal data has been removed.',
   });
+};
+
+app.post('/api/shopper/account/delete', sensitiveOpsRateLimiter, requireAuth, handleShopperAccountDelete);
+app.delete('/api/shopper/account', sensitiveOpsRateLimiter, requireAuth, handleShopperAccountDelete);
+
+// Register & revoke mobile push notification tokens (Shopper only, stored per device, rate limited)
+app.get('/api/shopper/push-tokens', requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const data = db.getRaw();
+  const list = Array.isArray(data.pushTokens?.[user.id]) ? data.pushTokens[user.id] : [];
+  res.json({
+    devices: list
+      .filter((entry) => !entry.revokedAt)
+      .map((entry) => ({
+        id: entry.id,
+        deviceId: entry.deviceId,
+        platform: entry.platform,
+        updatedAt: entry.updatedAt,
+      })),
+  });
 });
+
+app.post('/api/shopper/push-tokens', pushTokenRateLimiter, requireAuth, requireRole(['shopper']), (req, res) => {
+  const user = (req as any).user as User;
+  const { token, deviceId, platform } = req.body || {};
+
+  if (typeof token !== 'string' || !token.trim() || token.trim().length < 16 || token.trim().length > 512 || /\s/.test(token.trim())) {
+    return res.status(400).json({ error: 'A valid device push token (16-512 non-whitespace characters) is required.' });
+  }
+  if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.trim().length < 3 || deviceId.trim().length > 128) {
+    return res.status(400).json({ error: 'A valid deviceId (3-128 characters) is required.' });
+  }
+  const cleanPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : '';
+  if (cleanPlatform !== 'android' && cleanPlatform !== 'ios') {
+    return res.status(400).json({ error: 'Platform must be "android" or "ios".' });
+  }
+
+  const cleanToken = token.trim();
+  const cleanDeviceId = deviceId.trim();
+  const nowIso = new Date().toISOString();
+  const data = db.getRaw();
+  if (!data.pushTokens || typeof data.pushTokens !== 'object') {
+    data.pushTokens = {};
+  }
+  if (!Array.isArray(data.pushTokens[user.id])) {
+    data.pushTokens[user.id] = [];
+  }
+
+  const existing = data.pushTokens[user.id].find((entry) => entry.deviceId === cleanDeviceId);
+  if (existing) {
+    existing.platform = cleanPlatform as 'android' | 'ios';
+    existing.token = cleanToken;
+    existing.updatedAt = nowIso;
+    existing.revokedAt = null;
+  } else {
+    const rec: PushTokenRecord = {
+      id: `push_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: user.id,
+      deviceId: cleanDeviceId,
+      platform: cleanPlatform as 'android' | 'ios',
+      token: cleanToken,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revokedAt: null,
+    };
+    data.pushTokens[user.id].unshift(rec);
+    if (data.pushTokens[user.id].length > 10) {
+      data.pushTokens[user.id] = data.pushTokens[user.id].slice(0, 10);
+    }
+  }
+
+  logAudit(
+    user,
+    'SHOPPER_PUSH_TOKEN_REGISTERED',
+    'user',
+    user.id,
+    `Registered ${cleanPlatform} push token for device ${cleanDeviceId.slice(0, 24)}.`
+  );
+  db.save();
+
+  res.status(201).json({
+    success: true,
+    deviceId: cleanDeviceId,
+    platform: cleanPlatform,
+    updatedAt: nowIso,
+  });
+});
+
+const handleRevokePushToken = (req: Request, res: Response) => {
+  const user = (req as any).user as User;
+  const targetDeviceId =
+    typeof req.params?.deviceId === 'string' && req.params.deviceId.trim()
+      ? req.params.deviceId.trim()
+      : typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId.trim()
+        : '';
+  const targetToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+  if (!targetDeviceId && !targetToken) {
+    return res.status(400).json({ error: 'Specify deviceId or token to revoke.' });
+  }
+
+  const data = db.getRaw();
+  const list = data.pushTokens?.[user.id];
+  if (!Array.isArray(list) || list.length === 0) {
+    return res.json({ success: true, revokedCount: 0 });
+  }
+
+  const before = list.length;
+  data.pushTokens[user.id] = list.filter((entry) => {
+    if (targetDeviceId && entry.deviceId === targetDeviceId) return false;
+    if (targetToken && entry.token === targetToken) return false;
+    return true;
+  });
+  const revokedCount = before - data.pushTokens[user.id].length;
+
+  if (revokedCount > 0) {
+    logAudit(user, 'SHOPPER_PUSH_TOKEN_REVOKED', 'user', user.id, `Revoked ${revokedCount} push device token(s).`);
+    db.save();
+  }
+
+  return res.json({ success: true, revokedCount });
+};
+
+app.delete('/api/shopper/push-tokens', pushTokenRateLimiter, requireAuth, requireRole(['shopper']), handleRevokePushToken);
+app.delete('/api/shopper/push-tokens/:deviceId', pushTokenRateLimiter, requireAuth, requireRole(['shopper']), handleRevokePushToken);
 
 // Set daily budget limit with ownership verification, closed-cart guard, & server-computed budget summary
 app.post('/api/shopper/cart/budget', (req, res) => {
@@ -9430,7 +9794,11 @@ app.put('/api/admin/account', requireAuth, requireRole(['admin']), async (req, r
 
   if (emailChanged || passwordChanged) {
     // Revoke any other active admin sessions on credential change
+    dbAdmin.sessionVersion = (dbAdmin.sessionVersion ?? 1) + 1;
     const currentSession = (req as any).session as SessionRecord | undefined;
+    if (currentSession) {
+      currentSession.sessionVersion = dbAdmin.sessionVersion;
+    }
     for (const [tok, sess] of sessions.entries()) {
       if (sess.userId === dbAdmin.id && (!currentSession || tok !== currentSession.token)) {
         sessions.delete(tok);

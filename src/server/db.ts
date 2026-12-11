@@ -27,6 +27,7 @@ import {
   ProductIssueRecord,
   WebAuthnCredentialRecord,
   VoiceUnlockProfileRecord,
+  PushTokenRecord,
 } from '../types';
 
 const DB_FILE = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.resolve(process.cwd(), 'smartcart_db.json');
@@ -76,6 +77,7 @@ export interface DatabaseSchema {
   securityEvents: SecurityTelemetryEvent[];
   productIssues: ProductIssueRecord[];
   shopperSelectedBranches: Record<string, string>; // callerId -> verified selected branchId
+  pushTokens: Record<string, PushTokenRecord[]>; // userId -> per-device push tokens
 }
 
 export function createDefaultLoyaltySettings(): LoyaltySettings {
@@ -195,6 +197,7 @@ export function createInitialDatabase(): DatabaseSchema {
     securityEvents: [],
     productIssues: [],
     shopperSelectedBranches: {},
+    pushTokens: {},
   };
 }
 
@@ -350,6 +353,10 @@ export class Database {
         }
         if (!parsed.shopperSelectedBranches || typeof parsed.shopperSelectedBranches !== 'object' || Array.isArray(parsed.shopperSelectedBranches)) {
           parsed.shopperSelectedBranches = {};
+          needsSave = true;
+        }
+        if (!parsed.pushTokens || typeof parsed.pushTokens !== 'object' || Array.isArray(parsed.pushTokens)) {
+          parsed.pushTokens = {};
           needsSave = true;
         }
         if (!parsed.biometricCredentials || typeof parsed.biometricCredentials !== 'object' || Array.isArray(parsed.biometricCredentials)) {
@@ -607,6 +614,10 @@ export function validateDatabaseBackupPayload(
     shopperSelectedBranches:
       obj.shopperSelectedBranches && typeof obj.shopperSelectedBranches === 'object' && !Array.isArray(obj.shopperSelectedBranches)
         ? (obj.shopperSelectedBranches as Record<string, string>)
+        : {},
+    pushTokens:
+      obj.pushTokens && typeof obj.pushTokens === 'object' && !Array.isArray(obj.pushTokens)
+        ? (obj.pushTokens as Record<string, PushTokenRecord[]>)
         : {},
   };
 

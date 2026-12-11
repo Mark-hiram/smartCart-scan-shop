@@ -1,0 +1,155 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:smart_cart/core/config/app_config.dart';
+import 'package:smart_cart/core/network/smart_cart_api_client.dart';
+import 'package:smart_cart/core/storage/secure_token_storage.dart';
+
+class FakeTokenStorage implements TokenStorage {
+  String? token;
+  final Map<String, String> prefs = {};
+
+  @override
+  Future<void> clearToken() async => token = null;
+
+  @override
+  Future<String> getOrCreateDeviceId() async => 'test-device-01';
+
+  @override
+  Future<String?> readPreference(String key) async => prefs[key];
+
+  @override
+  Future<String?> readToken() async => token;
+
+  @override
+  Future<void> writePreference(String key, String value) async => prefs[key] = value;
+
+  @override
+  Future<void> writeToken(String newToken) async => token = newToken;
+}
+
+class StubHttpAdapter implements HttpClientAdapter {
+  StubHttpAdapter(this.handler);
+
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
+
+void main() {
+  group('AppConfig security guards', () {
+    test('rejects cleartext HTTP for non-localhost endpoints', () {
+      expect(
+        () => AppConfig.resolveSafeBaseUrl('http://smart-scan-cart.onrender.com'),
+        throwsStateError,
+      );
+      expect(
+        AppConfig.resolveSafeBaseUrl('https://smart-scan-cart.onrender.com/'),
+        'https://smart-scan-cart.onrender.com',
+      );
+    });
+
+    test('validates semantic minimum version check', () {
+      expect(AppConfig.isVersionSupported('1.0.0', '1.0.0'), isTrue);
+      expect(AppConfig.isVersionSupported('1.2.0', '1.0.5'), isTrue);
+      expect(AppConfig.isVersionSupported('1.0.0', '1.1.0'), isFalse);
+    });
+  });
+
+  group('SmartCartApiClient', () {
+    test('signIn attaches shopper portal, saves token, and injects Authorization Bearer header', () async {
+      final storage = FakeTokenStorage();
+      String? seenAuthHeader;
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://smart-scan-cart.onrender.com/api/v1'));
+      dio.httpClientAdapter = StubHttpAdapter((options) async {
+        seenAuthHeader = options.headers['Authorization']?.toString();
+        if (options.path == '/auth/login') {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'token': 'mob_testtoken_123456',
+              'user': {
+                'id': 'usr_1',
+                'name': 'Wanjiku',
+                'email': 'wanjiku@example.com',
+                'phone': '+254712345678',
+                'role': 'shopper',
+                'status': 'active',
+                'mustChangePassword': false,
+              },
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: [Headers.jsonContentType],
+            },
+          );
+        }
+        return ResponseBody.fromString(
+          jsonEncode({
+            'id': 'cart_1',
+            'shortCode': 'SC-1001',
+            'branchId': 'br_1',
+            'status': 'active',
+            'items': [],
+            'subtotal': 150,
+            'promoDiscountTotal': 0,
+            'couponDiscountKes': 0,
+            'couponBonusPoints': 0,
+            'totalDiscount': 0,
+            'finalTotal': 150,
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          },
+        );
+      });
+
+      final client = SmartCartApiClient(tokenStorage: storage, dio: dio);
+      final auth = await client.signIn(identifier: 'wanjiku@example.com', password: 'Secret!123');
+      expect(auth.token, 'mob_testtoken_123456');
+      expect(await storage.readToken(), 'mob_testtoken_123456');
+
+      final cart = await client.getCart(branchId: 'br_1');
+      expect(seenAuthHeader, 'Bearer mob_testtoken_123456');
+      expect(cart?.finalTotal, 150);
+    });
+
+    test('401 on authenticated route clears stored token and invokes onSessionExpired', () async {
+      final storage = FakeTokenStorage()..token = 'mob_expired_token';
+      var expiredCalled = false;
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://smart-scan-cart.onrender.com/api/v1'));
+      dio.httpClientAdapter = StubHttpAdapter((options) async {
+        return ResponseBody.fromString(
+          jsonEncode({'error': 'Unauthorized'}),
+          401,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          },
+        );
+      });
+
+      final client = SmartCartApiClient(
+        tokenStorage: storage,
+        dio: dio,
+        onSessionExpired: () => expiredCalled = true,
+      );
+
+      await expectLater(client.getCart(branchId: 'br_1'), throwsA(isA<ApiException>()));
+      expect(expiredCalled, isTrue);
+      expect(await storage.readToken(), isNull);
+    });
+  });
+}

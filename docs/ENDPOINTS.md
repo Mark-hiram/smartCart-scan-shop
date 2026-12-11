@@ -15,12 +15,15 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 - `shopperSearchRateLimiter`: 25 requests / min / user or IP.
 - `feedbackRateLimiter`: 5 requests / 15 min / user or IP.
 - `missingBarcodeReportIpLimiter` / `missingBarcodeReportUserLimiter`: 20 reports / day / shopper & IP.
-- `couponApplyIpLimiter` / `couponApplyUserLimiter`: 15 coupon attempts / 15 min / shopper & IP.
-- `sharedCartJoinIpLimiter` / `sharedCartJoinUserLimiter`: 15 shared-cart join attempts / 15 min / shopper & IP.
+- `couponApplyIpLimiter` / `couponApplyUserLimiter`: 20 requests / 10 min / IP and 12 attempts / 10 min / shopper.
+- `sharedCartJoinIpLimiter` / `sharedCartJoinUserLimiter`: 20 requests / 15 min / IP and 12 attempts / 15 min / shopper.
+- `pushTokenRateLimiter`: 15 requests / hour / shopper or IP.
 - `adminBackupDownloadLimiter`: 10 requests / hour / user or IP.
 - `adminDocDownloadLimiter`: 30 requests / 15 min / user or IP.
 - `checkApplyEmailRateLimit`: 5 applications / hour / email address (paired with `sensitiveOpsRateLimiter`).
 - `consumeAiQuota`: Global daily cap (`AI_DAILY_CAP`) + per-user hourly (`AI_USER_HOURLY_CAP`) and daily (`AI_USER_DAILY_CAP`) caps.
+
+> **Mobile Versioning & CORS:** All shopper, auth, store/branch, rewards, announcements, feedback, and support routes are exposed under both `/api/...` and `/api/v1/...`. Admin, owner, cashier/staff, reports, and audit-log endpoints remain web-only and refuse mobile bearer tokens (`403`) and `/api/v1/*` (`404`). Native mobile apps do not send `Origin`; browser origins outside same-origin or `MOBILE_ALLOWED_ORIGINS` (empty by default) receive `403`.
 
 ---
 
@@ -99,8 +102,12 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 | `PUT` | `/api/shopper/cart/quantity` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Updates line-item quantity (`<= 0` removes) on caller's unlocked cart. |
 | `GET` | `/api/shopper/default-budget` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | None | **Flagged (no rate limit):** Reads authenticated shopper's saved default trip budget. |
 | `PUT` | `/api/shopper/default-budget` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | None | **Flagged (no rate limit):** Updates authenticated shopper's saved default trip budget. |
+| `GET` | `/api/v1/app-config` | Public (Mobile app startup config) | None | None | **Flagged (no auth, no rate limit):** Non-secret mobile compatibility, maintenance message, supported languages, and Privacy/Terms version. |
 | `GET` | `/api/shopper/account/export` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | None | **Flagged (no rate limit):** Kenya DPA data portability export scoped exclusively to authenticated shopper's own records. |
-| `POST` | `/api/shopper/account/delete` | `shopper` (non-shoppers blocked) | `requireAuth` (password confirm + `shopper` check) | `sensitiveOpsRateLimiter` | Authenticated self-service account deletion/anonymization with password confirmation. |
+| `POST` | `/api/shopper/account/delete` (alias `DELETE /api/shopper/account`) | `shopper` (non-shoppers blocked) | `requireAuth` (password confirm + `shopper` check) | `sensitiveOpsRateLimiter` | Authenticated self-service account deletion/anonymization with password confirmation and push-token removal. |
+| `GET` | `/api/shopper/push-tokens` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | None | Lists caller's registered push notification device IDs and platforms (never returns raw push tokens). |
+| `POST` | `/api/shopper/push-tokens` | `shopper` | `requireAuth`, `requireRole(['shopper'])` | `pushTokenRateLimiter` | Registers/updates a per-device Android or iOS push token (`15 req / hour`). |
+| `DELETE` | `/api/shopper/push-tokens` (alias `/api/shopper/push-tokens/:deviceId`) | `shopper` | `requireAuth`, `requireRole(['shopper'])` | `pushTokenRateLimiter` | Revokes a stored device push token (`15 req / hour`). |
 | `POST` | `/api/shopper/cart/budget` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Sets trip budget ceiling on caller's cart. |
 | `POST` | `/api/shopper/cart/lock` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Locks active cart for cashier inspection and issues `SC-XXXX` short code. |
 | `POST` | `/api/shopper/cart/finish` | Signed-in user or Guest (`x-guest-id`) | `getShopperOrGuestId` + `canAccessCart` | None | **Flagged (no strict auth, no rate limit):** Finalizes cart for physical cashier till verification (no in-app payment). |
@@ -232,3 +239,297 @@ Generated directly from `server.ts`. Smart Cart enforces **portal isolation**, *
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/ai/maps-grounding` | `shopper`, `staff`, `owner`, `admin` | `requireAuth` | `consumeAiQuota` (global daily + per-user hourly & daily caps) | Authenticated + strict AI usage quotas; requires server `GEMINI_API_KEY`. |
 | `POST` | `/api/ai/chat` | `shopper`, `staff`, `owner`, `admin` | `requireAuth` | `consumeAiQuota` (global daily + per-user hourly & daily caps) + `32kb` body cap | Authenticated + strict AI usage quotas; requires server `GEMINI_API_KEY`. |
+
+---
+
+## 9. Mobile Shopper API (`/api/v1`) Developer Reference
+
+All shopper mobile endpoints are served under `/api/v1/*` (versioned prefix alias to the shopper API) using HTTPS JSON and `Authorization: Bearer <token>`.
+
+- **Base URL (Production):** `https://smart-scan-cart.onrender.com`
+- **No In-App Payment:** Smart Cart NEVER processes card, M-Pesa, or cash payments inside the API or mobile app. All cart totals and coupons calculate display savings/loyalty points only; cashiers collect payment physically at the till.
+- **Mobile Bearer Tokens & `sessionVersion`:** Signing in or registering via `/api/v1/auth/*` (or supplying `clientType: "mobile"` / `X-Client-Type: mobile`) issues a shopper-scoped `mob_...` bearer token bound to `portal: "shopper"` and the user's `sessionVersion`. Changing passwords, resetting passwords, suspending an account, deleting an account, or calling logout increments `sessionVersion` or revokes the session immediately (`401`). Admin, owner, and staff portals refuse mobile tokens (`403`).
+- **Offline Queue Support:** Queued mobile barcode scans must never compute or override prices locally; send them via `POST /api/v1/shopper/cart/sync` and treat any local pre-sync sum strictly as an estimate until the server recalculates authoritative KES totals.
+
+### 9.1 Startup & Auth Endpoints
+
+#### `GET /api/v1/app-config`
+- **Auth:** Public (`None`) | **Rate Limit:** None
+- **Response (`200`):**
+```json
+{
+  "minSupportedAppVersion": "1.0.0",
+  "currentAppVersion": "1.0.0",
+  "maintenanceMessage": "",
+  "supportedLanguages": ["en", "sw"],
+  "privacyVersion": "1.0.0",
+  "termsVersion": "1.0.0",
+  "noPaymentInApp": true
+}
+```
+- **Errors:** `500` unexpected server error.
+
+#### `POST /api/v1/auth/register`
+- **Auth:** Public (creates `shopper` only; `admin`/`owner`/`staff` rejected `403`) | **Rate Limit:** `sensitiveOpsRateLimiter` (`10 / hour / IP`)
+- **Request:**
+```json
+{
+  "name": "Wanjiku Kamau",
+  "email": "wanjiku@example.com",
+  "phone": "+254712345678",
+  "password": "StrongPassword123!",
+  "acceptedTerms": true,
+  "acceptedPrivacy": true
+}
+```
+- **Response (`200`):**
+```json
+{
+  "token": "mob_a1b2c3...",
+  "user": {
+    "id": "usr_shopper_1730000000000",
+    "name": "Wanjiku Kamau",
+    "email": "wanjiku@example.com",
+    "phone": "+254712345678",
+    "role": "shopper",
+    "status": "active",
+    "acceptedTermsVersion": "1.0.0",
+    "acceptedPrivacyVersion": "1.0.0",
+    "sessionVersion": 1
+  }
+}
+```
+- **Errors:** `400` missing fields / password `< 8` chars / Privacy & Terms unchecked / duplicate email or phone; `403` attempting non-shopper role; `429` rate limit exceeded.
+
+#### `POST /api/v1/auth/login`
+- **Auth:** Public (`portal` restricted to `"shopper"` on `/api/v1` and mobile tokens) | **Rate Limit:** `loginRateLimiter` (`30 / 10 min / IP`) + 5-attempt / 15-min account lockout
+- **Request:**
+```json
+{
+  "identifier": "wanjiku@example.com",
+  "password": "StrongPassword123!",
+  "portal": "shopper",
+  "clientType": "mobile"
+}
+```
+- **Response (`200`):**
+```json
+{
+  "token": "mob_f8e7d6...",
+  "user": {
+    "id": "usr_shopper_1730000000000",
+    "name": "Wanjiku Kamau",
+    "email": "wanjiku@example.com",
+    "phone": "+254712345678",
+    "role": "shopper",
+    "status": "active",
+    "mustChangePassword": false
+  },
+  "supermarket": null,
+  "branch": null
+}
+```
+- **Errors:** `400` missing credentials; `401` `"Incorrect details or wrong sign-in page."` or expired/used temp password; `403` suspended account or attempting non-shopper portal with mobile token; `429` lockout or IP limit.
+
+#### `GET /api/v1/auth/me`
+- **Auth:** `Authorization: Bearer <token>` | **Rate Limit:** None
+- **Response (`200`):** `{ "user": { ... }, "supermarket": null, "branch": null }`
+- **Errors:** `401` missing/expired/revoked bearer token.
+
+#### `POST /api/v1/auth/logout`
+- **Auth:** `Authorization: Bearer <token>` (optional `deviceId` to also revoke device push token) | **Rate Limit:** None
+- **Request:** `{ "deviceId": "android-pixel7-abc123" }`
+- **Response (`200`):** `{ "success": true, "message": "Logged out successfully." }`
+
+#### `POST /api/v1/auth/password-reset-request`
+- **Auth:** Public (free admin-assisted reset request; anti-enumeration) | **Rate Limit:** `passwordResetRequestIpRateLimiter` (`3 / hour / IP` and `3 / hour / identifier`)
+- **Request:**
+```json
+{
+  "identifier": "+254712345678",
+  "fullName": "Wanjiku Kamau",
+  "note": "Lost phone access",
+  "portal": "shopper"
+}
+```
+- **Response (`200`):** `{ "success": true, "message": "If we find your account, support will contact you shortly." }`
+- **Errors:** `400` invalid identifier/name/note; `429` rate limit exceeded.
+
+#### `POST /api/v1/auth/forgot-password` & `POST /api/v1/auth/reset-password`
+- **Auth:** Public | **Rate Limit:** `forgotPasswordIpRateLimiter` (`5 / hour / IP`) / `sensitiveOpsRateLimiter` (`10 / hour / IP`)
+- **Request (`/forgot-password`):** `{ "identifier": "wanjiku@example.com", "language": "en" }` -> **Response (`200`):** `{ "success": true, "message": "If an account exists, a recovery message has been sent." }`
+- **Request (`/reset-password`):** `{ "identifier": "wanjiku@example.com", "code": "123456", "newPassword": "NewPassword123!" }` -> **Response (`200`):** `{ "success": true, "message": "Password reset successfully. You can now log in." }`
+- **Errors:** `400` invalid/expired OTP (locked after 5 wrong attempts) or weak password; `429` rate limit exceeded.
+
+#### `POST /api/v1/auth/change-required-password`
+- **Auth:** `Authorization: Bearer <token>` | **Rate Limit:** None
+- **Request:** `{ "currentPassword": "Sc!TempPass123", "newPassword": "NewPassword123!" }`
+- **Response (`200`):** `{ "success": true, "message": "Your password has been updated.", "user": { ... } }`
+- **Errors:** `400` invalid/same password; `401` wrong temporary password or expired session.
+
+### 9.2 Stores, Branches, Search & Price Check
+
+#### `GET /api/v1/supermarkets`
+- **Auth:** Public / Bearer optional | **Rate Limit:** None
+- **Response (`200`):** `[{ "id": "sm_...", "name": "Savanna Mart", "code": "SAV", "city": "Nairobi", "currency": "KES", "status": "active" }]`
+
+#### `GET /api/v1/branches?supermarketId=&lat=&lng=`
+- **Auth:** Public / Bearer optional | **Rate Limit:** None
+- **Notes:** Pass device `lat` and `lng` (only after user taps "Find nearest branch") to receive sorted `distanceKm` distances.
+- **Response (`200`):** `[{ "id": "br_...", "supermarketId": "sm_...", "name": "Westlands", "city": "Nairobi", "address": "Woodvale Grove", "latitude": -1.2647, "longitude": 36.8049, "distanceKm": 0.6, "isActive": true }]`
+
+#### `POST /api/v1/shopper/select-branch`
+- **Auth:** `Authorization: Bearer <token>` (or `x-guest-id`) | **Rate Limit:** None
+- **Request:** `{ "branchId": "br_westlands" }`
+- **Response (`200`):** `{ "success": true, "branchId": "br_westlands", "supermarketId": "sm_..." }`
+- **Errors:** `400` missing `branchId`; `401` expired/invalid bearer header; `404` branch inactive/not found.
+
+#### `GET /api/v1/shopper/branch-products/:branchId`
+- **Auth:** Public / Bearer optional (`401` if invalid/expired bearer sent) | **Rate Limit:** None
+- **Response (`200`):** `{ "supermarket": { ... }, "branch": { ... }, "products": [{ "id": "...", "barcode": "6161100001014", "name": "Fresh Milk 1L", "effectivePrice": 150, "aisle": "1", "shelf": "A", "activePromotion": null, "isFavourite": false }] }`
+
+#### `POST /api/v1/shopper/scan-lookup`
+- **Auth:** Public / Bearer optional (`401` if invalid/expired bearer sent) | **Rate Limit:** None
+- **Request:** `{ "branchId": "br_westlands", "barcode": "6161100001014" }`
+- **Response (`200`):** `{ "product": { ... }, "effectivePrice": 150, "activePromotion": null }`
+- **Errors:** `400` invalid barcode check digit/format; `401` invalid bearer token; `404` product not in branch catalogue (`{ "error": "...", "barcode": "..." }`).
+
+#### `GET /api/v1/shopper/search?branchId=&q=`
+- **Auth:** `Authorization: Bearer <token>` (`shopper`) | **Rate Limit:** `shopperSearchRateLimiter` (`25 / min / user or IP`)
+- **Response (`200`):** `{ "products": [{ "id": "...", "barcode": "...", "name": "Fresh Milk 1L", "effectivePrice": 150, "finalPrice": 150, "aisleShelf": "1, A", "activePromotion": null }] }`
+- **Errors:** `400` missing `branchId` or query `> 80` chars; `401`/`403`; `404` branch unavailable; `429` rate limit.
+
+#### `GET` / `POST /api/v1/shopper/price-check`
+- **Auth:** `Authorization: Bearer <token>` (`shopper`) | **Rate Limit:** `priceCheckRateLimiter` (`25 / min / IP`)
+- **Request (`POST`):** `{ "branchId": "br_westlands", "barcode": "6161100001014" }` (or query params on `GET`)
+- **Response (`200`):** `{ "product": { ... }, "branchPrice": 150, "effectivePrice": 150, "finalPrice": 120, "activePromotion": { ... }, "compareBranches": [{ "branchId": "br_kilimani", "branchName": "Kilimani", "city": "Nairobi", "branchPrice": 155, "finalPrice": 155, "isCurrentBranch": false }] }`
+- **Errors:** `400` invalid barcode; `401`/`403`; `404` missing product; `429` rate limit.
+
+#### `POST /api/v1/shopper/missing-barcode-report`
+- **Auth:** `Authorization: Bearer <token>` (`shopper`) or `x-guest-id` | **Rate Limit:** `missingBarcodeReportIpLimiter` (`30 / day / IP`) & `missingBarcodeReportUserLimiter` (`20 / day / shopper`)
+- **Request:** `{ "barcode": "6169999999992", "note": "500ml yoghurt" }`
+- **Response (`200`/`201`):** `{ "success": true, "reportId": "iss_...", "occurrenceCount": 1 }`
+- **Errors:** `400` invalid barcode / note `> 200` chars; `401` expired bearer; `403` mismatched server-selected branch; `429` daily limit reached.
+
+### 9.3 Cart, Coupons, Sync, Shared Family Cart & Finish
+
+#### `GET /api/v1/shopper/cart?branchId=&cartId=`
+- **Auth:** `Authorization: Bearer <token>` (`shopper`) or `x-guest-id` | **Rate Limit:** None
+- **Response (`200`):**
+```json
+{
+  "id": "cart_1730000001",
+  "shortCode": "SC-4821",
+  "branchId": "br_westlands",
+  "status": "active",
+  "items": [
+    {
+      "id": "ci_1",
+      "productId": "prod_1",
+      "barcode": "6161100001014",
+      "name": "Fresh Milk 1L",
+      "quantity": 2,
+      "lockedPrice": 150,
+      "discount": 0,
+      "effectiveTotal": 300,
+      "addedByName": "Wanjiku"
+    }
+  ],
+  "subtotal": 300,
+  "promoDiscountTotal": 0,
+  "couponDiscountKes": 30,
+  "couponBonusPoints": 0,
+  "appliedCouponCode": "SAVE10",
+  "totalDiscount": 30,
+  "finalTotal": 270,
+  "budgetLimit": 1000,
+  "budgetSummary": { "limit": 1000, "spent": 270, "remaining": 730, "percentUsed": 27, "status": "ok" }
+}
+```
+- **Errors:** `401` invalid/expired bearer; `403` attempting to read another shopper's cart.
+
+#### `POST /api/v1/shopper/cart/new`
+- **Auth:** `Authorization: Bearer <token>` or `x-guest-id` | **Request:** `{ "branchId": "br_westlands" }` | **Response (`200`):** New `Cart` object.
+
+#### `POST /api/v1/shopper/cart/add`
+- **Auth:** `Authorization: Bearer <token>` or `x-guest-id` | **Rate Limit:** None
+- **Request:** `{ "branchId": "br_westlands", "barcode": "6161100001014", "quantity": 1, "cartId": "cart_..." }`
+- **Response (`200`):** Updated `Cart` object with server-locked prices and recalculated totals.
+- **Errors:** `400` invalid barcode / cart closed; `401` expired bearer; `403` unauthorized cart; `404` product/branch not found.
+
+#### `PUT /api/v1/shopper/cart/quantity`
+- **Auth:** `Authorization: Bearer <token>` or `x-guest-id` | **Request:** `{ "cartId": "cart_...", "itemId": "ci_1", "quantity": 3 }` (<= 0 deletes item) | **Response (`200`):** Updated `Cart`.
+- **Errors:** `400` cart closed; `403` trying to edit another member's item in a shared cart.
+
+#### `DELETE /api/v1/shopper/cart/:id`
+- **Auth:** `Authorization: Bearer <token>` or `x-guest-id` | **Response (`200`):** Cleared `Cart` (cart owner only).
+
+#### `POST /api/v1/shopper/cart/budget` / `GET` & `PUT /api/v1/shopper/default-budget`
+- **Auth:** `budget` supports bearer or guest (`cartOwner` only); `default-budget` requires `shopper` bearer (`requireAuth`, `requireRole(['shopper'])`).
+- **Request (`POST /cart/budget`):** `{ "cartId": "cart_...", "budgetLimit": 2500 }` | **Response (`200`):** Updated `Cart` with `budgetSummary`.
+- **Request (`PUT /default-budget`):** `{ "defaultBudgetKes": 2500 }` | **Response (`200`):** `{ "defaultBudgetKes": 2500 }`.
+
+#### `GET /api/v1/shopper/coupons?branchId=`
+- **Auth:** Public / Bearer optional (`401` if invalid bearer sent) | **Response (`200`):** Active public branch coupons (`hiddenCodeOnly` excluded).
+
+#### `POST /api/v1/shopper/cart/coupon` & `DELETE /api/v1/shopper/cart/coupon`
+- **Auth:** Bearer or `x-guest-id` | **Rate Limit:** `couponApplyIpLimiter` (`20 / 10 min / IP`) + `couponApplyUserLimiter` (`12 / 10 min / shopper`)
+- **Request (`POST`):** `{ "cartId": "cart_...", "code": "SAVE10" }` | **Request (`DELETE`):** `?cartId=cart_...` or JSON body `{ "cartId": "cart_..." }`
+- **Response (`200`):** Updated `Cart` with `couponDiscountKes`, `couponBonusPoints`, `finalTotal`.
+- **Errors:** `400` `{ "error": "This code can't be used" }` (identical generic error for invalid/expired/paused/min-spend/wrong-branch/limit-reached); `429` coupon rate limit exceeded.
+
+#### `POST /api/v1/shopper/cart/sync`
+- **Auth:** Bearer or `x-guest-id` | **Rate Limit:** None
+- **Request:** `{ "branchId": "br_westlands", "cartId": "cart_...", "items": [{ "barcode": "6161100001014", "quantity": 2 }] }`
+- **Response (`200`):** Authoritative server-priced `Cart` (`total` recomputed strictly from server catalogue prices & promotions).
+
+#### `POST /api/v1/shopper/cart/finish` (and `POST /api/v1/shopper/cart/lock`)
+- **Auth:** Bearer or `x-guest-id` (cart owner only) | **Rate Limit:** None
+- **Request:** `{ "cartId": "cart_..." }`
+- **Response (`200`):** `{ "success": true, "alreadyClosed": false, "cart": { "shortCode": "SC-4821", "status": "locked", ... }, "summary": { "itemCount": 2, "finalTotal": 270, "estimatedPoints": 15, "noPaymentInApp": true } }`
+- **Errors:** `400` empty or cancelled cart; `403` non-owner in shared cart.
+
+#### Shared Family Cart (`POST`/`DELETE /api/v1/shopper/cart/:cartId/share`, `POST /api/v1/shopper/cart/join`, `POST /api/v1/shopper/cart/:cartId/leave`)
+- **Auth:** `shopper` bearer required (`401` for guests) | **Rate Limit on `/join`:** `sharedCartJoinIpLimiter` (`20 / 15 min / IP`) + `sharedCartJoinUserLimiter` (`12 / 15 min / shopper`)
+- **Create invite (`POST /:cartId/share`):** `{ "inviteCode": "FAM-7K9P2Q", "expiresAt": "...", "maxMembers": 5 }`
+- **Join (`POST /cart/join`):** `{ "inviteCode": "FAM-7K9P2Q" }` -> `{ "cart": { ... } }` (strips owner PII; max 5 members)
+- **Leave (`POST /:cartId/leave`) / Revoke (`DELETE /:cartId/share`):** `{ "success": true }`.
+
+### 9.4 Shopping Lists, Favourites, Receipts, Loyalty & Push Notifications
+
+#### Shopping Lists (`/api/v1/shopper/shopping-lists*`)
+- `GET /api/v1/shopper/shopping-lists` — list caller's lists.
+- `POST /api/v1/shopper/shopping-lists` — create list `{ "title": "Weekly", "branchId": "...", "items": [...] }`.
+- `POST /api/v1/shopper/shopping-lists/join` — join via `{ "shareCode": "LIST-1234" }`.
+- `PUT /api/v1/shopper/shopping-lists/:id` — update `{ "title", "items", "canEdit" }`.
+- `DELETE /api/v1/shopper/shopping-lists/:id` — delete owned list.
+- `POST /api/v1/shopper/shopping-lists/convert-to-cart` — `{ "listId": "...", "branchId": "..." }` -> `{ "success": true, "matchedCount": 3, "cart": { ... } }`.
+
+#### Favourites & Receipts & Buy Again
+- `GET /api/v1/shopper/favourites?branchId=` (`shopper` bearer) -> `{ "barcodes": [...], "products": [...] }`
+- `POST /api/v1/shopper/favourites/toggle` (`shopper` bearer) -> `{ "barcode": "6161100001014" }` -> `{ "success": true, "isFavourite": true, "barcodes": [...] }`
+- `GET /api/v1/shopper/receipts` (`shopper` bearer) -> `{ "receipts": [...] }` (`noPaymentInApp: true`)
+- `POST /api/v1/shopper/receipts/:cartId/buy-again` (`shopper` bearer) -> `{ "branchId": "br_westlands" }` -> `{ "success": true, "shoppingList": { ... }, "availableItems": [...], "unavailableItems": [...] }`
+
+#### Loyalty Points & Rewards
+- `GET /api/v1/shopper/loyalty-points` (`shopper` bearer) -> `{ "totalPoints": 240, "tier": "bronze", "history": [...], "ledger": [...] }`
+- `GET /api/v1/rewards` -> Public list of active rewards (`RewardItem[]`).
+- `GET /api/v1/shopper/rewards/redemptions` (`shopper` bearer) -> Caller's redemption orders.
+- `POST /api/v1/shopper/rewards/redeem` (`shopper` bearer, `redemptionRateLimiter` `12 / 15 min / IP`) -> `{ "rewardId": "rew_smartcart_cap", "size": "M", "color": "Emerald Green", "fulfillmentMethod": "collection", "branchId": "br_westlands", "contactPhone": "+254712345678" }` -> `{ "success": true, "order": { ... }, "summary": { ... } }`.
+
+#### Push Tokens (Per Device, Revocable, Shopper Only)
+- `GET /api/v1/shopper/push-tokens` (`shopper` bearer) -> `{ "devices": [{ "id": "push_...", "deviceId": "pixel7-abc", "platform": "android", "updatedAt": "..." }] }`
+- `POST /api/v1/shopper/push-tokens` (`shopper` bearer, `pushTokenRateLimiter` `15 / hour / user or IP`)
+  - **Request:** `{ "token": "fcm_device_token_string_16_plus_chars", "deviceId": "pixel7-abc", "platform": "android" }`
+  - **Response (`201`):** `{ "success": true, "deviceId": "pixel7-abc", "platform": "android", "updatedAt": "..." }`
+  - **Errors:** `400` invalid token/deviceId/platform; `401` unauthenticated; `403` non-shopper; `429` rate limit.
+- `DELETE /api/v1/shopper/push-tokens` or `DELETE /api/v1/shopper/push-tokens/:deviceId` (`shopper` bearer, `pushTokenRateLimiter`)
+  - **Response (`200`):** `{ "success": true, "revokedCount": 1 }`.
+
+#### Privacy Data Export & Account Deletion (Kenya DPA)
+- `GET /api/v1/shopper/account/export` (`shopper` bearer) -> Downloads complete shopper JSON portability bundle.
+- `POST /api/v1/shopper/account/delete` (or `DELETE /api/v1/shopper/account`) (`shopper` bearer, `sensitiveOpsRateLimiter` `10 / hour / IP`)
+  - **Request:** `{ "password": "StrongPassword123!" }`
+  - **Response (`200`):** `{ "success": true, "message": "Your account has been permanently deleted and your personal data has been removed." }`
+  - **Errors:** `400` missing password; `401` wrong password; `403` non-shopper/admin; `429` rate limit.
+

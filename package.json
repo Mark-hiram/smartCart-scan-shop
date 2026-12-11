@@ -26,7 +26,8 @@
     "test:unlock": "tsx scripts/unlock-test.ts",
     "test:app-verification": "tsx scripts/application-verification-test.ts",
     "test:launch": "tsx scripts/launch-readiness-test.ts",
-    "test:features": "tsx scripts/features-test.ts"
+    "test:features": "tsx scripts/features-test.ts",
+    "test:mobile-api": "tsx scripts/mobile-api-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

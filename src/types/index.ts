@@ -86,6 +86,7 @@ export interface User {
   acceptedPrivacyVersion?: string | null;
   hasFingerprintUnlock?: boolean;
   hasVoiceUnlock?: boolean;
+  sessionVersion?: number;
   createdAt: string;
 }
 
@@ -1244,4 +1245,26 @@ export interface FeedbackSubmitPayload {
   category: FeedbackCategory;
   note: string;
 }
+
+export interface PushTokenRecord {
+  id: string;
+  userId: string;
+  deviceId: string;
+  platform: 'android' | 'ios';
+  token: string;
+  createdAt: string;
+  updatedAt: string;
+  revokedAt?: string | null;
+}
+
+export interface MobileAppConfig {
+  minSupportedAppVersion: string;
+  currentAppVersion: string;
+  maintenanceMessage: string;
+  supportedLanguages: ('en' | 'sw')[];
+  privacyVersion: string;
+  termsVersion: string;
+  noPaymentInApp: boolean;
+}
+
 

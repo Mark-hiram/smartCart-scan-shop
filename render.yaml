@@ -51,3 +51,6 @@ services:
         sync: false
       - key: VITE_SUPPORT_PHONE
         sync: false
+      - key: MOBILE_ALLOWED_ORIGINS
+        value: ""
+
