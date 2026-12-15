@@ -66,6 +66,7 @@ import {
   SupportTicket,
   PasswordResetRequestDetails,
   ShoppingList,
+  ShoppingListItem,
   LoyaltyTransaction,
   LoyaltyPointsSummary,
   LoyaltySettings,
@@ -1252,6 +1253,7 @@ function hasActiveSharedInvite(cart: Cart): boolean {
 }
 
 function serializeCartForCaller(cart: Cart, user: User | null, callerId: string): Cart {
+  const { appliedSyncBatchIds: _appliedSyncBatchIds, ...publicCart } = cart;
   const isOwner = cart.shopperId === callerId;
   const isMember = Boolean(user && isJoinedSharedMember(cart, user));
   const isSharedCart = Boolean(
@@ -1268,7 +1270,7 @@ function serializeCartForCaller(cart: Cart, user: User | null, callerId: string)
 
   if (isMember && !isOwner) {
     return {
-      ...cart,
+      ...publicCart,
       shopperName: getFirstNameOrNickname(cart.shopperName),
       shopperPhone: '',
       sharedInviteCode: null,
@@ -1279,7 +1281,7 @@ function serializeCartForCaller(cart: Cart, user: User | null, callerId: string)
   }
 
   return {
-    ...cart,
+    ...publicCart,
     sharedMembers: safeMembers,
     isSharedCart,
     isCartOwner: isOwner,
@@ -5537,6 +5539,19 @@ app.post('/api/shopper/cart/sync', (req, res) => {
     return sanitized;
   };
 
+  const rawBatchId = payload.batchId ?? req.body?.batchId;
+  let batchId = '';
+  if (rawBatchId !== undefined && rawBatchId !== null && rawBatchId !== '') {
+    if (typeof rawBatchId !== 'string') {
+      return res.status(400).json({ error: 'Invalid batchId: must be a string.' });
+    }
+    const trimmedBatchId = rawBatchId.trim();
+    if (!trimmedBatchId || trimmedBatchId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(trimmedBatchId)) {
+      return res.status(400).json({ error: 'Invalid batchId format or length.' });
+    }
+    batchId = trimmedBatchId;
+  }
+
   const parsedBudget =
     payload.budgetLimit !== undefined && payload.budgetLimit !== null && payload.budgetLimit !== ''
       ? Number(payload.budgetLimit)
@@ -5545,6 +5560,18 @@ app.post('/api/shopper/cart/sync', (req, res) => {
     parsedBudget !== null && Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : null;
 
   const isAppendMode = payload.syncMode === 'append';
+
+  if (
+    serverCart &&
+    isAppendMode &&
+    batchId &&
+    Array.isArray(serverCart.appliedSyncBatchIds) &&
+    serverCart.appliedSyncBatchIds.includes(batchId)
+  ) {
+    const serialized = serializeCartForCaller(serverCart, user, callerId);
+    return res.status(200).json(req.body?.offlineCart ? { success: true, cart: serialized } : serialized);
+  }
+
   const mergeItemsIntoList = (
     targetItems: CartItem[],
     incomingItems: CartItem[],
@@ -5587,6 +5614,7 @@ app.post('/api/shopper/cart/sync', (req, res) => {
       budgetLimit: safeBudgetLimit,
       isOfflineCreated: true,
       syncedAt: new Date().toISOString(),
+      ...(isAppendMode && batchId ? { appliedSyncBatchIds: [batchId] } : {}),
       createdAt: payload.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -5610,6 +5638,12 @@ app.post('/api/shopper/cart/sync', (req, res) => {
         serverCart.items = [...othersItems, ...mySynced];
       }
     }
+    if (isAppendMode && batchId) {
+      const existingBatchIds = Array.isArray(serverCart.appliedSyncBatchIds)
+        ? serverCart.appliedSyncBatchIds
+        : [];
+      serverCart.appliedSyncBatchIds = [...existingBatchIds, batchId].slice(-200);
+    }
     serverCart.syncedAt = new Date().toISOString();
   } else {
     if (Array.isArray(payload.items)) {
@@ -5620,6 +5654,12 @@ app.post('/api/shopper/cart/sync', (req, res) => {
       } else {
         serverCart.items = normalized;
       }
+    }
+    if (isAppendMode && batchId) {
+      const existingBatchIds = Array.isArray(serverCart.appliedSyncBatchIds)
+        ? serverCart.appliedSyncBatchIds
+        : [];
+      serverCart.appliedSyncBatchIds = [...existingBatchIds, batchId].slice(-200);
     }
     if (payload.budgetLimit !== undefined) serverCart.budgetLimit = safeBudgetLimit;
     serverCart.status = safeClientStatus;
@@ -6312,22 +6352,71 @@ app.put('/api/shopper/shopping-lists/:id', (req, res) => {
     return res.status(403).json({ error: 'You do not have permission to edit this list.' });
   }
 
+  if (items !== undefined && !Array.isArray(items)) {
+    return res.status(400).json({ error: 'Invalid shopping list items payload.' });
+  }
+
   if (title !== undefined && isOwner && typeof title === 'string' && title.trim()) {
-    list.title = title.trim();
+    list.title = title.trim().slice(0, 120);
   }
   if (items !== undefined && Array.isArray(items)) {
     list.items = items
-      .filter((it: any) => it && typeof it === 'object')
-      .map((it: any) => ({
-        ...it,
-        id: typeof it.id === 'string' && it.id ? it.id : `li_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-        productName: String(it.productName || it.name || 'Item').trim() || 'Item',
-        quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
-        completed: Boolean(it.completed ?? it.checked),
-      }));
+      .slice(0, 200)
+      .filter((it: any) => it && typeof it === 'object' && !Array.isArray(it))
+      .map((it: any) => {
+        const safeId =
+          typeof it.id === 'string' && it.id.trim().length > 0
+            ? it.id.trim().slice(0, 64)
+            : `li_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const rawName =
+          typeof it.productName === 'string'
+            ? it.productName
+            : typeof it.name === 'string'
+            ? it.name
+            : '';
+        const safeProductName = rawName.trim().slice(0, 120) || 'Item';
+        const safeBarcode =
+          typeof it.barcode === 'string' && it.barcode.trim().length > 0
+            ? it.barcode.trim().slice(0, 64)
+            : undefined;
+        const rawQty =
+          typeof it.quantity === 'number' && Number.isFinite(it.quantity)
+            ? it.quantity
+            : typeof it.quantity === 'string' &&
+              it.quantity.trim().length > 0 &&
+              Number.isFinite(Number(it.quantity))
+            ? Number(it.quantity)
+            : 1;
+        const safeQuantity = Math.min(999, Math.max(1, Math.round(rawQty)));
+        const safeCompleted =
+          typeof it.completed === 'boolean'
+            ? it.completed
+            : typeof it.checked === 'boolean'
+            ? it.checked
+            : false;
+        const safeAisle =
+          typeof it.aisle === 'string' && it.aisle.trim().length > 0
+            ? it.aisle.trim().slice(0, 48)
+            : undefined;
+        const safeNote =
+          typeof it.note === 'string' && it.note.trim().length > 0
+            ? it.note.trim().slice(0, 200)
+            : undefined;
+
+        const sanitized: ShoppingListItem = {
+          id: safeId,
+          productName: safeProductName,
+          ...(safeBarcode !== undefined ? { barcode: safeBarcode } : {}),
+          quantity: safeQuantity,
+          completed: safeCompleted,
+          ...(safeAisle !== undefined ? { aisle: safeAisle } : {}),
+          ...(safeNote !== undefined ? { note: safeNote } : {}),
+        };
+        return sanitized;
+      });
   }
-  if (canEdit !== undefined && isOwner) {
-    list.canEdit = Boolean(canEdit);
+  if (canEdit !== undefined && isOwner && typeof canEdit === 'boolean') {
+    list.canEdit = canEdit;
   }
   list.updatedAt = new Date().toISOString();
   db.save();

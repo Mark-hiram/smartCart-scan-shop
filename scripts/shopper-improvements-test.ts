@@ -702,29 +702,44 @@ async function runTests() {
           Authorization: `Bearer ${shopper1Token}`,
         });
 
-        // Attempt 1: Gateway returns 503 Service Unavailable -> both scans stay queued, retryCount increments
+        const seenSyncPayloads: Array<{ url: string; body: any }> = [];
+
+        // Attempt 1: Gateway returns 503 Service Unavailable -> both scans stay queued, retryCount increments, batchId persisted
         const pass503 = await syncOfflineQueue({
           branchId: branchA1Id,
           callerId: shopperCallerId,
           getHeaders: getShopperHeaders,
-          fetchImpl: (async () =>
-            new Response(JSON.stringify({ error: 'Upstream unavailable' }), {
+          fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+            seenSyncPayloads.push({ url, body: parsedBody });
+            return new Response(JSON.stringify({ error: 'Upstream unavailable' }), {
               status: 503,
               headers: { 'Content-Type': 'application/json' },
-            })) as typeof fetch,
+            });
+          }) as typeof fetch,
         });
         assert.equal(pass503.syncedCount, 0);
         assert.equal(pass503.failedCount, 1);
         assert.equal(pass503.remaining.length, 2);
         assert.equal(pass503.remaining[0].retryCount, 1);
         assert.equal(pass503.remaining[0].lastError, 'HTTP 503');
+        const firstBatchId = seenSyncPayloads[0]?.body?.batchId;
+        assert.ok(typeof firstBatchId === 'string' && firstBatchId.length > 0);
+        assert.equal(seenSyncPayloads[0]?.url, '/api/shopper/cart/sync');
+        assert.equal(seenSyncPayloads[0]?.body?.syncMode, 'append');
+        assert.equal(pass503.remaining[0].batchId, firstBatchId);
+        assert.equal(pass503.remaining[1].batchId, firstBatchId);
 
-        // Attempt 2: Transient TypeError drop -> both scans stay queued, retryCount increments to 2
+        // Attempt 2: Transient TypeError drop -> both scans stay queued, retryCount increments to 2, same batchId reused
         const passDrop = await syncOfflineQueue({
           branchId: branchA1Id,
           callerId: shopperCallerId,
           getHeaders: getShopperHeaders,
-          fetchImpl: (async () => {
+          fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+            seenSyncPayloads.push({ url, body: parsedBody });
             throw new TypeError('Failed to fetch');
           }) as typeof fetch,
         });
@@ -733,14 +748,17 @@ async function runTests() {
         assert.equal(passDrop.connectivityLost, true);
         assert.equal(passDrop.remaining.length, 2);
         assert.equal(passDrop.remaining[0].retryCount, 2);
+        assert.equal(seenSyncPayloads[1]?.body?.batchId, firstBatchId);
 
-        // Attempt 3: Connection restored -> replays FIFO to real backend
+        // Attempt 3: Connection restored -> replays same batchId cleanly to real backend
         const passOnline = await syncOfflineQueue({
           branchId: branchA1Id,
           callerId: shopperCallerId,
           getHeaders: getShopperHeaders,
           fetchImpl: ((input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === 'string' ? input : input.toString();
+            const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+            seenSyncPayloads.push({ url, body: parsedBody });
             const fullUrl = url.startsWith('http') ? url : `${BASE_URL}${url}`;
             return fetch(fullUrl, init);
           }) as typeof fetch,
@@ -748,6 +766,7 @@ async function runTests() {
         assert.equal(passOnline.syncedCount, 2);
         assert.equal(passOnline.failedCount, 0);
         assert.equal(passOnline.remaining.length, 0);
+        assert.equal(seenSyncPayloads[2]?.body?.batchId, firstBatchId);
         assert.equal(await getPendingQueueCount(branchA1Id, shopperCallerId), 0);
         assert.equal((await getOfflineQueue(branchA1Id, shopperCallerId)).length, 0);
 
@@ -758,6 +777,24 @@ async function runTests() {
         assert.equal(cartRes.status, 200);
         assert.equal(cartRes.data.items.length, 2);
         assert.equal(cartRes.data.finalTotal, 690);
+
+        // Replaying the exact same batchId directly against server must NOT change cart quantities
+        const replaySameBatch = await api('/api/shopper/cart/sync', {
+          method: 'POST',
+          token: shopper1Token,
+          body: JSON.stringify({
+            branchId: branchA1Id,
+            cartId: cartRes.data.id,
+            syncMode: 'append',
+            batchId: firstBatchId,
+            items: [
+              { barcode: milkBarcode, quantity: 2 },
+              { barcode: honeyBarcode, quantity: 1 },
+            ],
+          }),
+        });
+        assert.equal(replaySameBatch.status, 200);
+        assert.equal(replaySameBatch.data.finalTotal, 690);
       } finally {
         restoreIdb();
       }

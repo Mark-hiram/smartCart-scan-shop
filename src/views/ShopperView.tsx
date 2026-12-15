@@ -37,6 +37,7 @@ import {
   fetchWithTimeout,
   syncOfflineQueue,
   registerOfflineAutoSync,
+  generateSyncBatchId,
 } from '../utils/offlineQueue';
 import {
   computeBudgetSummary,
@@ -224,6 +225,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   const [syncProgress, setSyncProgress] = useState<{ completed: number; total: number } | null>(null);
   const cartRef = useRef<Cart | null>(null);
   const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const legacySyncBatchRef = useRef<{ key: string; batchId: string } | null>(null);
 
   // Missing-barcode report state
   const [missingReportBarcode, setMissingReportBarcode] = useState<string | null>(null);
@@ -687,6 +689,11 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         setIsSyncingCart(true);
         setSyncStatus('syncing');
         setSyncProgress({ completed: 0, total: 1 });
+        const snapshotKey = `${activeBranchId}::${snapshot.id}::${snapshot.updatedAt || ''}`;
+        if (!legacySyncBatchRef.current || legacySyncBatchRef.current.key !== snapshotKey) {
+          legacySyncBatchRef.current = { key: snapshotKey, batchId: generateSyncBatchId() };
+        }
+        const legacyBatchId = legacySyncBatchRef.current.batchId;
         try {
           const res = await fetchWithTimeout(
             '/api/shopper/cart/sync',
@@ -696,6 +703,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               body: JSON.stringify({
                 branchId: activeBranchId,
                 cartId: snapshot.id,
+                batchId: legacyBatchId,
                 items: snapshot.items,
                 budgetLimit: snapshot.budgetLimit,
               }),
@@ -703,6 +711,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             8000
           );
           if (res.ok) {
+            legacySyncBatchRef.current = null;
             const synced = await res.json();
             setCart(synced);
             await saveOfflineCartSnapshot(activeBranchId, callerIdSnapshot, synced);

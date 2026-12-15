@@ -217,6 +217,7 @@ void main() {
         ],
       );
       expect(capturedSyncPayload?['syncMode'], 'append');
+      expect((capturedSyncPayload?['batchId'] ?? '').toString(), isNotEmpty);
       expect(syncedCart.shareInviteCode, 'FAM-ABCD');
 
       final finishSummary = CartFinishSummary.fromJson({
@@ -275,6 +276,30 @@ void main() {
       });
       expect(loyalty.history.first.points, 20);
       expect(loyalty.history.first.reason, 'Savanna Mart • SC-101');
+    });
+
+    test('offline queue batches reuse identical batchId across retries until cleared', () async {
+      final queue = InMemoryOfflineQueueStore();
+      await queue.enqueueScan(branchId: 'br_1', barcode: '6161100001014', quantity: 2);
+
+      final attempt1Batches = await queue.prepareSyncBatches('br_1');
+      expect(attempt1Batches.length, 1);
+      final firstBatchId = attempt1Batches.first.batchId;
+      expect(firstBatchId, isNotEmpty);
+
+      // Simulate retry after network/server failure without clearing
+      final retryBatches = await queue.prepareSyncBatches('br_1');
+      expect(retryBatches.length, 1);
+      expect(retryBatches.first.batchId, firstBatchId);
+
+      // Once cleared, a new offline scan starts a new batchId
+      final clearedIds = retryBatches.first.items.map((e) => e.id).whereType<int>().toList();
+      await queue.clearActions(clearedIds);
+      await queue.enqueueScan(branchId: 'br_1', barcode: '6161100001014', quantity: 1);
+
+      final nextBatches = await queue.prepareSyncBatches('br_1');
+      expect(nextBatches.length, 1);
+      expect(nextBatches.first.batchId, isNot(firstBatchId));
     });
   });
 }

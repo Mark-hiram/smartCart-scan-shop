@@ -588,6 +588,7 @@ export interface Cart {
   loyaltyEvaluated?: boolean;
   isOfflineCreated?: boolean;
   syncedAt?: string;
+  appliedSyncBatchIds?: string[];
   verifiedByStaffId?: string;
   verifiedAt?: string;
   finishedAt?: string;
@@ -759,6 +760,7 @@ export interface ShoppingListItem {
   aisle?: string;
   shelf?: string;
   estimatedPrice?: number;
+  note?: string;
 }
 
 export interface ShoppingList {

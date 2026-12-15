@@ -357,6 +357,202 @@ async function runTests() {
       assert.equal(exportRes.data.profile.email, shopperEmail);
     });
 
+    await check('2b. Offline sync idempotency: replayed batchId ignores duplicate, new batchId adds, remembers last 200', async () => {
+      const batchCartRes = await api(baseUrlA, '/api/v1/shopper/cart/new', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({ branchId }),
+      });
+      assert.equal(batchCartRes.status, 200);
+      const batchCartId = batchCartRes.data.id as string;
+
+      // Batch 1 adds quantity 2 of bcMilk (145 * 2 = 290)
+      const firstBatch = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: batchCartId,
+          syncMode: 'append',
+          batchId: 'mob-batch-001',
+          items: [{ barcode: bcMilk, quantity: 2 }],
+        }),
+      });
+      assert.equal(firstBatch.status, 200);
+      assert.equal(firstBatch.data.items[0].quantity, 2);
+      assert.equal(firstBatch.data.finalTotal, 290);
+      assert.equal(firstBatch.data.appliedSyncBatchIds, undefined, 'Must not expose appliedSyncBatchIds');
+
+      // Replaying the exact same batchId must NOT change quantities
+      const replayBatch = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: batchCartId,
+          syncMode: 'append',
+          batchId: 'mob-batch-001',
+          items: [{ barcode: bcMilk, quantity: 2 }],
+        }),
+      });
+      assert.equal(replayBatch.status, 200);
+      assert.equal(replayBatch.data.items[0].quantity, 2, 'Replayed batch must not change quantity');
+      assert.equal(replayBatch.data.finalTotal, 290);
+
+      // Sending a new batchId still adds
+      const secondBatch = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: batchCartId,
+          syncMode: 'append',
+          batchId: 'mob-batch-002',
+          items: [{ barcode: bcMilk, quantity: 1 }],
+        }),
+      });
+      assert.equal(secondBatch.status, 200);
+      assert.equal(secondBatch.data.items[0].quantity, 3, 'New batchId must add quantity');
+      assert.equal(secondBatch.data.finalTotal, 435);
+
+      // Fill 200 subsequent batches so mob-batch-002 falls outside the 200 window while win-001 stays inside
+      for (let i = 1; i <= 200; i++) {
+        const fill = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+          method: 'POST',
+          token: mobileToken,
+          body: JSON.stringify({
+            branchId,
+            cartId: batchCartId,
+            syncMode: 'append',
+            batchId: `win-${String(i).padStart(3, '0')}`,
+            items: i === 1 ? [{ barcode: bcMilk, quantity: 1 }] : [],
+          }),
+        });
+        assert.equal(fill.status, 200);
+      }
+
+      // Replay win-001 (the 200th most recent batch) -> still remembered and ignored
+      const replay200th = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: batchCartId,
+          syncMode: 'append',
+          batchId: 'win-001',
+          items: [{ barcode: bcMilk, quantity: 1 }],
+        }),
+      });
+      assert.equal(replay200th.status, 200);
+      assert.equal(replay200th.data.items[0].quantity, 4, '200th newest batchId must still be ignored');
+
+      // Replaying mob-batch-002 (201+ batches ago) is outside the 200-entry history
+      const evictedBatch = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: batchCartId,
+          syncMode: 'append',
+          batchId: 'mob-batch-002',
+          items: [{ barcode: bcMilk, quantity: 1 }],
+        }),
+      });
+      assert.equal(evictedBatch.status, 200);
+      assert.equal(evictedBatch.data.items[0].quantity, 5, 'Batch older than last 200 was evicted');
+    });
+
+    await check('2c. Shopping list update builds items from allow-list only and drops extra fields', async () => {
+      const createList = await api(baseUrlA, '/api/v1/shopper/shopping-lists', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          title: 'Allow-list Verification',
+          branchId,
+          sourceType: 'blank',
+          items: [{ id: 'li_init', productName: 'Milk', quantity: 1, completed: false }],
+        }),
+      });
+      assert.equal(createList.status, 200);
+      const listId = createList.data.id as string;
+
+      const longName = 'Milk '.repeat(40); // > 120 chars
+      const longNote = 'Check expiry '.repeat(30); // > 200 chars
+
+      const updateRes = await api(baseUrlA, `/api/v1/shopper/shopping-lists/${listId}`, {
+        method: 'PUT',
+        token: mobileToken,
+        body: JSON.stringify({
+          title: 'Updated Allow-list',
+          items: [
+            {
+              id: 'li_clean_1',
+              productName: 'Fresha Milk 1L',
+              barcode: bcMilk,
+              quantity: 2,
+              completed: true,
+              aisle: 'Aisle 3',
+              note: 'Cold section',
+              // Extra disallowed fields that must be dropped:
+              isAdmin: true,
+              priceOverride: 1,
+              estimatedPrice: 9999,
+              shelf: 'S9',
+              category: 'Injected',
+              evilField: { nested: 'payload' },
+            },
+            {
+              id: 12345, // invalid type -> server generates string id
+              productName: longName,
+              barcode: 99999, // invalid type -> omitted
+              quantity: 'not-a-number', // invalid type -> defaults to 1
+              completed: 'false', // invalid non-boolean -> false (not truthy!)
+              aisle: 'A'.repeat(100), // truncated to 48
+              note: longNote, // truncated to 200
+              extraProp: 'should_not_persist',
+            },
+          ],
+        }),
+      });
+      assert.equal(updateRes.status, 200);
+      assert.equal(updateRes.data.items.length, 2);
+
+      const first = updateRes.data.items[0];
+      assert.deepEqual(Object.keys(first).sort(), [
+        'aisle',
+        'barcode',
+        'completed',
+        'id',
+        'note',
+        'productName',
+        'quantity',
+      ]);
+      assert.equal(first.id, 'li_clean_1');
+      assert.equal(first.productName, 'Fresha Milk 1L');
+      assert.equal(first.barcode, bcMilk);
+      assert.equal(first.quantity, 2);
+      assert.equal(first.completed, true);
+      assert.equal(first.aisle, 'Aisle 3');
+      assert.equal(first.note, 'Cold section');
+      assert.equal('isAdmin' in first, false);
+      assert.equal('priceOverride' in first, false);
+      assert.equal('estimatedPrice' in first, false);
+      assert.equal('shelf' in first, false);
+      assert.equal('category' in first, false);
+      assert.equal('evilField' in first, false);
+
+      const second = updateRes.data.items[1];
+      assert.equal(typeof second.id, 'string');
+      assert.ok(second.id.startsWith('li_'));
+      assert.ok(second.productName.length <= 120);
+      assert.equal('barcode' in second, false);
+      assert.equal(second.quantity, 1);
+      assert.equal(second.completed, false);
+      assert.equal(second.aisle.length, 48);
+      assert.equal(second.note.length, 200);
+      assert.equal('extraProp' in second, false);
+    });
+
     await check('3. Admin, owner, and staff portals stay web-only and refuse mobile tokens & /api/v1 non-shopper paths', async () => {
       for (const portal of ['admin', 'management', 'staff'] as const) {
         const identifier = portal === 'admin' ? adminEmail : portal === 'management' ? ownerEmail : staffEmail;

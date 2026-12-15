@@ -32,6 +32,7 @@ export interface OfflineQueueOperation {
   lastError?: string | null;
   lastAttemptAt?: string | null;
   clientScanId?: string;
+  batchId?: string;
   createdAt: string;
 }
 
@@ -109,6 +110,12 @@ const FALLBACK_LISTS_KEY = 'smartcart_idb_fallback_lists';
 
 let seqCounter = 0;
 const activeSyncLocks = new Map<string, Promise<OfflineQueueSyncResult>>();
+
+export function generateSyncBatchId(): string {
+  seqCounter += 1;
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `batch_${Date.now()}_${seqCounter}_${rand}`;
+}
 
 function getIndexedDBFactory(): IDBFactory | null {
   try {
@@ -564,7 +571,8 @@ export async function syncOfflineQueue(
 
     options.onProgress?.({ completed: 0, total: initialQueue.length });
 
-    for (let idx = 0; idx < initialQueue.length; idx += 1) {
+    let idx = 0;
+    while (idx < initialQueue.length) {
       const op = initialQueue[idx];
 
       if (!isBrowserNavigatorOnline()) {
@@ -572,23 +580,61 @@ export async function syncOfflineQueue(
         break;
       }
 
+      let currentBatchOps: OfflineQueueOperation[] = [op];
+      let assignedBatchId: string | undefined;
+
       try {
         let res: Response | null = null;
         let isListMutation = false;
 
         if (op.action === 'scan_add' && op.barcode) {
+          const existingBatchId = op.batchId;
+          const batchOps: OfflineQueueOperation[] = [op];
+          let lookahead = idx + 1;
+          while (lookahead < initialQueue.length) {
+            const candidate = initialQueue[lookahead];
+            if (candidate.action !== 'scan_add' || !candidate.barcode) {
+              break;
+            }
+            if (existingBatchId) {
+              if (candidate.batchId !== existingBatchId) break;
+            } else if (candidate.batchId) {
+              break;
+            }
+            batchOps.push(candidate);
+            lookahead += 1;
+          }
+
+          assignedBatchId = existingBatchId || generateSyncBatchId();
+          for (const batchItem of batchOps) {
+            if (batchItem.batchId !== assignedBatchId) {
+              batchItem.batchId = assignedBatchId;
+              await updateOfflineQueueOperation(batchItem.id, { batchId: assignedBatchId });
+            }
+          }
+          currentBatchOps = batchOps;
+
           const activeServerCart =
             workingCart && !workingCart.id.startsWith('offline-cart-') ? workingCart : null;
+          const preferredCartId =
+            batchOps.find((b) => b.cartId && !b.cartId.startsWith('offline-cart-'))?.cartId ||
+            activeServerCart?.id;
+
           res = await fetchWithTimeout(
-            '/api/shopper/cart/add',
+            '/api/shopper/cart/sync',
             {
               method: 'POST',
               headers,
               body: JSON.stringify({
                 branchId: options.branchId,
-                barcode: op.barcode,
-                quantity: op.quantity ?? 1,
-                cartId: op.cartId || activeServerCart?.id,
+                ...(preferredCartId ? { cartId: preferredCartId } : {}),
+                syncMode: 'append',
+                batchId: assignedBatchId,
+                items: batchOps.map((b) => ({
+                  barcode: b.barcode,
+                  quantity: b.quantity ?? 1,
+                  scannedAt: b.createdAt,
+                })),
               }),
             },
             timeoutMs,
@@ -734,7 +780,9 @@ export async function syncOfflineQueue(
               const updatedCart: Cart = payload?.cart ? payload.cart : payload;
               workingCart = updatedCart;
               await saveOfflineCartSnapshot(options.branchId, options.callerId, updatedCart);
-              await removeOfflineQueueItem(op.id);
+              for (const batchItem of currentBatchOps) {
+                await removeOfflineQueueItem(batchItem.id);
+              }
 
               if (op.action === 'finish_cart') {
                 const summary = payload?.summary
@@ -750,30 +798,37 @@ export async function syncOfflineQueue(
                 options.onCartUpdated?.(updatedCart);
               }
             }
-            syncedCount += 1;
+            syncedCount += currentBatchOps.length;
           } else if (!isRetryableHttpStatus(res.status)) {
             // Permanent 4xx (e.g., unknown barcode 404 or already closed 400): drop so subsequent valid scans proceed
-            await removeOfflineQueueItem(op.id);
+            for (const batchItem of currentBatchOps) {
+              await removeOfflineQueueItem(batchItem.id);
+            }
           } else {
-            // Transient server/gateway/rate-limit error: preserve FIFO item in IndexedDB and stop current pass
+            // Transient server/gateway/rate-limit error: preserve FIFO items & batchId in IndexedDB and stop current pass
             const errMsg = `HTTP ${res.status}`;
             lastError = errMsg;
             failedCount += 1;
-            await updateOfflineQueueOperation(op.id, {
-              retryCount: (op.retryCount || 0) + 1,
-              lastAttemptAt: new Date().toISOString(),
-              lastError: errMsg,
-            });
+            const attemptAt = new Date().toISOString();
+            for (const batchItem of currentBatchOps) {
+              await updateOfflineQueueOperation(batchItem.id, {
+                retryCount: (batchItem.retryCount || 0) + 1,
+                lastAttemptAt: attemptAt,
+                lastError: errMsg,
+                ...(assignedBatchId ? { batchId: assignedBatchId } : {}),
+              });
+            }
             connectivityLost = !isBrowserNavigatorOnline();
             const remainingNow = await getOfflineQueue(options.branchId, options.callerId);
             options.onQueueChanged?.(remainingNow);
             break;
           }
         } else {
-          syncedCount += 1;
+          syncedCount += currentBatchOps.length;
         }
 
-        options.onProgress?.({ completed: idx + 1, total: initialQueue.length });
+        idx += currentBatchOps.length;
+        options.onProgress?.({ completed: idx, total: initialQueue.length });
         const remainingStep = await getOfflineQueue(options.branchId, options.callerId);
         options.onQueueChanged?.(remainingStep);
       } catch (err: any) {
@@ -781,11 +836,15 @@ export async function syncOfflineQueue(
         lastError = errMsg;
         failedCount += 1;
         connectivityLost = !isBrowserNavigatorOnline() || isNetworkOfflineError(err);
-        await updateOfflineQueueOperation(op.id, {
-          retryCount: (op.retryCount || 0) + 1,
-          lastAttemptAt: new Date().toISOString(),
-          lastError: errMsg,
-        });
+        const attemptAt = new Date().toISOString();
+        for (const batchItem of currentBatchOps) {
+          await updateOfflineQueueOperation(batchItem.id, {
+            retryCount: (batchItem.retryCount || 0) + 1,
+            lastAttemptAt: attemptAt,
+            lastError: errMsg,
+            ...(assignedBatchId ? { batchId: assignedBatchId } : {}),
+          });
+        }
         const remainingNow = await getOfflineQueue(options.branchId, options.callerId);
         options.onQueueChanged?.(remainingNow);
         break;

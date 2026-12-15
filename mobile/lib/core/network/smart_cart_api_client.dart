@@ -442,7 +442,14 @@ class SmartCartApiClient {
     required String branchId,
     String? cartId,
     required List<QueuedScanAction> items,
+    String? batchId,
   }) async {
+    final resolvedBatchId = (batchId != null && batchId.trim().isNotEmpty)
+        ? batchId.trim()
+        : items.map((e) => e.batchId).whereType<String>().firstWhere(
+              (id) => id.trim().isNotEmpty,
+              orElse: generateSyncBatchId,
+            );
     try {
       final res = await _dio.post<Map<String, dynamic>>(
         '/shopper/cart/sync',
@@ -450,6 +457,7 @@ class SmartCartApiClient {
           'branchId': branchId,
           if (cartId != null) 'cartId': cartId,
           'syncMode': 'append',
+          'batchId': resolvedBatchId,
           'items': items
               .map((e) => {'barcode': e.barcode, 'quantity': e.quantity})
               .toList(),
