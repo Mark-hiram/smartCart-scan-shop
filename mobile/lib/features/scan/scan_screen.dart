@@ -312,6 +312,33 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
                     ),
                   ),
                 ],
+                if (shopping.pendingOfflineActions.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    s.pendingOfflineScansTitle,
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                  ),
+                  const SizedBox(height: 8),
+                  ...shopping.pendingOfflineActions.map(
+                    (pending) => Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: ListTile(
+                        leading: const Icon(Icons.qr_code_2_rounded, color: SmartCartColors.warning),
+                        title: Text(
+                          pending.barcode,
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Qty: ${pending.quantity} • ${s.estimatedUntilSynced}'),
+                            PendingOfflineSyncBadge(strings: s),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 TextField(
                   controller: _searchCtrl,

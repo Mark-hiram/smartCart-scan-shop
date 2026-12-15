@@ -64,6 +64,12 @@ class AppStrings {
       ? 'Huna mtandao — vitu vilivyochanganuliwa vimehifadhiwa na ni makadirio hadi visawazishwe.'
       : 'Offline mode — queued items are estimated until synced.';
   String get estimatedUntilSynced => isSw ? 'makadirio hadi isawazishwe' : 'estimated until synced';
+  String get pendingOfflineSyncBadge => isSw
+      ? 'Imepangwa nje ya mtandao · Itasawazishwa mtandaoni'
+      : 'Queued offline · Auto-syncs online';
+  String get pendingOfflineScansTitle => isSw
+      ? 'Bidhaa Zinazosubiri Mtandao'
+      : 'Pending Offline Scans';
   String get syncNow => isSw ? 'Sawazisha sasa' : 'Sync now';
 
   String get budgetOk => isSw ? 'Ndani ya bajeti' : 'Within budget';

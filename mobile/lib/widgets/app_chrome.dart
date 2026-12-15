@@ -84,6 +84,54 @@ class OfflineQueueBanner extends StatelessWidget {
   }
 }
 
+class PendingOfflineSyncBadge extends StatelessWidget {
+  const PendingOfflineSyncBadge({
+    super.key,
+    required this.strings,
+    this.queuedQuantity,
+  });
+
+  final AppStrings strings;
+  final int? queuedQuantity;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = queuedQuantity != null && queuedQuantity! > 0
+        ? '${strings.pendingOfflineSyncBadge} (+$queuedQuantity)'
+        : strings.pendingOfflineSyncBadge;
+
+    return Semantics(
+      label: label,
+      child: Container(
+        margin: const EdgeInsets.only(top: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: SmartCartColors.gold.withOpacity(0.24),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: SmartCartColors.warning.withOpacity(0.7)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.cloud_upload_outlined, color: SmartCartColors.navyDark, size: 14),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Text(
+                label,
+                style: const TextStyle(
+                  color: SmartCartColors.navyDark,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class RunningTotalBar extends StatelessWidget {
   const RunningTotalBar({
     super.key,

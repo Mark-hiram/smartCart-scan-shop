@@ -643,6 +643,8 @@ function AppContent() {
                     setActivePortal(portal);
                   }}
                   onContinueAsGuest={() => {
+                    persistWelcomeDismissed();
+                    setWelcomeDismissed(true);
                     setGuestSessionActive(true);
                     navigateTo('/');
                     setActivePortal('shopper');
@@ -665,6 +667,8 @@ function AppContent() {
                     setActivePortal(portal);
                   }}
                   onContinueAsGuest={() => {
+                    persistWelcomeDismissed();
+                    setWelcomeDismissed(true);
                     setGuestSessionActive(true);
                     navigateTo('/');
                     setActivePortal('shopper');

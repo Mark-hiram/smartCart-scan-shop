@@ -116,10 +116,13 @@ export const OwnerView: React.FC = () => {
   // Modals state
   const [showAddBranchModal, setShowAddBranchModal] = useState(false);
   const [showAddStaffModal, setShowAddStaffModal] = useState(false);
+  const [addStaffError, setAddStaffError] = useState<string | null>(null);
   const [editingStaffMember, setEditingStaffMember] = useState<User | null>(null);
   const [showAddPromoModal, setShowAddPromoModal] = useState(false);
+  const [addPromoError, setAddPromoError] = useState<string | null>(null);
   const [showCsvImportModal, setShowCsvImportModal] = useState(false);
   const [showEditPriceStockModal, setShowEditPriceStockModal] = useState<any>(null);
+  const [editPriceStockError, setEditPriceStockError] = useState<string | null>(null);
   const [tempPasswordStaff, setTempPasswordStaff] = useState<User | null>(null);
   const [staffTempPassword, setStaffTempPassword] = useState<string | null>(null);
   const [staffTempExpiresAt, setStaffTempExpiresAt] = useState<number | null>(null);
@@ -529,6 +532,7 @@ export const OwnerView: React.FC = () => {
   // Create Staff Handler with Presets & Permissions
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAddStaffError(null);
     try {
       const res = await fetch('/api/owner/staff', {
         method: 'POST',
@@ -539,6 +543,7 @@ export const OwnerView: React.FC = () => {
         }),
       });
       if (res.ok) {
+        setAddStaffError(null);
         setShowAddStaffModal(false);
         setNewStaff({
           name: '',
@@ -551,10 +556,12 @@ export const OwnerView: React.FC = () => {
         setStaffPermissions(STAFF_PRESETS.cashier);
         loadData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to create staff');
+        const err = await res.json().catch(() => null);
+        setAddStaffError(err?.error || 'Failed to create staff');
       }
-    } catch (e) {}
+    } catch {
+      setAddStaffError('Network error creating staff account.');
+    }
   };
 
   // Update Existing Staff Permissions
@@ -619,6 +626,7 @@ export const OwnerView: React.FC = () => {
   const handleSavePriceStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showEditPriceStockModal) return;
+    setEditPriceStockError(null);
     try {
       const res = await fetch('/api/owner/branch-product-override', {
         method: 'POST',
@@ -634,14 +642,17 @@ export const OwnerView: React.FC = () => {
         }),
       });
       if (res.ok) {
+        setEditPriceStockError(null);
         setShowEditPriceStockModal(null);
         loadCatalogue();
         loadData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Permission denied');
+        const err = await res.json().catch(() => null);
+        setEditPriceStockError(err?.error || 'Permission denied');
       }
-    } catch (e) {}
+    } catch {
+      setEditPriceStockError('Network error saving product update.');
+    }
   };
 
   // Export Catalogue CSV
@@ -1031,6 +1042,7 @@ export const OwnerView: React.FC = () => {
   // Create Promotion Handler
   const handleCreatePromo = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAddPromoError(null);
     try {
       const res = await fetch('/api/owner/promotions', {
         method: 'POST',
@@ -1049,13 +1061,16 @@ export const OwnerView: React.FC = () => {
         }),
       });
       if (res.ok) {
+        setAddPromoError(null);
         setShowAddPromoModal(false);
         loadData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Error creating promo');
+        const err = await res.json().catch(() => null);
+        setAddPromoError(err?.error || 'Error creating promo');
       }
-    } catch (e) {}
+    } catch {
+      setAddPromoError('Network error creating promotion.');
+    }
   };
 
   // Filter catalogue
@@ -2503,7 +2518,10 @@ export const OwnerView: React.FC = () => {
               <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.addStaff}</h3>
               <button
                 type="button"
-                onClick={() => setShowAddStaffModal(false)}
+                onClick={() => {
+                  setAddStaffError(null);
+                  setShowAddStaffModal(false);
+                }}
                 aria-label="Close"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
@@ -2512,6 +2530,11 @@ export const OwnerView: React.FC = () => {
             </div>
             <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
               <form onSubmit={handleCreateStaff} className="space-y-3">
+              {addStaffError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {addStaffError}
+                </div>
+              )}
               <div>
                 <label className="text-xs font-semibold block mb-1">{t.fullName}</label>
                 <input
@@ -2659,7 +2682,10 @@ export const OwnerView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddStaffModal(false)}
+                  onClick={() => {
+                    setAddStaffError(null);
+                    setShowAddStaffModal(false);
+                  }}
                   className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
                 >
                   {t.cancel}
@@ -2814,7 +2840,10 @@ export const OwnerView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setShowEditPriceStockModal(null)}
+                onClick={() => {
+                  setEditPriceStockError(null);
+                  setShowEditPriceStockModal(null);
+                }}
                 aria-label="Close"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
               >
@@ -2823,6 +2852,11 @@ export const OwnerView: React.FC = () => {
             </div>
             <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
               <form onSubmit={handleSavePriceStock} className="space-y-3">
+              {editPriceStockError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {editPriceStockError}
+                </div>
+              )}
               <div>
                 <label className="text-xs font-semibold block mb-1">
                   Branch Price Override (KES)
@@ -2917,7 +2951,10 @@ export const OwnerView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowEditPriceStockModal(null)}
+                  onClick={() => {
+                    setEditPriceStockError(null);
+                    setShowEditPriceStockModal(null);
+                  }}
                   className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
                 >
                   {t.cancel}
@@ -3291,7 +3328,10 @@ export const OwnerView: React.FC = () => {
               <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.addPromotion}</h3>
               <button
                 type="button"
-                onClick={() => setShowAddPromoModal(false)}
+                onClick={() => {
+                  setAddPromoError(null);
+                  setShowAddPromoModal(false);
+                }}
                 aria-label="Close"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
@@ -3300,6 +3340,11 @@ export const OwnerView: React.FC = () => {
             </div>
             <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
               <form onSubmit={handleCreatePromo} className="space-y-3">
+              {addPromoError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {addPromoError}
+                </div>
+              )}
               <div>
                 <label className="text-xs font-semibold block mb-1">Offer Title</label>
                 <input
@@ -3422,7 +3467,10 @@ export const OwnerView: React.FC = () => {
               <div className="flex gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddPromoModal(false)}
+                  onClick={() => {
+                    setAddPromoError(null);
+                    setShowAddPromoModal(false);
+                  }}
                   className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
                 >
                   {t.cancel}

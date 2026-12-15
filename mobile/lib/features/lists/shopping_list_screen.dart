@@ -59,20 +59,26 @@ class _ShoppingListScreenState extends ConsumerState<ShoppingListScreen> {
       ),
     );
     if (ok == true && titleCtrl.text.trim().isNotEmpty) {
-      await ref.read(apiClientProvider).createShoppingList(
-            title: titleCtrl.text,
-            branchId: ref.read(shoppingProvider).selectedBranch?.id,
-            items: itemCtrl.text.trim().isEmpty
-                ? []
-                : [
-                    ShoppingListItem(
-                      id: 'li_${DateTime.now().millisecondsSinceEpoch}',
-                      name: itemCtrl.text.trim(),
-                      aisle: aisleCtrl.text.trim().isEmpty ? null : aisleCtrl.text.trim(),
-                    ),
-                  ],
-          );
-      await _load();
+      try {
+        await ref.read(apiClientProvider).createShoppingList(
+              title: titleCtrl.text,
+              branchId: ref.read(shoppingProvider).selectedBranch?.id,
+              items: itemCtrl.text.trim().isEmpty
+                  ? []
+                  : [
+                      ShoppingListItem(
+                        id: 'li_${DateTime.now().millisecondsSinceEpoch}',
+                        name: itemCtrl.text.trim(),
+                        aisle: aisleCtrl.text.trim().isEmpty ? null : aisleCtrl.text.trim(),
+                      ),
+                    ],
+            );
+        await _load();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+        }
+      }
     }
     titleCtrl.dispose();
     itemCtrl.dispose();
@@ -149,8 +155,15 @@ class _ShoppingListScreenState extends ConsumerState<ShoppingListScreen> {
                                     shareCode: list.shareCode,
                                     items: updatedItems,
                                   );
-                                  await ref.read(apiClientProvider).updateShoppingList(updated);
-                                  _load();
+                                  try {
+                                    await ref.read(apiClientProvider).updateShoppingList(updated);
+                                    await _load();
+                                  } catch (e) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(SnackBar(content: Text(e.toString())));
+                                    }
+                                  }
                                 },
                               );
                             }),

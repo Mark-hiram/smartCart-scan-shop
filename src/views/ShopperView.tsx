@@ -16,7 +16,7 @@ import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { EmptyCartIllustration, EmptySearchIllustration } from '../components/Illustrations';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import { ShopperRewardsView } from '../components/ShopperRewardsView';
-import { RecentScans } from '../components/RecentScans';
+import { RecentScans, PendingOfflineScanSummary } from '../components/RecentScans';
 import { ShopperAccountModal } from '../components/ShopperAccountModal';
 import { ParsedVoiceCommand } from '../utils/voiceCommands';
 import { triggerPriceCheckHaptic, triggerScanSuccessHaptic } from '../utils/haptics';
@@ -247,6 +247,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   const [sharedCartBusy, setSharedCartBusy] = useState(false);
   const [copyInviteFeedback, setCopyInviteFeedback] = useState<string | null>(null);
   const [pendingUrlInviteCode, setPendingUrlInviteCode] = useState<string | null>(null);
+  const [confirmClearCart, setConfirmClearCart] = useState(false);
+  const [confirmEndSharing, setConfirmEndSharing] = useState(false);
 
   useBodyScrollLock(
     showCreateListModal ||
@@ -1791,7 +1793,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
   // Empty cart (owner only)
   const handleClearCart = async () => {
-    if (!cart || !isCartOwner || !confirm('Are you sure you want to empty your cart?')) return;
+    if (!cart || !isCartOwner) return;
+    setConfirmClearCart(false);
     const branchKey = branch?.id || cart.branchId;
 
     const clearLocally = async () => {
@@ -1984,7 +1987,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
   const handleRevokeOrEndSharing = async (endSharing: boolean) => {
     if (!cart || !token) return;
-    if (endSharing && !confirm(t.sharedCartEndSharingConfirm)) return;
+    setConfirmEndSharing(false);
     setSharedCartBusy(true);
     setSharedCartError(null);
     try {
@@ -3022,6 +3025,49 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     setTimeout(() => setListNotice(null), 4000);
   };
 
+  const {
+    pendingQueuedByBarcode,
+    pendingQueuedItemIds,
+    pendingUnlistedCartScans,
+    pendingUnlistedRecentScans,
+  } = useMemo(() => {
+    const byBarcode: Record<string, number> = {};
+    const nameByBarcode: Record<string, string> = {};
+    const itemIds = new Set<string>();
+
+    for (const op of queuedOps) {
+      if (op.action === 'scan_add' && op.barcode) {
+        byBarcode[op.barcode] = (byBarcode[op.barcode] || 0) + Math.max(1, op.quantity || 1);
+        if (op.productName && !nameByBarcode[op.barcode]) {
+          nameByBarcode[op.barcode] = op.productName;
+        }
+      } else if (op.action === 'update_qty') {
+        if (op.itemId) itemIds.add(op.itemId);
+        if (op.barcode && !byBarcode[op.barcode]) {
+          byBarcode[op.barcode] = 1;
+        }
+      }
+    }
+
+    const allSummaries: PendingOfflineScanSummary[] = Object.entries(byBarcode).map(
+      ([barcode, quantity]) => ({
+        barcode,
+        productName: nameByBarcode[barcode],
+        quantity,
+      })
+    );
+
+    const cartBarcodes = new Set((cart?.items || []).map((it) => it.barcode));
+    const recentBarcodes = new Set(recentScans.slice(0, 5).map((r) => r.barcode));
+
+    return {
+      pendingQueuedByBarcode: byBarcode,
+      pendingQueuedItemIds: itemIds,
+      pendingUnlistedCartScans: allSummaries.filter((s) => !cartBarcodes.has(s.barcode)),
+      pendingUnlistedRecentScans: allSummaries.filter((s) => !recentBarcodes.has(s.barcode)),
+    };
+  }, [queuedOps, cart?.items, recentScans]);
+
   const hasOfflinePendingChanges = Boolean(
     isOffline || queuedOps.length > 0 || (cart && cart.isOfflineCreated)
   );
@@ -3463,6 +3509,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
             onAddToCart={(bc) => void addBarcodeToCart(bc, 1)}
             onPriceCheck={(bc) => void runPriceCheckLookup(bc)}
             onClear={clearRecentScans}
+            pendingQueuedBarcodes={pendingQueuedByBarcode}
+            pendingUnlistedScans={pendingUnlistedRecentScans}
           />
 
           {/* Product Search by Name ("Can't scan? Search by name") */}
@@ -3862,14 +3910,34 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 </button>
               )}
               {isCartOwner && cart && cart.items.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearCart}
-                  className="min-h-[44px] px-2.5 text-xs text-rose-600 hover:text-rose-700 font-semibold flex items-center gap-1"
-                >
-                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{t.clearCart}</span>
-                </button>
+                confirmClearCart ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleClearCart()}
+                      className="min-h-[44px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{t.clearCart}?</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearCart(false)}
+                      className="min-h-[44px] px-2 text-xs text-slate-600 dark:text-slate-300 font-semibold"
+                    >
+                      {t.cancel}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearCart(true)}
+                    className="min-h-[44px] px-2.5 text-xs text-rose-600 hover:text-rose-700 font-semibold flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{t.clearCart}</span>
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -3958,6 +4026,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 );
                 const canModifyItem =
                   !cart.isSharedCart || (item.addedByUserId || cart.shopperId) === currentCallerId;
+                const queuedQty = pendingQueuedByBarcode[item.barcode] || 0;
+                const isPendingOfflineSync =
+                  queuedQty > 0 || pendingQueuedItemIds.has(item.id);
                 return (
                   <div
                     key={item.id}
@@ -3982,6 +4053,22 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                             </span>
                           )}
                         </div>
+                        {isPendingOfflineSync && (
+                          <div className="mt-1.5">
+                            <span
+                              data-testid="cart-item-pending-offline-badge"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[10px] font-bold"
+                            >
+                              <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span>
+                                {t.pendingOfflineSyncBadge}
+                                {queuedQty > 0
+                                  ? ` (${t.pendingOfflineQtyTag.replace('{n}', String(queuedQty))})`
+                                  : ''}
+                              </span>
+                            </span>
+                          </div>
+                        )}
                         {(item.promoName || totalItemSaving > 0) && (
                           <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             {item.promoName && (
@@ -4227,6 +4314,38 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 </div>
               </div>
             </div>
+          ) : pendingUnlistedCartScans.length > 0 ? (
+            <div className="space-y-2.5">
+              <p className="text-xs font-extrabold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{t.pendingOfflineScansSectionTitle}</span>
+              </p>
+              {pendingUnlistedCartScans.map((pending) => (
+                <div
+                  key={`cart-pending-only-${pending.barcode}`}
+                  data-testid="cart-item-pending-offline-badge"
+                  className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 shadow-xs space-y-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {pending.productName || pending.barcode}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {pending.barcode} · ×{pending.quantity}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[10px] font-bold shrink-0">
+                      <WifiOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{t.pendingOfflineSyncBadge}</span>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900 dark:text-amber-200">
+                    {t.pendingOfflineWaitingCatalogNote}
+                  </p>
+                </div>
+              ))}
+            </div>
           ) : (
             <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 space-y-3">
               <EmptyCartIllustration className="w-32 h-24" />
@@ -4256,6 +4375,40 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   <span>{t.sharedCartJoinBtn}</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {cart && cart.items.length > 0 && pendingUnlistedCartScans.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <p className="text-xs font-extrabold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{t.pendingOfflineScansSectionTitle}</span>
+              </p>
+              {pendingUnlistedCartScans.map((pending) => (
+                <div
+                  key={`cart-pending-extra-${pending.barcode}`}
+                  data-testid="cart-item-pending-offline-badge"
+                  className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 shadow-xs space-y-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {pending.productName || pending.barcode}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {pending.barcode} · ×{pending.quantity}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[10px] font-bold shrink-0">
+                      <WifiOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{t.pendingOfflineSyncBadge}</span>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900 dark:text-amber-200">
+                    {t.pendingOfflineWaitingCatalogNote}
+                  </p>
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -4324,6 +4477,8 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                 onAddToCart={(bc) => void addBarcodeToCart(bc, 1)}
                 onPriceCheck={(bc) => void runPriceCheckLookup(bc)}
                 onClear={clearRecentScans}
+                pendingQueuedBarcodes={pendingQueuedByBarcode}
+                pendingUnlistedScans={pendingUnlistedRecentScans}
               />
             </>
           )}
@@ -6012,14 +6167,35 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                             >
                               {t.sharedCartRevokeInviteBtn}
                             </button>
-                            <button
-                              type="button"
-                              disabled={sharedCartBusy}
-                              onClick={() => void handleRevokeOrEndSharing(true)}
-                              className="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
-                            >
-                              {t.sharedCartEndSharingBtn}
-                            </button>
+                            {confirmEndSharing ? (
+                              <div className="flex-1 flex gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={sharedCartBusy}
+                                  onClick={() => void handleRevokeOrEndSharing(true)}
+                                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                                >
+                                  {t.sharedCartEndSharingBtn}?
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={sharedCartBusy}
+                                  onClick={() => setConfirmEndSharing(false)}
+                                  className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                                >
+                                  {t.cancel}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={sharedCartBusy}
+                                onClick={() => setConfirmEndSharing(true)}
+                                className="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                              >
+                                {t.sharedCartEndSharingBtn}
+                              </button>
+                            )}
                           </div>
                         </>
                       ) : (
@@ -6034,14 +6210,35 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                             <span>{t.sharedCartCreateInviteBtn}</span>
                           </button>
                           {cart?.isSharedCart && (
-                            <button
-                              type="button"
-                              disabled={sharedCartBusy}
-                              onClick={() => void handleRevokeOrEndSharing(true)}
-                              className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-xs font-bold"
-                            >
-                              {t.sharedCartEndSharingBtn}
-                            </button>
+                            confirmEndSharing ? (
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  disabled={sharedCartBusy}
+                                  onClick={() => void handleRevokeOrEndSharing(true)}
+                                  className="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                                >
+                                  {t.sharedCartEndSharingBtn}?
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={sharedCartBusy}
+                                  onClick={() => setConfirmEndSharing(false)}
+                                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                                >
+                                  {t.cancel}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={sharedCartBusy}
+                                onClick={() => setConfirmEndSharing(true)}
+                                className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-xs font-bold"
+                              >
+                                {t.sharedCartEndSharingBtn}
+                              </button>
+                            )
                           )}
                         </div>
                       )}

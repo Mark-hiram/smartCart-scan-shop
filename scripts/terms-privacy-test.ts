@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, ChildProcess } from 'node:child_process';
+import { spawn, execSync, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -89,7 +89,11 @@ async function runTests() {
     }
   };
 
-  // Build Vite dist or ensure dist/index.html is up to date for /privacy and /terms SPA shell checks
+  // Build Vite dist if missing so /privacy and /terms SPA shell checks work on a clean checkout
+  if (!fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))) {
+    console.log('\n[terms-privacy-test] Building frontend dist bundle...');
+    execSync('npm run build', { cwd: process.cwd(), stdio: 'inherit' });
+  }
   console.log('\n[terms-privacy-test] Starting isolated test server...');
   serverProc = spawn('npx', ['tsx', 'server.ts'], {
     cwd: process.cwd(),

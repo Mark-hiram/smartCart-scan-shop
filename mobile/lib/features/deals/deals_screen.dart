@@ -59,7 +59,8 @@ class _DealsScreenState extends ConsumerState<DealsScreen> with SingleTickerProv
 
   @override
   Widget build(BuildContext context) {
-    final s = ref.watch(settingsProvider).strings;
+    final settings = ref.watch(settingsProvider);
+    final s = settings.strings;
     final branchId = ref.watch(shoppingProvider).selectedBranch?.id;
 
     return Scaffold(
@@ -97,7 +98,7 @@ class _DealsScreenState extends ConsumerState<DealsScreen> with SingleTickerProv
                         child: ListTile(
                           leading: const Icon(Icons.local_offer_rounded, color: SmartCartColors.gold),
                           title: Text(c.code, style: const TextStyle(fontWeight: FontWeight.w900)),
-                          subtitle: Text(c.description),
+                          subtitle: Text(c.localizedTitle(settings.languageCode)),
                           trailing: ElevatedButton(
                             onPressed: ref.read(shoppingProvider).cart == null
                                 ? null
@@ -135,8 +136,29 @@ class _DealsScreenState extends ConsumerState<DealsScreen> with SingleTickerProv
                           title: Text(p.name, style: const TextStyle(fontWeight: FontWeight.w800)),
                           subtitle: Text(MoneyFormatter.formatKes(p.finalPrice)),
                           trailing: ElevatedButton(
-                            onPressed: () =>
-                                ref.read(shoppingProvider.notifier).scanAndAddBarcode(p.barcode),
+                            onPressed: () async {
+                              try {
+                                final res = await ref
+                                    .read(shoppingProvider.notifier)
+                                    .scanAndAddBarcode(p.barcode);
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        res.queuedOffline
+                                            ? 'Queued offline: ${p.name}'
+                                            : 'Added ${p.name} to cart',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context)
+                                      .showSnackBar(SnackBar(content: Text(e.toString())));
+                                }
+                              }
+                            },
                             child: const Text('Add to cart'),
                           ),
                         ),
@@ -160,13 +182,20 @@ class _DealsScreenState extends ConsumerState<DealsScreen> with SingleTickerProv
                             onPressed: branchId == null
                                 ? null
                                 : () async {
-                                    await ref
-                                        .read(apiClientProvider)
-                                        .buyAgain(cartId: r.cartId, branchId: branchId);
-                                    if (mounted) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(content: Text('Buy Again list created in Lists tab.')),
-                                      );
+                                    try {
+                                      await ref
+                                          .read(apiClientProvider)
+                                          .buyAgain(cartId: r.cartId, branchId: branchId);
+                                      if (mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(content: Text('Buy Again list created in Lists tab.')),
+                                        );
+                                      }
+                                    } catch (e) {
+                                      if (mounted) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(SnackBar(content: Text(e.toString())));
+                                      }
                                     }
                                   },
                             child: const Text('Buy again'),

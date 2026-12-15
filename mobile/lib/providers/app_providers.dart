@@ -288,6 +288,7 @@ class ShoppingState {
     this.selectedBranch,
     this.cart,
     this.pendingOfflineCount = 0,
+    this.pendingOfflineActions = const [],
     this.isOffline = false,
     this.isSyncing = false,
     this.lastFinishResult,
@@ -298,12 +299,13 @@ class ShoppingState {
   final Branch? selectedBranch;
   final Cart? cart;
   final int pendingOfflineCount;
+  final List<QueuedScanAction> pendingOfflineActions;
   final bool isOffline;
   final bool isSyncing;
   final CartFinishResult? lastFinishResult;
   final String? lastScannedName;
 
-  bool get hasPendingOffline => pendingOfflineCount > 0;
+  bool get hasPendingOffline => pendingOfflineCount > 0 || pendingOfflineActions.isNotEmpty;
 
   ShoppingState copyWith({
     Supermarket? selectedSupermarket,
@@ -311,6 +313,7 @@ class ShoppingState {
     Cart? cart,
     bool clearCart = false,
     int? pendingOfflineCount,
+    List<QueuedScanAction>? pendingOfflineActions,
     bool? isOffline,
     bool? isSyncing,
     CartFinishResult? lastFinishResult,
@@ -322,6 +325,7 @@ class ShoppingState {
       selectedBranch: selectedBranch ?? this.selectedBranch,
       cart: clearCart ? null : (cart ?? this.cart),
       pendingOfflineCount: pendingOfflineCount ?? this.pendingOfflineCount,
+      pendingOfflineActions: pendingOfflineActions ?? this.pendingOfflineActions,
       isOffline: isOffline ?? this.isOffline,
       isSyncing: isSyncing ?? this.isSyncing,
       lastFinishResult: clearFinishResult ? null : (lastFinishResult ?? this.lastFinishResult),
@@ -356,7 +360,8 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
 
   Future<void> selectBranch(Supermarket? supermarket, Branch branch) async {
     await _api.selectBranch(branch.id);
-    final pending = await _queue.getPendingCount(branch.id);
+    final actions = await _queue.getPendingActions(branch.id);
+    final pending = actions.fold<int>(0, (sum, item) => sum + item.quantity);
     Cart? cart;
     try {
       cart = await _api.getCart(branchId: branch.id);
@@ -368,6 +373,7 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
       selectedBranch: branch,
       cart: cart,
       pendingOfflineCount: pending,
+      pendingOfflineActions: actions,
       clearFinishResult: true,
     );
   }
@@ -376,8 +382,14 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
     final branch = state.selectedBranch;
     if (branch == null) return;
     final cart = await _api.getCart(branchId: branch.id, cartId: state.cart?.id);
-    final pending = await _queue.getPendingCount(branch.id);
-    state = state.copyWith(cart: cart, pendingOfflineCount: pending, isOffline: false);
+    final actions = await _queue.getPendingActions(branch.id);
+    final pending = actions.fold<int>(0, (sum, item) => sum + item.quantity);
+    state = state.copyWith(
+      cart: cart,
+      pendingOfflineCount: pending,
+      pendingOfflineActions: actions,
+      isOffline: false,
+    );
   }
 
   /// Attempts live server scan/add; if unreachable, queues locally in sqflite
@@ -417,8 +429,13 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
           barcode: barcode,
           quantity: quantity,
         );
-        final pending = await _queue.getPendingCount(branch.id);
-        state = state.copyWith(isOffline: true, pendingOfflineCount: pending);
+        final actions = await _queue.getPendingActions(branch.id);
+        final pending = actions.fold<int>(0, (sum, item) => sum + item.quantity);
+        state = state.copyWith(
+          isOffline: true,
+          pendingOfflineCount: pending,
+          pendingOfflineActions: actions,
+        );
         return (queuedOffline: true, notFound: false);
       }
       rethrow;
@@ -430,7 +447,11 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
     if (branch == null || state.isSyncing) return;
     final pending = await _queue.getPendingActions(branch.id);
     if (pending.isEmpty) {
-      state = state.copyWith(pendingOfflineCount: 0, isOffline: false);
+      state = state.copyWith(
+        pendingOfflineCount: 0,
+        pendingOfflineActions: const [],
+        isOffline: false,
+      );
       return;
     }
     state = state.copyWith(isSyncing: true);
@@ -445,6 +466,7 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
       state = state.copyWith(
         cart: syncedCart,
         pendingOfflineCount: 0,
+        pendingOfflineActions: const [],
         isOffline: false,
         isSyncing: false,
       );
@@ -495,12 +517,15 @@ class ShoppingNotifier extends StateNotifier<ShoppingState> {
   }
 
   Future<CartFinishResult> finishCart() async {
+    if (state.pendingOfflineCount > 0) {
+      await syncOfflineQueue();
+    }
+    if (state.pendingOfflineCount > 0) {
+      throw ApiException(null, 'Offline scans must sync before finishing your cart.');
+    }
     final cartId = state.cart?.id;
     if (cartId == null) {
       throw ApiException(400, 'Your cart is empty.');
-    }
-    if (state.pendingOfflineCount > 0) {
-      await syncOfflineQueue();
     }
     final result = await _api.finishCart(cartId);
     state = state.copyWith(cart: result.cart, lastFinishResult: result);

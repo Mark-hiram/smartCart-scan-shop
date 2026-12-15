@@ -449,6 +449,7 @@ class SmartCartApiClient {
         data: {
           'branchId': branchId,
           if (cartId != null) 'cartId': cartId,
+          'syncMode': 'append',
           'items': items
               .map((e) => {'barcode': e.barcode, 'quantity': e.quantity})
               .toList(),
@@ -615,6 +616,7 @@ class SmartCartApiClient {
     required String branchId,
     required String contactPhone,
     String? size,
+    String? color,
   }) async {
     try {
       await _dio.post<Map<String, dynamic>>(
@@ -625,6 +627,7 @@ class SmartCartApiClient {
           'fulfillmentMethod': 'collection',
           'contactPhone': contactPhone.trim(),
           if (size != null && size.isNotEmpty) 'size': size,
+          if (color != null && color.isNotEmpty) 'color': color,
         },
       );
     } catch (e) {

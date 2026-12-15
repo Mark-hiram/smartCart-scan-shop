@@ -676,6 +676,11 @@ export const translations = {
     syncStatusWaiting: '{n} changes waiting',
     syncStatusFailedRetry: 'Failed - Retry',
     estimatedUntilSynced: 'estimated until synced',
+    pendingOfflineSyncBadge: 'Queued offline · Auto-syncs online',
+    pendingOfflineQtyTag: '+{n} pending sync',
+    pendingOfflineScansSectionTitle: 'Pending Offline Scans (Auto-sync when online)',
+    pendingOfflineWaitingCatalogNote:
+      'Saved offline — item details and price sync automatically when back online.',
 
     // Buy Again & Favourites Shortcut
     buyAgainBtn: 'Buy again',
@@ -1763,6 +1768,11 @@ export const translations = {
     syncStatusWaiting: 'Mabadiliko {n} yanasubiri',
     syncStatusFailedRetry: 'Imeshindwa - Jaribu tena',
     estimatedUntilSynced: 'makadirio hadi isawazishwe',
+    pendingOfflineSyncBadge: 'Imepangwa nje ya mtandao · Itasawazishwa mtandaoni',
+    pendingOfflineQtyTag: '+{n} inasubiri kusawazishwa',
+    pendingOfflineScansSectionTitle: 'Bidhaa Zinazosubiri Mtandao (Zitasawazishwa kiotomatiki)',
+    pendingOfflineWaitingCatalogNote:
+      'Imehifadhiwa nje ya mtandao — maelezo na bei zitasawazishwa ukirejea mtandaoni.',
 
     // Buy Again & Favourites Shortcut (Swahili)
     buyAgainBtn: 'Nunua tena',

@@ -328,10 +328,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
 // Public Mobile App Configuration Endpoint (returns zero secrets or user PII)
 app.get('/api/v1/app-config', (_req, res) => {
+  const rawMaintenance = (process.env.MOBILE_MAINTENANCE_MESSAGE || '').trim();
+  const normalizedMaintenance = ['none', 'null', 'false', 'off'].includes(rawMaintenance.toLowerCase())
+    ? ''
+    : rawMaintenance;
   const payload: MobileAppConfig = {
     minSupportedAppVersion: process.env.MOBILE_MIN_APP_VERSION?.trim() || '1.0.0',
     currentAppVersion: process.env.MOBILE_CURRENT_APP_VERSION?.trim() || '1.0.0',
-    maintenanceMessage: process.env.MOBILE_MAINTENANCE_MESSAGE?.trim() || '',
+    maintenanceMessage: normalizedMaintenance,
     supportedLanguages: ['en', 'sw'],
     privacyVersion: LEGAL_DOCUMENTS_VERSION,
     termsVersion: LEGAL_DOCUMENTS_VERSION,
@@ -5540,6 +5544,29 @@ app.post('/api/shopper/cart/sync', (req, res) => {
   const safeBudgetLimit =
     parsedBudget !== null && Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : null;
 
+  const isAppendMode = payload.syncMode === 'append';
+  const mergeItemsIntoList = (
+    targetItems: CartItem[],
+    incomingItems: CartItem[],
+    matchByAdder: boolean
+  ) => {
+    for (const inc of incomingItems) {
+      const incAdder = inc.addedByUserId || callerId;
+      const existing = targetItems.find(
+        (it) =>
+          it.barcode === inc.barcode &&
+          (!matchByAdder || (it.addedByUserId || serverCart!.shopperId) === incAdder)
+      );
+      if (existing) {
+        existing.quantity += inc.quantity;
+        existing.effectiveTotal = existing.lockedPrice * existing.quantity;
+        existing.scannedAt = inc.scannedAt || existing.scannedAt;
+      } else {
+        targetItems.push(inc);
+      }
+    }
+  };
+
   if (!serverCart) {
     serverCart = {
       id: requestedCartId && !String(requestedCartId).startsWith('offline-cart-')
@@ -5573,11 +5600,27 @@ app.post('/api/shopper/cart/sync', (req, res) => {
       const mySynced = normalizeSyncedItems(payload.items).filter(
         (it) => !it.addedByUserId || it.addedByUserId === callerId
       );
-      serverCart.items = [...othersItems, ...mySynced];
+      if (isAppendMode) {
+        const myExisting = serverCart.items.filter(
+          (it) => (it.addedByUserId || serverCart!.shopperId) === callerId
+        );
+        mergeItemsIntoList(myExisting, mySynced, false);
+        serverCart.items = [...othersItems, ...myExisting];
+      } else {
+        serverCart.items = [...othersItems, ...mySynced];
+      }
     }
     serverCart.syncedAt = new Date().toISOString();
   } else {
-    if (Array.isArray(payload.items)) serverCart.items = normalizeSyncedItems(payload.items);
+    if (Array.isArray(payload.items)) {
+      const normalized = normalizeSyncedItems(payload.items);
+      if (isAppendMode) {
+        const isShared = Boolean(serverCart.sharedMembers && serverCart.sharedMembers.length > 1);
+        mergeItemsIntoList(serverCart.items, normalized, isShared);
+      } else {
+        serverCart.items = normalized;
+      }
+    }
     if (payload.budgetLimit !== undefined) serverCart.budgetLimit = safeBudgetLimit;
     serverCart.status = safeClientStatus;
     if (safeClientStatus === 'locked') {
@@ -6034,8 +6077,11 @@ function enrichListItemFromBranch(
   rawItem: {
     barcode?: string;
     productName: string;
+    name?: string;
     category?: string;
     quantity?: number;
+    completed?: boolean;
+    checked?: boolean;
     aisle?: string;
     shelf?: string;
     estimatedPrice?: number;
@@ -6066,10 +6112,10 @@ function enrichListItemFromBranch(
   return {
     id: `li_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     barcode: rawItem.barcode || product?.barcode,
-    productName: product?.name || rawItem.productName,
+    productName: product?.name || rawItem.productName || rawItem.name || 'Item',
     category: resolvedCategory || undefined,
     quantity: Math.max(1, Math.round(Number(rawItem.quantity) || 1)),
-    completed: false,
+    completed: Boolean(rawItem.completed ?? rawItem.checked),
     aisle: resolvedAisle || undefined,
     shelf: resolvedShelf || undefined,
     estimatedPrice: bp?.priceOverride ?? product?.basePrice ?? rawItem.estimatedPrice ?? 0,
@@ -6189,8 +6235,9 @@ app.post('/api/shopper/shopping-lists', (req, res) => {
       enrichListItemFromBranch(
         {
           barcode: it.barcode,
-          productName: it.productName || 'Item',
+          productName: it.productName || it.name || 'Item',
           quantity: it.quantity || 1,
+          completed: Boolean(it.completed ?? it.checked),
           aisle: it.aisle,
           shelf: it.shelf,
           estimatedPrice: it.estimatedPrice,
@@ -6269,7 +6316,15 @@ app.put('/api/shopper/shopping-lists/:id', (req, res) => {
     list.title = title.trim();
   }
   if (items !== undefined && Array.isArray(items)) {
-    list.items = items;
+    list.items = items
+      .filter((it: any) => it && typeof it === 'object')
+      .map((it: any) => ({
+        ...it,
+        id: typeof it.id === 'string' && it.id ? it.id : `li_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        productName: String(it.productName || it.name || 'Item').trim() || 'Item',
+        quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
+        completed: Boolean(it.completed ?? it.checked),
+      }));
   }
   if (canEdit !== undefined && isOwner) {
     list.canEdit = Boolean(canEdit);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, ChildProcess } from 'node:child_process';
+import { spawn, execSync, ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -134,6 +134,10 @@ async function runTests() {
   };
 
   try {
+    if (!fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))) {
+      console.log('Building frontend dist bundle for production SPA verification...');
+      execSync('npm run build', { cwd: process.cwd(), stdio: 'inherit' });
+    }
     const mailPort = await startMockEmailServer();
     serverProc = spawn('npx', ['tsx', 'server.ts'], {
       cwd: process.cwd(),

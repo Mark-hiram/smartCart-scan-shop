@@ -79,6 +79,7 @@ export const CashierView: React.FC = () => {
   const [branchProducts, setBranchProducts] = useState<any[]>([]);
   const [stockSearchTerm, setStockSearchTerm] = useState('');
   const [editProductModal, setEditProductModal] = useState<any>(null);
+  const [editProductError, setEditProductError] = useState<string | null>(null);
 
   // Promotions State
   const [promotions, setPromotions] = useState<Promotion[]>([]);
@@ -168,16 +169,24 @@ export const CashierView: React.FC = () => {
   // Toggle item checkmark
   const handleToggleItemCheck = async (item: CartItem) => {
     if (!activeCart) return;
-    const newChecked = !item.verifiedByCashier;
+    const previousChecked = item.verifiedByCashier;
+    const newChecked = !previousChecked;
+    setErrorMsg(null);
 
     // Optimistic UI update
-    const updatedItems = activeCart.items.map((i) =>
-      i.id === item.id ? { ...i, verifiedByCashier: newChecked } : i
+    setActiveCart((prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.map((i) =>
+              i.id === item.id ? { ...i, verifiedByCashier: newChecked } : i
+            ),
+          }
+        : prev
     );
-    setActiveCart({ ...activeCart, items: updatedItems });
 
     try {
-      await fetch('/api/cashier/toggle-check', {
+      const res = await fetch('/api/cashier/toggle-check', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -189,7 +198,33 @@ export const CashierView: React.FC = () => {
           checked: newChecked,
         }),
       });
-    } catch (e) {}
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setActiveCart((prev) =>
+          prev
+            ? {
+                ...prev,
+                items: prev.items.map((i) =>
+                  i.id === item.id ? { ...i, verifiedByCashier: previousChecked } : i
+                ),
+              }
+            : prev
+        );
+        setErrorMsg(data?.error || 'Could not update item verification state.');
+      }
+    } catch {
+      setActiveCart((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((i) =>
+                i.id === item.id ? { ...i, verifiedByCashier: previousChecked } : i
+              ),
+            }
+          : prev
+      );
+      setErrorMsg('Network error updating item verification state.');
+    }
   };
 
   // Flag mismatch
@@ -282,6 +317,7 @@ export const CashierView: React.FC = () => {
   const handleSaveStockPrice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editProductModal || !branch) return;
+    setEditProductError(null);
     try {
       const res = await fetch('/api/owner/branch-product-override', {
         method: 'POST',
@@ -300,13 +336,16 @@ export const CashierView: React.FC = () => {
         }),
       });
       if (res.ok) {
+        setEditProductError(null);
         setEditProductModal(null);
         loadBranchProducts();
       } else {
-        const err = await res.json();
-        alert(err.error || t.permissionDenied);
+        const err = await res.json().catch(() => null);
+        setEditProductError(err?.error || t.permissionDenied);
       }
-    } catch (e) {}
+    } catch {
+      setEditProductError('Network error saving product update.');
+    }
   };
 
   const verifiedItemsCount = activeCart?.items.filter((i) => i.verifiedByCashier).length || 0;
@@ -1074,7 +1113,10 @@ export const CashierView: React.FC = () => {
               </h3>
               <button
                 type="button"
-                onClick={() => setEditProductModal(null)}
+                onClick={() => {
+                  setEditProductError(null);
+                  setEditProductModal(null);
+                }}
                 aria-label="Close"
                 className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
               >
@@ -1084,6 +1126,11 @@ export const CashierView: React.FC = () => {
 
             <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
               <form onSubmit={handleSaveStockPrice} className="space-y-3">
+                {editProductError && (
+                  <div role="alert" className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                    {editProductError}
+                  </div>
+                )}
                 <div>
                   <label className="text-xs font-semibold block mb-1">Stock Level</label>
                   <input
@@ -1146,7 +1193,10 @@ export const CashierView: React.FC = () => {
                 <div className="flex gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setEditProductModal(null)}
+                    onClick={() => {
+                      setEditProductError(null);
+                      setEditProductModal(null);
+                    }}
                     className="flex-1 py-2.5 rounded-xl border text-xs font-semibold"
                   >
                     {t.cancel}

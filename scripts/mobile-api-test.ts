@@ -334,6 +334,20 @@ async function runTests() {
       assert.equal(addRes.status, 200);
       assert.equal(addRes.data.finalTotal, 290);
 
+      // Offline delta append merge must preserve existing online items instead of replacing them
+      const syncAppendRes = await api(baseUrlA, '/api/v1/shopper/cart/sync', {
+        method: 'POST',
+        token: mobileToken,
+        body: JSON.stringify({
+          branchId,
+          cartId: addRes.data.id,
+          syncMode: 'append',
+          items: [{ barcode: bcMilk, quantity: 1 }],
+        }),
+      });
+      assert.equal(syncAppendRes.status, 200);
+      assert.equal(syncAppendRes.data.finalTotal, 435);
+
       const loyRes = await api(baseUrlA, '/api/v1/shopper/loyalty-points', { token: mobileToken });
       assert.equal(loyRes.status, 200);
       assert.equal(typeof loyRes.data.totalPoints, 'number');
@@ -598,6 +612,7 @@ async function runTests() {
         TRUST_PROXY: '1',
         SESSION_HOURS: '0.0001',
         MOBILE_ALLOWED_ORIGINS: 'https://trusted-mobile.smartcart.ke',
+        MOBILE_MAINTENANCE_MESSAGE: 'none',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -640,6 +655,10 @@ async function runTests() {
       });
       assert.equal(refused.status, 403);
       assert.equal(refused.headers.get('access-control-allow-origin'), null);
+
+      const noneMsgCfg = await api(baseUrlB, '/api/v1/app-config');
+      assert.equal(noneMsgCfg.status, 200);
+      assert.equal(noneMsgCfg.data.maintenanceMessage, '');
     });
 
     console.log('\n[mobile-api-test] Finished.');

@@ -61,6 +61,16 @@ void main() {
       ),
       isOffline: true,
       pendingOfflineCount: 2,
+      pendingOfflineActions: [
+        QueuedScanAction(
+          id: 1,
+          branchId: 'br_1',
+          cartId: 'cart_1',
+          barcode: '6161100002028',
+          quantity: 2,
+          createdAt: '2026-12-11T12:00:00Z',
+        ),
+      ],
       cart: Cart(
         id: 'cart_1',
         shortCode: 'SC-4420',
@@ -109,11 +119,12 @@ void main() {
     );
 
     expect(find.textContaining('estimated until synced'), findsWidgets);
+    expect(find.textContaining('Queued offline · Auto-syncs online'), findsOneWidget);
     expect(find.text('KES 150.00'), findsOneWidget);
     expect(find.text('Near budget'), findsOneWidget);
   });
 
-  testWidgets('CartScreen shows server total, coupon till disclaimer, and no-payment notice', (tester) async {
+  testWidgets('CartScreen shows server total, coupon till disclaimer, and offline badge', (tester) async {
     const initialState = ShoppingState(
       selectedBranch: Branch(
         id: 'br_1',
@@ -123,6 +134,17 @@ void main() {
         address: 'Woodvale Grove',
         isActive: true,
       ),
+      pendingOfflineCount: 1,
+      pendingOfflineActions: [
+        QueuedScanAction(
+          id: 2,
+          branchId: 'br_1',
+          cartId: 'cart_1',
+          barcode: '6161100001014',
+          quantity: 1,
+          createdAt: '2026-12-11T12:05:00Z',
+        ),
+      ],
       cart: Cart(
         id: 'cart_1',
         shortCode: 'SC-4420',
@@ -171,6 +193,7 @@ void main() {
 
     expect(find.text('Fresh Milk 1L'), findsOneWidget);
     expect(find.text('KES 270.00'), findsOneWidget);
+    expect(find.textContaining('Queued offline · Auto-syncs online'), findsOneWidget);
     expect(find.textContaining('Coupons are applied by the cashier at the till.'), findsOneWidget);
     expect(find.textContaining('No payment is taken in this app.'), findsOneWidget);
     expect(find.textContaining('Over budget'), findsOneWidget);

@@ -81,8 +81,14 @@ class _CartScreenState extends ConsumerState<CartScreen> {
               if (shopping.cart != null && !shopping.cart!.isSharedMember) ...[
                 ElevatedButton(
                   onPressed: () async {
-                    final code = await ref.read(shoppingProvider.notifier).shareCart();
-                    setModalState(() => inviteCode = code);
+                    try {
+                      final code = await ref.read(shoppingProvider.notifier).shareCart();
+                      setModalState(() => inviteCode = code);
+                    } catch (e) {
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+                      }
+                    }
                   },
                   child: const Text('Generate family invite code'),
                 ),
@@ -186,7 +192,7 @@ class _CartScreenState extends ConsumerState<CartScreen> {
               onSyncTap: () => ref.read(shoppingProvider.notifier).syncOfflineQueue(),
             ),
           Expanded(
-            child: cart == null || cart.items.isEmpty
+            child: (cart == null || cart.items.isEmpty) && shopping.pendingOfflineActions.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
@@ -209,50 +215,87 @@ class _CartScreenState extends ConsumerState<CartScreen> {
                 : ListView(
                     padding: const EdgeInsets.all(16),
                     children: [
-                      if (cart.budgetSummary != null && cart.budgetSummary!.limit > 0)
+                      if (cart?.budgetSummary != null && cart!.budgetSummary!.limit > 0)
                         _BudgetCard(summary: cart.budgetSummary!),
-                      ...cart.items.map(
-                        (item) => Card(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          child: ListTile(
-                            title: Text(item.name, style: const TextStyle(fontWeight: FontWeight.w800)),
-                            subtitle: Text(
-                              '${MoneyFormatter.formatKes(item.lockedPrice)} each'
-                              '${item.addedByName != null ? ' • Added by ${item.addedByName}' : ''}',
+                      if (cart != null)
+                        ...cart.items.map((item) {
+                          final pendingQty = shopping.pendingOfflineActions
+                              .where((op) => op.barcode == item.barcode)
+                              .fold<int>(0, (sum, op) => sum + op.quantity);
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            child: ListTile(
+                              title: Text(item.name, style: const TextStyle(fontWeight: FontWeight.w800)),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${MoneyFormatter.formatKes(item.lockedPrice)} each'
+                                    '${item.addedByName != null ? ' • Added by ${item.addedByName}' : ''}',
+                                  ),
+                                  if (pendingQty > 0)
+                                    PendingOfflineSyncBadge(
+                                      strings: s,
+                                      queuedQuantity: pendingQty,
+                                    ),
+                                ],
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.remove_circle_outline_rounded),
+                                    tooltip: 'Decrease quantity for ${item.name}',
+                                    onPressed: item.isOwnItem
+                                        ? () => ref
+                                            .read(shoppingProvider.notifier)
+                                            .updateItemQuantity(item.id, item.quantity - 1)
+                                        : null,
+                                  ),
+                                  Text('${item.quantity}', style: const TextStyle(fontWeight: FontWeight.w800)),
+                                  IconButton(
+                                    icon: const Icon(Icons.add_circle_outline_rounded),
+                                    tooltip: 'Increase quantity for ${item.name}',
+                                    onPressed: item.isOwnItem
+                                        ? () => ref
+                                            .read(shoppingProvider.notifier)
+                                            .updateItemQuantity(item.id, item.quantity + 1)
+                                        : null,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    MoneyFormatter.formatKes(item.effectiveTotal),
+                                    style: const TextStyle(fontWeight: FontWeight.w900),
+                                  ),
+                                ],
+                              ),
                             ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.remove_circle_outline_rounded),
-                                  tooltip: 'Decrease quantity for ${item.name}',
-                                  onPressed: item.isOwnItem
-                                      ? () => ref
-                                          .read(shoppingProvider.notifier)
-                                          .updateItemQuantity(item.id, item.quantity - 1)
-                                      : null,
+                          );
+                        }),
+                      ...shopping.pendingOfflineActions
+                          .where(
+                            (op) =>
+                                cart == null ||
+                                !cart.items.any((it) => it.barcode == op.barcode),
+                          )
+                          .map(
+                            (pending) => Card(
+                              margin: const EdgeInsets.only(bottom: 10),
+                              child: ListTile(
+                                leading: const Icon(Icons.qr_code_2_rounded, color: SmartCartColors.warning),
+                                title: Text(pending.barcode, style: const TextStyle(fontWeight: FontWeight.w800)),
+                                subtitle: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('Qty: ${pending.quantity} • ${s.estimatedUntilSynced}'),
+                                    PendingOfflineSyncBadge(strings: s),
+                                  ],
                                 ),
-                                Text('${item.quantity}', style: const TextStyle(fontWeight: FontWeight.w800)),
-                                IconButton(
-                                  icon: const Icon(Icons.add_circle_outline_rounded),
-                                  tooltip: 'Increase quantity for ${item.name}',
-                                  onPressed: item.isOwnItem
-                                      ? () => ref
-                                          .read(shoppingProvider.notifier)
-                                          .updateItemQuantity(item.id, item.quantity + 1)
-                                      : null,
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  MoneyFormatter.formatKes(item.effectiveTotal),
-                                  style: const TextStyle(fontWeight: FontWeight.w900),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
+                      if (cart != null && cart.items.isNotEmpty) ...[
+                        const SizedBox(height: 8),
                       Card(
                         child: Padding(
                           padding: const EdgeInsets.all(14),
@@ -353,6 +396,7 @@ class _CartScreenState extends ConsumerState<CartScreen> {
                         icon: const Icon(Icons.qr_code_2_rounded),
                         label: Text(s.finishShopping),
                       ),
+                      ],
                     ],
                   ),
           ),

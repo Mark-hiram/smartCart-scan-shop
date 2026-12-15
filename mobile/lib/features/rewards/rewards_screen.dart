@@ -50,12 +50,80 @@ class _RewardsScreenState extends ConsumerState<RewardsScreen> {
       );
       return;
     }
+
+    final availableSizes = reward.inStockSizes;
+    if (reward.sizes.isNotEmpty && availableSizes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This reward is currently out of stock.')),
+      );
+      return;
+    }
+
+    String? selectedSize = availableSizes.isNotEmpty ? availableSizes.first : null;
+    String? selectedColor = reward.colors.isNotEmpty ? reward.colors.first : null;
+
+    if (availableSizes.length > 1 || reward.colors.length > 1) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setModalState) => AlertDialog(
+            title: Text('Redeem ${reward.title}'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (availableSizes.isNotEmpty) ...[
+                  const Text('Select size', style: TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    children: availableSizes
+                        .map(
+                          (sz) => ChoiceChip(
+                            label: Text(sz),
+                            selected: selectedSize == sz,
+                            onSelected: (_) => setModalState(() => selectedSize = sz),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+                if (reward.colors.length > 1) ...[
+                  const SizedBox(height: 12),
+                  const Text('Select colour', style: TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    children: reward.colors
+                        .map(
+                          (clr) => ChoiceChip(
+                            label: Text(clr),
+                            selected: selectedColor == clr,
+                            onSelected: (_) => setModalState(() => selectedColor = clr),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Confirm')),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true) return;
+    }
+
     try {
       await ref.read(apiClientProvider).redeemReward(
             rewardId: reward.id,
             branchId: branchId,
             contactPhone: phone,
-            size: reward.requiresSize ? 'M' : null,
+            size: selectedSize,
+            color: selectedColor,
           );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

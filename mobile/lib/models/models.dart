@@ -16,10 +16,15 @@ class AppConfigData {
   final String termsVersion;
 
   factory AppConfigData.fromJson(Map<String, dynamic> json) {
+    final rawMaintenance = (json['maintenanceMessage'] ?? '').toString().trim();
+    final maintenance = const {'none', 'null', 'false', 'off'}
+            .contains(rawMaintenance.toLowerCase())
+        ? ''
+        : rawMaintenance;
     return AppConfigData(
       minSupportedAppVersion: (json['minSupportedAppVersion'] ?? '1.0.0').toString(),
       currentAppVersion: (json['currentAppVersion'] ?? '1.0.0').toString(),
-      maintenanceMessage: (json['maintenanceMessage'] ?? '').toString(),
+      maintenanceMessage: maintenance,
       supportedLanguages: (json['supportedLanguages'] as List<dynamic>? ?? ['en', 'sw'])
           .map((e) => e.toString())
           .toList(),
@@ -158,11 +163,16 @@ class PromotionBadge {
   final double value;
 
   factory PromotionBadge.fromJson(Map<String, dynamic> json) {
+    final val = (json['value'] as num?)?.toDouble() ??
+        (json['discountPercent'] as num?)?.toDouble() ??
+        (json['fixedPrice'] as num?)?.toDouble() ??
+        (json['bundlePrice'] as num?)?.toDouble() ??
+        0;
     return PromotionBadge(
       id: (json['id'] ?? '').toString(),
-      title: (json['title'] ?? json['label'] ?? 'Offer').toString(),
-      discountType: (json['discountType'] ?? '').toString(),
-      value: (json['value'] as num?)?.toDouble() ?? 0,
+      title: (json['title'] ?? json['label'] ?? json['name'] ?? 'Offer').toString(),
+      discountType: (json['discountType'] ?? json['type'] ?? '').toString(),
+      value: val,
     );
   }
 }
@@ -259,13 +269,19 @@ class PriceCheckResult {
 
   factory PriceCheckResult.fromJson(Map<String, dynamic> json) {
     final prodJson = (json['product'] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    final topPromo = json['activePromotion'];
+    final enrichedProdJson = (prodJson['activePromotion'] == null && topPromo is Map<String, dynamic>)
+        ? <String, dynamic>{...prodJson, 'activePromotion': topPromo}
+        : prodJson;
     final comps = (json['compareBranches'] as List<dynamic>? ?? <dynamic>[])
         .whereType<Map<String, dynamic>>()
         .map(BranchPriceComparison.fromJson)
         .toList();
     return PriceCheckResult(
-      product: BranchProduct.fromJson(prodJson),
-      branchPrice: (json['branchPrice'] as num?)?.toDouble() ?? 0,
+      product: BranchProduct.fromJson(enrichedProdJson),
+      branchPrice: (json['branchPrice'] as num?)?.toDouble() ??
+          (json['effectivePrice'] as num?)?.toDouble() ??
+          0,
       finalPrice: (json['finalPrice'] as num?)?.toDouble() ?? 0,
       compareBranches: comps,
     );
@@ -404,7 +420,8 @@ class Cart {
       budgetSummary: budgetJson is Map<String, dynamic>
           ? BudgetSummary.fromJson(budgetJson)
           : null,
-      shareInviteCode: json['shareInviteCode']?.toString(),
+      shareInviteCode:
+          json['sharedInviteCode']?.toString() ?? json['shareInviteCode']?.toString(),
       isSharedMember: json['isSharedMember'] == true,
     );
   }
@@ -427,7 +444,9 @@ class CartFinishSummary {
     return CartFinishSummary(
       itemCount: (json['itemCount'] as num?)?.toInt() ?? 0,
       finalTotal: (json['finalTotal'] as num?)?.toDouble() ?? 0,
-      estimatedPoints: (json['estimatedPoints'] as num?)?.toInt() ?? 0,
+      estimatedPoints: (json['estimatedPoints'] as num?)?.toInt() ??
+          (json['loyaltyEarnedOnCart'] as num?)?.toInt() ??
+          0,
       noPaymentInApp: json['noPaymentInApp'] != false,
     );
   }
@@ -461,6 +480,8 @@ class CouponOffer {
     required this.value,
     this.minSpendKes,
     this.expiresAt,
+    this.titleEn,
+    this.titleSw,
   });
 
   final String id;
@@ -470,16 +491,33 @@ class CouponOffer {
   final double value;
   final double? minSpendKes;
   final String? expiresAt;
+  final String? titleEn;
+  final String? titleSw;
+
+  String localizedTitle(String languageCode) {
+    if (languageCode == 'sw' && titleSw != null && titleSw!.isNotEmpty) {
+      return titleSw!;
+    }
+    if (titleEn != null && titleEn!.isNotEmpty) {
+      return titleEn!;
+    }
+    return description;
+  }
 
   factory CouponOffer.fromJson(Map<String, dynamic> json) {
+    final en = json['titleEn']?.toString();
+    final sw = json['titleSw']?.toString();
     return CouponOffer(
       id: (json['id'] ?? '').toString(),
       code: (json['code'] ?? '').toString(),
-      description: (json['description'] ?? json['title'] ?? '').toString(),
-      discountType: (json['discountType'] ?? '').toString(),
+      description: (json['description'] ?? json['title'] ?? en ?? sw ?? '').toString(),
+      discountType: (json['discountType'] ?? json['type'] ?? '').toString(),
       value: (json['value'] as num?)?.toDouble() ?? 0,
-      minSpendKes: (json['minSpendKes'] as num?)?.toDouble(),
-      expiresAt: json['expiresAt']?.toString(),
+      minSpendKes: (json['minSpendKes'] as num?)?.toDouble() ??
+          (json['minCartTotalKes'] as num?)?.toDouble(),
+      expiresAt: (json['expiresAt'] ?? json['endDate'])?.toString(),
+      titleEn: en,
+      titleSw: sw,
     );
   }
 }
@@ -514,21 +552,21 @@ class ShoppingListItem {
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'name': name,
+        'productName': name,
         if (barcode != null) 'barcode': barcode,
         if (aisle != null) 'aisle': aisle,
         'quantity': quantity,
-        'checked': checked,
+        'completed': checked,
       };
 
   factory ShoppingListItem.fromJson(Map<String, dynamic> json) {
     return ShoppingListItem(
       id: (json['id'] ?? '').toString(),
-      name: (json['name'] ?? '').toString(),
+      name: (json['productName'] ?? json['name'] ?? '').toString(),
       barcode: json['barcode']?.toString(),
       aisle: json['aisle']?.toString(),
       quantity: (json['quantity'] as num?)?.toInt() ?? 1,
-      checked: json['checked'] == true,
+      checked: (json['completed'] ?? json['checked']) == true,
     );
   }
 }
@@ -603,10 +641,22 @@ class LoyaltyTransaction {
   final String createdAt;
 
   factory LoyaltyTransaction.fromJson(Map<String, dynamic> json) {
+    final supermarketName = json['supermarketName']?.toString();
+    final shortCode = json['shortCode']?.toString();
+    final fallbackStoreLabel = supermarketName != null && supermarketName.isNotEmpty
+        ? '$supermarketName${shortCode != null && shortCode.isNotEmpty ? ' • $shortCode' : ''}'
+        : null;
+    final rawReason = json['reason']?.toString() ?? json['description']?.toString();
     return LoyaltyTransaction(
       id: (json['id'] ?? '').toString(),
-      points: (json['points'] as num?)?.toInt() ?? (json['delta'] as num?)?.toInt() ?? 0,
-      reason: (json['reason'] ?? json['description'] ?? 'Points activity').toString(),
+      points: (json['points'] as num?)?.toInt() ??
+          (json['delta'] as num?)?.toInt() ??
+          (json['pointsEarned'] as num?)?.toInt() ??
+          (json['amount'] as num?)?.toInt() ??
+          0,
+      reason: (rawReason != null && rawReason.isNotEmpty)
+          ? rawReason
+          : (fallbackStoreLabel ?? 'Points activity'),
       createdAt: (json['createdAt'] ?? '').toString(),
     );
   }
@@ -646,6 +696,9 @@ class RewardItem {
     required this.pointsCost,
     required this.available,
     required this.requiresSize,
+    this.sizes = const [],
+    this.colors = const [],
+    this.stockBySize = const {},
   });
 
   final String id;
@@ -654,15 +707,45 @@ class RewardItem {
   final int pointsCost;
   final bool available;
   final bool requiresSize;
+  final List<String> sizes;
+  final List<String> colors;
+  final Map<String, int> stockBySize;
+
+  List<String> get inStockSizes {
+    if (stockBySize.isEmpty) return sizes;
+    return sizes.where((s) => (stockBySize[s] ?? 0) > 0).toList();
+  }
 
   factory RewardItem.fromJson(Map<String, dynamic> json) {
+    final parsedSizes = (json['sizes'] as List<dynamic>? ?? <dynamic>[])
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final parsedColors = (json['colors'] as List<dynamic>? ?? <dynamic>[])
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final stockMap = <String, int>{};
+    final rawStock = json['stockBySize'];
+    if (rawStock is Map) {
+      rawStock.forEach((key, value) {
+        if (key != null && value is num) {
+          stockMap[key.toString()] = value.toInt();
+        }
+      });
+    }
+    final statusOk = json['status'] == null || json['status'] == 'active';
+    final hasStock = stockMap.isEmpty || stockMap.values.any((qty) => qty > 0);
     return RewardItem(
       id: (json['id'] ?? '').toString(),
       title: (json['title'] ?? json['name'] ?? '').toString(),
       description: (json['description'] ?? '').toString(),
       pointsCost: (json['pointsCost'] as num?)?.toInt() ?? 0,
-      available: json['available'] != false,
-      requiresSize: json['requiresSize'] == true,
+      available: (json['available'] != false) && statusOk && hasStock,
+      requiresSize: json['requiresSize'] == true || parsedSizes.isNotEmpty,
+      sizes: parsedSizes,
+      colors: parsedColors,
+      stockBySize: stockMap,
     );
   }
 }
