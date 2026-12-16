@@ -18,6 +18,7 @@ import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import { ShopperRewardsView } from '../components/ShopperRewardsView';
 import { RecentScans, PendingOfflineScanSummary } from '../components/RecentScans';
 import { ShopperAccountModal } from '../components/ShopperAccountModal';
+import { StoreInfoModal } from '../components/StoreInfoModal';
 import { ParsedVoiceCommand } from '../utils/voiceCommands';
 import { triggerPriceCheckHaptic, triggerScanSuccessHaptic } from '../utils/haptics';
 import {
@@ -32,6 +33,9 @@ import {
   loadOfflineBranchProducts,
   saveOfflineShoppingLists,
   loadOfflineShoppingLists,
+  saveOfflineFinishedReceipts,
+  loadOfflineFinishedReceipts,
+  upsertOfflineFinishedReceipt,
   isNetworkOfflineError,
   isRetryableHttpStatus,
   fetchWithTimeout,
@@ -45,6 +49,16 @@ import {
   formatAisleDisplayLabel,
   groupAndOrderShoppingListItems,
 } from '../utils/shoppingHelpers';
+import {
+  buildShoppingListShareText,
+  buildCartShareText,
+  buildWhatsAppShareUrl,
+  shareTextViaWebShare,
+} from '../utils/shareUtils';
+import {
+  downloadReceiptPdfFile,
+  receiptFromTransactionReceipt,
+} from '../utils/receiptPdf';
 import QRCode from 'qrcode';
 import {
   EnrichedProduct,
@@ -65,6 +79,7 @@ import {
   RecentScanItem,
   ShopperSearchProduct,
   BuyAgainResponse,
+  CartReceiptData,
 } from '../types';
 import {
   ShoppingBag,
@@ -105,6 +120,7 @@ import {
   Award,
   ArrowLeft,
   ShieldAlert,
+  FileDown,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 
@@ -162,6 +178,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   } | null>(null);
   const [recentScans, setRecentScans] = useState<RecentScanItem[]>([]);
   const [isAccountPrivacyOpen, setIsAccountPrivacyOpen] = useState(false);
+  const [isStoreInfoModalOpen, setIsStoreInfoModalOpen] = useState(false);
 
   // Budget limit & default budget state
   const [budgetInput, setBudgetInput] = useState<string>('');
@@ -178,6 +195,12 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
   const [history, setHistory] = useState<Cart[]>([]);
   const [receipts, setReceipts] = useState<TransactionReceipt[]>([]);
   const [isLoadingReceipts, setIsLoadingReceipts] = useState(false);
+  const [usingOfflineReceiptsCache, setUsingOfflineReceiptsCache] = useState(false);
+  const [receiptIncludeCartCodeMap, setReceiptIncludeCartCodeMap] = useState<Record<string, boolean>>({});
+  const [whatsAppListFallbackHref, setWhatsAppListFallbackHref] = useState<string | null>(null);
+  const [whatsAppReceiptFallbackMap, setWhatsAppReceiptFallbackMap] = useState<Record<string, string>>({});
+  const [downloadingReceiptId, setDownloadingReceiptId] = useState<string | null>(null);
+  const [receiptPdfMessageMap, setReceiptPdfMessageMap] = useState<Record<string, string>>({});
   const [receiptSearch, setReceiptSearch] = useState('');
   const [expandedReceiptIds, setExpandedReceiptIds] = useState<Record<string, boolean>>({});
   const [productHistory, setProductHistory] = useState<ProductHistoryEntry[]>([]);
@@ -265,6 +288,10 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     cartRef.current = cart;
     onShopperActivityChange?.({ cart, lastClosedCartId });
   }, [cart, lastClosedCartId]);
+
+  useEffect(() => {
+    setWhatsAppListFallbackHref(null);
+  }, [selectedList?.id]);
 
   const showScanError = (msg: string) => {
     setScanErrorNotice(msg);
@@ -615,10 +642,22 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     }
   };
 
-  // Fetch completed/verified transaction receipts for logged-in shopper
+  // Fetch completed/verified transaction receipts for logged-in shopper (with offline device cache)
   const loadReceipts = async () => {
+    const cached = await loadOfflineFinishedReceipts(currentCallerId);
     if (!user || !token) {
       setReceipts([]);
+      setUsingOfflineReceiptsCache(false);
+      return;
+    }
+    if (cached && cached.length > 0) {
+      setReceipts((prev) => (prev.length === 0 ? cached : prev));
+    }
+    if (!navigator.onLine) {
+      if (cached) {
+        setReceipts(cached);
+        setUsingOfflineReceiptsCache(true);
+      }
       return;
     }
     setIsLoadingReceipts(true);
@@ -628,9 +667,21 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
       });
       if (res.ok) {
         const data = await res.json();
-        setReceipts(Array.isArray(data?.receipts) ? data.receipts : []);
+        const serverList = Array.isArray(data?.receipts) ? (data.receipts as TransactionReceipt[]) : [];
+        // Merge any locked offline-finished carts waiting to sync so receipts remain available on device
+        const pendingLocal = (cached || []).filter(
+          (c) => c.status === 'locked' && !serverList.some((s) => s.id === c.id)
+        );
+        const merged = [...pendingLocal, ...serverList];
+        setReceipts(merged);
+        setUsingOfflineReceiptsCache(false);
+        await saveOfflineFinishedReceipts(currentCallerId, merged);
       }
-    } catch (e) {
+    } catch {
+      if (cached) {
+        setReceipts(cached);
+        setUsingOfflineReceiptsCache(true);
+      }
     } finally {
       setIsLoadingReceipts(false);
     }
@@ -751,6 +802,14 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           onCartFinished: (closedCart, summary) => {
             setLastClosedCartId(closedCart.id);
             setCart(null);
+            void upsertOfflineFinishedReceipt(callerIdSnapshot, {
+              ...closedCart,
+              supermarketName: summary?.supermarketName || supermarket?.name || 'Supermarket',
+              branchName: summary?.branchName || branch?.name || 'Branch',
+              itemCount:
+                summary?.itemCount ??
+                closedCart.items.reduce((s, it) => s + (it.quantity || 1), 0),
+            });
             if (summary && onOfflineFinishSynced) {
               onOfflineFinishSynced(summary);
             }
@@ -1738,6 +1797,13 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     const finishOffline = async () => {
       const closedSnapshot = { ...cart, status: 'locked' as const, finishedAt: new Date().toISOString() };
       await saveOfflineCartSnapshot(branchKey, currentCallerId, closedSnapshot);
+      const localItemCount = closedSnapshot.items.reduce((s, it) => s + (it.quantity || 1), 0);
+      await upsertOfflineFinishedReceipt(currentCallerId, {
+        ...closedSnapshot,
+        supermarketName: supermarket?.name || 'Supermarket',
+        branchName: branch?.name || 'Branch',
+        itemCount: localItemCount,
+      });
       const existingQueue = await getOfflineQueue(branchKey, currentCallerId);
       const alreadyQueuedFinish = existingQueue.some((op) => op.action === 'finish_cart');
       if (!alreadyQueuedFinish) {
@@ -1774,8 +1840,19 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         setLastClosedCartId(closedCart.id);
         setCart(null);
         await saveOfflineCartSnapshot(branchKey, currentCallerId, closedCart);
+        await upsertOfflineFinishedReceipt(currentCallerId, {
+          ...closedCart,
+          supermarketName: data.summary.supermarketName || supermarket?.name || 'Supermarket',
+          branchName: data.summary.branchName || branch?.name || 'Branch',
+          itemCount:
+            data.summary.itemCount ??
+            closedCart.items.reduce((s, it) => s + (it.quantity || 1), 0),
+        });
         void loadLoyaltyPoints();
         void loadHistory();
+        if (user && token) {
+          void loadReceipts();
+        }
         setShowFinishConfirmModal(false);
         setIsFinishingCart(false);
         onShowGoodbye?.({
@@ -3377,9 +3454,9 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
       {/* Shopper Active Store Hero Banner */}
       {branch && activeTab !== 'history' && activeTab !== 'rewards' && (
-        <div className="portal-banner-surface relative overflow-hidden rounded-3xl p-4 sm:p-5 shadow-md mb-4 flex items-center justify-between gap-3">
+        <div className="portal-banner-surface relative overflow-hidden rounded-3xl p-4 sm:p-5 shadow-md mb-4 flex flex-wrap items-center justify-between gap-3">
           <PortalBackgroundImage portal="shopper" variant="banner" priority />
-          <div className="relative z-10 min-w-0">
+          <div className="relative z-10 min-w-0 flex-1">
             <span className="text-[11px] font-semibold text-emerald-100 uppercase tracking-wider block">
               {t.activeStore}
             </span>
@@ -3387,16 +3464,27 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
               {branch.name}
             </h2>
             <p className="text-[11px] text-emerald-50/90 truncate">
-              {branch.address}, {branch.city}
+              {branch.streetAddress ? `${branch.streetAddress}, ${branch.city}` : `${branch.address}, ${branch.city}`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenStoreModal}
-            className="relative z-10 px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold shrink-0 transition"
-          >
-            {t.changeBranch}
-          </button>
+          <div className="relative z-10 flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsStoreInfoModalOpen(true)}
+              aria-label={`${t.storeInfoBtn} — ${branch.name}`}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+            >
+              <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.storeInfoBtn}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenStoreModal}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold shrink-0 transition"
+            >
+              {t.changeBranch}
+            </button>
+          </div>
         </div>
       )}
 
@@ -4283,6 +4371,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
                 <div className="text-[10px] text-slate-400 text-center leading-relaxed space-y-1">
                   <p>{t.checkoutNotice}</p>
+                  <p className="text-slate-300">{t.neutralTillPendingMsg}</p>
                   <p className="text-emerald-300/90">{t.couponTillNotice}</p>
                 </div>
 
@@ -4824,22 +4913,37 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
 
                         <button
                           type="button"
+                          onClick={async () => {
+                            const text = buildShoppingListShareText(selectedList, t.shoppingLists);
+                            const outcome = await shareTextViaWebShare(selectedList.title, text);
+                            if (outcome === 'fallback') {
+                              setWhatsAppListFallbackHref(buildWhatsAppShareUrl(text));
+                            }
+                          }}
+                          className="min-h-[44px] py-1.5 px-3 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 text-xs flex items-center gap-1.5 font-semibold"
+                        >
+                          <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{t.shareWhatsAppBtn}</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => {
                             const url = `${window.location.origin}/#list=${selectedList.shareCode}`;
                             navigator.clipboard?.writeText(url);
                             setCopyShareSuccess(t.linkCopied);
                             setTimeout(() => setCopyShareSuccess(null), 3000);
                           }}
-                          className="py-1.5 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs flex items-center gap-1 font-semibold"
+                          className="min-h-[44px] py-1.5 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs flex items-center gap-1 font-semibold"
                         >
-                          <Share2 className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>{t.shareLink}</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => setListSortByAisle(!listSortByAisle)}
-                          className={`py-1.5 px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1 border transition ${
+                          className={`min-h-[44px] py-1.5 px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1 border transition ${
                             listSortByAisle
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300'
                               : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
@@ -4858,7 +4962,7 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                               setImportHistoryBarcodes([]);
                               setShowImportHistoryModal(true);
                             }}
-                            className="py-1.5 px-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-1"
+                            className="min-h-[44px] py-1.5 px-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center gap-1"
                           >
                             <History className="w-3.5 h-3.5" />
                             <span>{t.importFromHistory}</span>
@@ -4869,13 +4973,31 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleAddFavouritesToList()}
-                            className="py-1.5 px-2.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1"
+                            className="min-h-[44px] py-1.5 px-2.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1"
                           >
                             <Heart className="w-3.5 h-3.5 fill-rose-500 text-rose-500" />
                             <span>{t.addFavouritesToListBtn}</span>
                           </button>
                         )}
                       </div>
+
+                      {whatsAppListFallbackHref && (
+                        <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-emerald-800 dark:text-emerald-200 font-medium">
+                            {t.shareListPrivacyHint}
+                          </span>
+                          <a
+                            href={whatsAppListFallbackHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => setWhatsAppListFallbackHref(null)}
+                            className="min-h-[44px] px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold inline-flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{t.shareWhatsAppBtn}</span>
+                          </a>
+                        </div>
+                      )}
                     </div>
 
                     {copyShareSuccess && (
@@ -5182,15 +5304,23 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           ) : (
             <>
               {/* Search Past Receipts */}
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                <input
-                  type="text"
-                  value={receiptSearch}
-                  onChange={(e) => setReceiptSearch(e.target.value)}
-                  placeholder={t.receiptSearchPlaceholder}
-                  className="w-full h-10 pl-10 pr-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white focus:outline-emerald-500 shadow-xs"
-                />
+              <div className="space-y-2">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="text"
+                    value={receiptSearch}
+                    onChange={(e) => setReceiptSearch(e.target.value)}
+                    placeholder={t.receiptSearchPlaceholder}
+                    className="w-full h-10 pl-10 pr-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white focus:outline-emerald-500 shadow-xs"
+                  />
+                </div>
+                {usingOfflineReceiptsCache && (
+                  <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1.5 px-1">
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.receiptOfflineSavedBadge}</span>
+                  </p>
+                )}
               </div>
 
               {/* Completed Transaction Summaries */}
@@ -5228,6 +5358,10 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                   return filteredReceipts.map((r) => {
                     const isExpanded = !!expandedReceiptIds[r.id];
                     const timestamp = r.verifiedAt || r.updatedAt || r.createdAt;
+                    const includeCartCode = Boolean(receiptIncludeCartCodeMap[r.id]);
+                    const whatsAppFallbackHref = whatsAppReceiptFallbackMap[r.id];
+                    const pdfMsg = receiptPdfMessageMap[r.id];
+
                     return (
                       <article
                         key={r.id}
@@ -5281,6 +5415,12 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           )}
                         </div>
 
+                        {r.loyaltyHoldStatus === 'held' && (
+                          <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                            {t.neutralLoyaltyPendingMsg}
+                          </div>
+                        )}
+
                         {/* Collapsible Line Items */}
                         <div>
                           <button
@@ -5325,8 +5465,110 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
                           )}
                         </div>
 
+                        {/* WhatsApp & On-Device PDF Options */}
+                        <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
+                          <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={includeCartCode}
+                              onChange={(e) =>
+                                setReceiptIncludeCartCodeMap((prev) => ({
+                                  ...prev,
+                                  [r.id]: e.target.checked,
+                                }))
+                              }
+                              className="w-4 h-4 rounded text-emerald-600"
+                            />
+                            <span>{t.shareIncludeCartCodeLabel}</span>
+                          </label>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {t.receiptPdfDisclaimer}
+                          </p>
+                          {whatsAppFallbackHref && (
+                            <a
+                              href={whatsAppFallbackHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>{t.shareWhatsAppBtn}</span>
+                            </a>
+                          )}
+                          {pdfMsg && (
+                            <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              {pdfMsg}
+                            </p>
+                          )}
+                        </div>
+
                         {/* Actions (>= 44px touch targets) */}
                         <div className="pt-1 flex flex-wrap justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const shareText = buildCartShareText(r, {
+                                includeCartCode,
+                                branchLabel: t.activeStore,
+                                totalLabel: t.goodbyeFinalTotalLabel,
+                                cartCodeLabel: t.cartCodeLabel,
+                                noPaymentNote: t.receiptPdfDisclaimer,
+                              });
+                              const outcome = await shareTextViaWebShare(
+                                `${r.supermarketName} — ${r.branchName}`,
+                                shareText
+                              );
+                              if (outcome === 'fallback') {
+                                setWhatsAppReceiptFallbackMap((prev) => ({
+                                  ...prev,
+                                  [r.id]: buildWhatsAppShareUrl(shareText),
+                                }));
+                              }
+                            }}
+                            className="min-h-[44px] py-2 px-3 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+                          >
+                            <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{t.shareWhatsAppBtn}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={downloadingReceiptId === r.id}
+                            onClick={async () => {
+                              setDownloadingReceiptId(r.id);
+                              let receiptPayload: CartReceiptData | null = null;
+                              if (navigator.onLine && !r.id.startsWith('offline-cart-')) {
+                                try {
+                                  const res = await fetch(
+                                    `/api/shopper/carts/${encodeURIComponent(r.id)}/receipt`,
+                                    { headers: getGuestHeaders() }
+                                  );
+                                  if (res.ok) {
+                                    receiptPayload = (await res.json()) as CartReceiptData;
+                                  }
+                                } catch {
+                                  // Offline fallback uses server-cached TransactionReceipt on device
+                                }
+                              }
+                              downloadReceiptPdfFile(
+                                receiptPayload || receiptFromTransactionReceipt(r)
+                              );
+                              setReceiptPdfMessageMap((prev) => ({
+                                ...prev,
+                                [r.id]: t.receiptPdfSavedMsg,
+                              }));
+                              setDownloadingReceiptId(null);
+                            }}
+                            className="min-h-[44px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50"
+                          >
+                            <FileDown className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>
+                              {downloadingReceiptId === r.id
+                                ? t.receiptPdfDownloading
+                                : t.saveReceiptPdfBtn}
+                            </span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => setSummaryCardCart(r)}
@@ -6368,6 +6610,19 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Shopper Store Info Modal (scoped strictly to the selected supermarket) */}
+      <StoreInfoModal
+        isOpen={isStoreInfoModalOpen}
+        onClose={() => setIsStoreInfoModalOpen(false)}
+        initialBranch={branch}
+        supermarketName={supermarket?.name}
+        authHeaders={token ? { Authorization: `Bearer ${token}` } : undefined}
+        onSelectBranch={(selected) => {
+          setBranch(selected);
+          setIsStoreInfoModalOpen(false);
+        }}
+      />
     </div>
   );
 };

@@ -33,6 +33,7 @@ import {
   persistWelcomeDismissed,
   shouldShowWelcomeScreen,
 } from './utils/welcomeState';
+import { upsertOfflineFinishedReceipt } from './utils/offlineQueue';
 import { Cart, GoodbyeSummaryData, PortalType } from './types';
 
 function AppContent() {
@@ -270,6 +271,15 @@ function AppContent() {
             if (finishRes.ok) {
               const finishPayload = await finishRes.json();
               if (finishPayload?.summary) {
+                const callerSnapshot = user.id;
+                if (finishPayload.cart) {
+                  void upsertOfflineFinishedReceipt(callerSnapshot, {
+                    ...finishPayload.cart,
+                    supermarketName: finishPayload.summary.supermarketName || 'Supermarket',
+                    branchName: finishPayload.summary.branchName || 'Branch',
+                    itemCount: finishPayload.summary.itemCount || 0,
+                  });
+                }
                 logout();
                 setGoodbyeData({
                   ...finishPayload.summary,
@@ -545,6 +555,17 @@ function AppContent() {
           <GoodbyeScreen
             summary={goodbyeData}
             isSignedIn={Boolean(user)}
+            authHeaders={(() => {
+              const hdrs: Record<string, string> = {};
+              if (token) hdrs['Authorization'] = `Bearer ${token}`;
+              try {
+                const gId = localStorage.getItem('smartcart_guest_id');
+                if (gId) hdrs['x-guest-id'] = gId;
+              } catch {
+                // ignore storage errors
+              }
+              return Object.keys(hdrs).length > 0 ? hdrs : undefined;
+            })()}
             onStartNewCart={handleGoodbyeStartNewCart}
             onViewRewards={handleGoodbyeViewRewards}
             onSignOutOrSignIn={handleGoodbyeSignOutOrIn}

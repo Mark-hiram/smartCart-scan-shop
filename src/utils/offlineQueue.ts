@@ -1,6 +1,13 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
-import { Cart, EnrichedProduct, GoodbyeSummaryData, ShoppingList, ShoppingListItem } from '../types';
+import {
+  Cart,
+  EnrichedProduct,
+  GoodbyeSummaryData,
+  ShoppingList,
+  ShoppingListItem,
+  TransactionReceipt,
+} from '../types';
 
 export type OfflineQueueActionType =
   | 'scan_add'
@@ -96,17 +103,25 @@ interface ShoppingListsCacheRecord {
   updatedAt: string;
 }
 
+interface FinishedReceiptsCacheRecord {
+  callerId: string;
+  receipts: TransactionReceipt[];
+  updatedAt: string;
+}
+
 const DB_NAME = 'smartcart_offline_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_QUEUE = 'scan_queue';
 const STORE_CARTS = 'cart_snapshots';
 const STORE_PRODUCTS = 'product_cache';
 const STORE_LISTS = 'shopping_lists_cache';
+const STORE_RECEIPTS = 'finished_receipts_cache';
 
 const FALLBACK_QUEUE_KEY = 'smartcart_idb_fallback_queue';
 const FALLBACK_CARTS_KEY = 'smartcart_idb_fallback_carts';
 const FALLBACK_PRODUCTS_KEY = 'smartcart_idb_fallback_products';
 const FALLBACK_LISTS_KEY = 'smartcart_idb_fallback_lists';
+const FALLBACK_RECEIPTS_KEY = 'smartcart_idb_fallback_receipts';
 
 let seqCounter = 0;
 const activeSyncLocks = new Map<string, Promise<OfflineQueueSyncResult>>();
@@ -196,6 +211,9 @@ function openOfflineDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_LISTS)) {
         db.createObjectStore(STORE_LISTS, { keyPath: 'callerId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_RECEIPTS)) {
+        db.createObjectStore(STORE_RECEIPTS, { keyPath: 'callerId' });
       }
     };
 
@@ -1064,6 +1082,81 @@ export async function loadOfflineCartSnapshot(
 
   return null;
 }
+
+export async function saveOfflineFinishedReceipts(
+  callerId: string,
+  receipts: TransactionReceipt[]
+): Promise<void> {
+  const capped = receipts.slice(0, 60);
+  const record: FinishedReceiptsCacheRecord = {
+    callerId,
+    receipts: capped,
+    updatedAt: new Date().toISOString(),
+  };
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`offline_receipts_${callerId}`, JSON.stringify(capped));
+    }
+  } catch {
+    // Ignore storage quota failures
+  }
+
+  try {
+    const db = await openOfflineDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_RECEIPTS, 'readwrite');
+      tx.objectStore(STORE_RECEIPTS).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    const map = readFallbackJson<Record<string, FinishedReceiptsCacheRecord>>(FALLBACK_RECEIPTS_KEY, {});
+    map[callerId] = record;
+    writeFallbackJson(FALLBACK_RECEIPTS_KEY, map);
+  }
+}
+
+export async function loadOfflineFinishedReceipts(
+  callerId: string
+): Promise<TransactionReceipt[] | null> {
+  try {
+    const db = await openOfflineDB();
+    const record = await new Promise<FinishedReceiptsCacheRecord | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_RECEIPTS, 'readonly');
+      const req = tx.objectStore(STORE_RECEIPTS).get(callerId);
+      req.onsuccess = () => resolve(req.result as FinishedReceiptsCacheRecord | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (record?.receipts) return record.receipts;
+  } catch {
+    const map = readFallbackJson<Record<string, FinishedReceiptsCacheRecord>>(FALLBACK_RECEIPTS_KEY, {});
+    if (map[callerId]?.receipts) return map[callerId].receipts;
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(`offline_receipts_${callerId}`);
+      if (raw) return JSON.parse(raw) as TransactionReceipt[];
+    }
+  } catch {
+    // Ignore parse errors
+  }
+
+  return null;
+}
+
+export async function upsertOfflineFinishedReceipt(
+  callerId: string,
+  receipt: TransactionReceipt
+): Promise<void> {
+  const existing = (await loadOfflineFinishedReceipts(callerId)) || [];
+  const next = [receipt, ...existing.filter((r) => r.id !== receipt.id)].slice(0, 60);
+  await saveOfflineFinishedReceipts(callerId, next);
+}
+
 
 export async function saveOfflineBranchProducts(
   branchId: string,

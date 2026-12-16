@@ -1794,6 +1794,49 @@ export const AdminView: React.FC = () => {
             </div>
           </div>
 
+          {metrics.cartAuditSummary && (
+            <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{t.adminAuditSummaryTitle}</span>
+                </h3>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {metrics.cartAuditSummary.enabledSupermarketsCount ?? 0} supermarket(s) enabled
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.auditCartsAudited}</span>
+                  <p className="text-xl font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                    {metrics.cartAuditSummary.totalAuditedCarts ?? 0}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.auditMatchRate}</span>
+                  <p className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 tabular-nums">
+                    {metrics.cartAuditSummary.matchRatePct ?? 0}%
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.auditMismatchCount}</span>
+                  <p className="text-xl font-bold text-amber-600 dark:text-amber-400 mt-0.5 tabular-nums">
+                    {metrics.cartAuditSummary.totalMismatches ?? 0}{' '}
+                    <span className="text-[11px] font-normal text-slate-500">
+                      ({metrics.cartAuditSummary.totalMissingMismatches ?? 0} / {metrics.cartAuditSummary.totalExtraMismatches ?? 0})
+                    </span>
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.auditHeldLoyaltyCount}</span>
+                  <p className="text-xl font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                    {metrics.cartAuditSummary.heldLoyaltyCount ?? 0}
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
+
           <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">

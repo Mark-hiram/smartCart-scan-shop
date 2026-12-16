@@ -26,10 +26,13 @@ import {
   MapPin,
   ExternalLink,
   Users,
+  Clock,
+  ShieldCheck,
 } from 'lucide-react';
 import { CartSummaryCardModal } from '../components/CartSummaryCardModal';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import { BarcodeScanner } from '../components/BarcodeScanner';
+import { StoreInfoModal } from '../components/StoreInfoModal';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { triggerScanSuccessHaptic } from '../utils/haptics';
 import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
@@ -86,6 +89,15 @@ export const CashierView: React.FC = () => {
 
   // Branch Reports State
   const [reportsData, setReportsData] = useState<any>(null);
+
+  // Random Cart Audit & Loyalty Hold state
+  const [auditDraftResult, setAuditDraftResult] = useState<'matches' | 'missing' | 'extra'>('matches');
+  const [auditDraftMissingCount, setAuditDraftMissingCount] = useState<string>('1');
+  const [auditDraftExtraCount, setAuditDraftExtraCount] = useState<string>('1');
+  const [auditDraftNote, setAuditDraftNote] = useState<string>('');
+  const [isSavingAudit, setIsSavingAudit] = useState(false);
+  const [isReleasingLoyalty, setIsReleasingLoyalty] = useState(false);
+  const [showBranchInfoModal, setShowBranchInfoModal] = useState(false);
 
   useBodyScrollLock(showFlagModal || Boolean(editProductModal));
 
@@ -156,6 +168,10 @@ export const CashierView: React.FC = () => {
         setActiveCart(data.cart);
         setCartBranch(data.branch);
         setCartSupermarket(data.supermarket);
+        setAuditDraftResult((data.cart?.auditResult as 'matches' | 'missing' | 'extra') || 'matches');
+        setAuditDraftMissingCount(String(data.cart?.auditMissingCount || 1));
+        setAuditDraftExtraCount(String(data.cart?.auditExtraCount || 1));
+        setAuditDraftNote(data.cart?.auditNote || '');
       } else {
         setErrorMsg(data.error || 'Cart not found');
         setActiveCart(null);
@@ -163,6 +179,76 @@ export const CashierView: React.FC = () => {
     } catch (e: any) {
       setIsLoading(false);
       setErrorMsg(e.message || 'Network error');
+    }
+  };
+
+  // Record Random Cart Audit inspection result
+  const handleSaveAuditCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCart || !token) return;
+    setErrorMsg(null);
+    setActionNotice(null);
+    setIsSavingAudit(true);
+    try {
+      const payload: Record<string, unknown> = {
+        cartId: activeCart.id,
+        result: auditDraftResult,
+        note: auditDraftNote.trim(),
+      };
+      if (auditDraftResult === 'missing') {
+        payload.missingCount = parseInt(auditDraftMissingCount, 10);
+      } else if (auditDraftResult === 'extra') {
+        payload.extraCount = parseInt(auditDraftExtraCount, 10);
+      }
+      const res = await fetch('/api/cashier/audit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setErrorMsg(data?.error || 'Could not record cart audit result.');
+      } else if (data?.cart) {
+        setActiveCart(data.cart);
+        triggerScanSuccessHaptic();
+        setActionNotice(t.auditRecordedBadge);
+      }
+    } catch {
+      setErrorMsg('Network error saving audit result.');
+    } finally {
+      setIsSavingAudit(false);
+    }
+  };
+
+  // Confirm & release held loyalty points on resolved mismatch
+  const handleConfirmLoyaltyRelease = async () => {
+    if (!activeCart || !token) return;
+    setErrorMsg(null);
+    setActionNotice(null);
+    setIsReleasingLoyalty(true);
+    try {
+      const res = await fetch(`/api/cashier/cart-audits/${activeCart.id}/confirm-loyalty`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setErrorMsg(data?.error || 'Could not release loyalty points.');
+      } else if (data?.cart) {
+        setActiveCart(data.cart);
+        setActionNotice(
+          data.pointsReleased > 0
+            ? `${t.loyaltyReleasedBadge} (+${data.pointsReleased} ${t.loyaltyPointsUnit})`
+            : t.loyaltyReleasedBadge
+        );
+      }
+    } catch {
+      setErrorMsg('Network error releasing loyalty points.');
+    } finally {
+      setIsReleasingLoyalty(false);
     }
   };
 
@@ -395,6 +481,14 @@ export const CashierView: React.FC = () => {
                   {t.locationNotVerifiedLabel}
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => setShowBranchInfoModal(true)}
+                className="min-h-[36px] ml-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold inline-flex items-center gap-1 transition"
+              >
+                <Clock className="w-3 h-3" />
+                <span>{t.storeInfoBtn}</span>
+              </button>
             </div>
           )}
         </div>
@@ -616,6 +710,126 @@ export const CashierView: React.FC = () => {
                 </div>
               )}
 
+              {activeCart.auditSelected && (
+                <div className="p-4 sm:p-5 bg-amber-50 dark:bg-amber-950/35 border-b border-amber-200 dark:border-amber-800 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-black text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                        <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0" />
+                        <span>{t.cashierAuditBannerTitle}</span>
+                      </p>
+                      <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
+                        {t.cashierAuditBannerDesc}
+                      </p>
+                    </div>
+                    {activeCart.auditResult && (
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 text-[11px] font-bold">
+                        ✓ {t.auditRecordedBadge}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeCart.status !== 'completed' && activeCart.status !== 'cancelled' && (
+                    <form onSubmit={handleSaveAuditCheck} className="space-y-3 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {(['matches', 'missing', 'extra'] as const).map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => setAuditDraftResult(opt)}
+                            className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold transition ${
+                              auditDraftResult === opt
+                                ? 'bg-slate-900 dark:bg-emerald-600 border-slate-900 dark:border-emerald-600 text-white'
+                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            {opt === 'matches'
+                              ? t.cashierAuditMatches
+                              : opt === 'missing'
+                              ? t.cashierAuditMissing
+                              : t.cashierAuditExtra}
+                          </button>
+                        ))}
+                      </div>
+
+                      {auditDraftResult === 'missing' && (
+                        <div>
+                          <label className="font-semibold block mb-1 text-slate-800 dark:text-slate-200">
+                            {t.cashierAuditMissingCountLabel}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={999}
+                            required
+                            value={auditDraftMissingCount}
+                            onChange={(e) => setAuditDraftMissingCount(e.target.value)}
+                            className="w-36 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                          />
+                        </div>
+                      )}
+
+                      {auditDraftResult === 'extra' && (
+                        <div>
+                          <label className="font-semibold block mb-1 text-slate-800 dark:text-slate-200">
+                            {t.cashierAuditExtraCountLabel}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={999}
+                            required
+                            value={auditDraftExtraCount}
+                            onChange={(e) => setAuditDraftExtraCount(e.target.value)}
+                            className="w-36 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                          />
+                        </div>
+                      )}
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={auditDraftNote}
+                          onChange={(e) => setAuditDraftNote(e.target.value)}
+                          placeholder={t.cashierAuditNotePlaceholder}
+                          aria-label={t.cashierAuditNoteLabel}
+                          className="flex-1 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isSavingAudit}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold shrink-0"
+                        >
+                          {isSavingAudit ? '...' : t.saveAuditResultBtn}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {activeCart.loyaltyHoldStatus === 'held' && (
+                <div className="px-5 py-3.5 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="font-bold text-amber-900 dark:text-amber-200">
+                      {t.loyaltyHoldTitle} ({activeCart.loyaltyHeldPoints || 0} {t.loyaltyPointsUnit})
+                    </p>
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                      {t.loyaltyHoldDesc}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isReleasingLoyalty}
+                    onClick={handleConfirmLoyaltyRelease}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold shrink-0"
+                  >
+                    {isReleasingLoyalty ? '...' : t.confirmReleaseLoyaltyBtn}
+                  </button>
+                </div>
+              )}
+
               <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
                 {activeCart.items.map((item) => (
                   <div key={item.id} className="p-4 sm:p-5 flex items-center justify-between gap-4">
@@ -640,6 +854,12 @@ export const CashierView: React.FC = () => {
                 ))}
               </div>
 
+              {activeCart.auditSelected && !activeCart.auditResult && activeCart.status !== 'verified' && activeCart.status !== 'completed' && (
+                <div className="px-5 py-2.5 bg-amber-50 dark:bg-amber-950/30 border-t border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                  {t.auditRequiredWarning}
+                </div>
+              )}
+
               <div className="p-4 sm:p-5 bg-slate-50 dark:bg-slate-800/40 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row gap-3">
                 <button
                   type="button"
@@ -653,7 +873,8 @@ export const CashierView: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleVerifyCart}
-                    className="min-h-[48px] flex-[1.5] px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 active:scale-98 transition"
+                    disabled={Boolean(activeCart.auditSelected && !activeCart.auditResult)}
+                    className="min-h-[48px] flex-[1.5] px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 active:scale-98 transition"
                   >
                     <CheckCircle2 className="w-5 h-5" />
                     <span>{t.quickScanMatchesBtn}</span>
@@ -770,6 +991,126 @@ export const CashierView: React.FC = () => {
                 </div>
               )}
 
+              {activeCart.auditSelected && (
+                <div className="p-4 bg-amber-50 dark:bg-amber-950/35 border-b border-amber-200 dark:border-amber-800 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-black text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                        <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0" />
+                        <span>{t.cashierAuditBannerTitle}</span>
+                      </p>
+                      <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
+                        {t.cashierAuditBannerDesc}
+                      </p>
+                    </div>
+                    {activeCart.auditResult && (
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 text-[11px] font-bold">
+                        ✓ {t.auditRecordedBadge}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeCart.status !== 'completed' && activeCart.status !== 'cancelled' && (
+                    <form onSubmit={handleSaveAuditCheck} className="space-y-3 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {(['matches', 'missing', 'extra'] as const).map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => setAuditDraftResult(opt)}
+                            className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold transition ${
+                              auditDraftResult === opt
+                                ? 'bg-slate-900 dark:bg-emerald-600 border-slate-900 dark:border-emerald-600 text-white'
+                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            {opt === 'matches'
+                              ? t.cashierAuditMatches
+                              : opt === 'missing'
+                              ? t.cashierAuditMissing
+                              : t.cashierAuditExtra}
+                          </button>
+                        ))}
+                      </div>
+
+                      {auditDraftResult === 'missing' && (
+                        <div>
+                          <label className="font-semibold block mb-1 text-slate-800 dark:text-slate-200">
+                            {t.cashierAuditMissingCountLabel}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={999}
+                            required
+                            value={auditDraftMissingCount}
+                            onChange={(e) => setAuditDraftMissingCount(e.target.value)}
+                            className="w-36 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                          />
+                        </div>
+                      )}
+
+                      {auditDraftResult === 'extra' && (
+                        <div>
+                          <label className="font-semibold block mb-1 text-slate-800 dark:text-slate-200">
+                            {t.cashierAuditExtraCountLabel}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={999}
+                            required
+                            value={auditDraftExtraCount}
+                            onChange={(e) => setAuditDraftExtraCount(e.target.value)}
+                            className="w-36 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                          />
+                        </div>
+                      )}
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={auditDraftNote}
+                          onChange={(e) => setAuditDraftNote(e.target.value)}
+                          placeholder={t.cashierAuditNotePlaceholder}
+                          aria-label={t.cashierAuditNoteLabel}
+                          className="flex-1 h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isSavingAudit}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold shrink-0"
+                        >
+                          {isSavingAudit ? '...' : t.saveAuditResultBtn}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {activeCart.loyaltyHoldStatus === 'held' && (
+                <div className="px-5 py-3.5 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="font-bold text-amber-900 dark:text-amber-200">
+                      {t.loyaltyHoldTitle} ({activeCart.loyaltyHeldPoints || 0} {t.loyaltyPointsUnit})
+                    </p>
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                      {t.loyaltyHoldDesc}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isReleasingLoyalty}
+                    onClick={handleConfirmLoyaltyRelease}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold shrink-0"
+                  >
+                    {isReleasingLoyalty ? '...' : t.confirmReleaseLoyaltyBtn}
+                  </button>
+                </div>
+              )}
+
               {/* Verification Progress Bar */}
               <div className="px-5 py-3 bg-slate-100/60 dark:bg-slate-800/80 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
@@ -845,6 +1186,12 @@ export const CashierView: React.FC = () => {
                 ))}
               </div>
 
+              {activeCart.auditSelected && !activeCart.auditResult && activeCart.status !== 'verified' && activeCart.status !== 'completed' && (
+                <div className="px-5 py-2.5 bg-amber-50 dark:bg-amber-950/30 border-t border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                  {t.auditRequiredWarning}
+                </div>
+              )}
+
               {/* Action Buttons: Flag Mismatch vs Confirm Verification vs Complete */}
               <div className="p-4 bg-slate-50 dark:bg-slate-800/40 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                 <button
@@ -859,11 +1206,14 @@ export const CashierView: React.FC = () => {
                   {activeCart.status !== 'completed' && (
                     <button
                       onClick={handleVerifyCart}
-                      disabled={activeCart.status === 'verified'}
+                      disabled={
+                        activeCart.status === 'verified' ||
+                        Boolean(activeCart.auditSelected && !activeCart.auditResult)
+                      }
                       className={`py-2.5 px-4 rounded-xl font-semibold text-xs flex items-center gap-1.5 transition active:scale-95 ${
                         activeCart.status === 'verified'
                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 cursor-default'
-                          : 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-md shadow-emerald-600/20'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed shadow-md shadow-emerald-600/20'
                       }`}
                     >
                       <CheckCircle2 className="w-4 h-4" />
@@ -1227,6 +1577,16 @@ export const CashierView: React.FC = () => {
             ? `${branch.address}, ${branch.city}`
             : undefined
         }
+      />
+
+      {/* Staff Read-Only Store Info Modal */}
+      <StoreInfoModal
+        isOpen={showBranchInfoModal}
+        onClose={() => setShowBranchInfoModal(false)}
+        initialBranch={branch}
+        supermarketName={cartSupermarket?.name}
+        branchesSameSupermarket={branch ? [branch] : []}
+        authHeaders={token ? { Authorization: `Bearer ${token}` } : undefined}
       />
     </div>
   );

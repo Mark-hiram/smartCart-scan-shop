@@ -91,7 +91,14 @@ import {
   WebAuthnCredentialRecord,
   PushTokenRecord,
   MobileAppConfig,
+  WeekdayKey,
+  BranchOpeningHours,
+  BranchHolidayClosure,
+  CartReceiptData,
+  OwnerCartAuditReport,
+  AdminCartAuditSummary,
 } from './src/types';
+import { WEEKDAY_ORDER, isValidTime24h } from './src/utils/storeHours';
 import {
   bufferToBase64Url,
   resolveRequestRpIdAndOrigin,
@@ -1253,7 +1260,50 @@ function hasActiveSharedInvite(cart: Cart): boolean {
 }
 
 function serializeCartForCaller(cart: Cart, user: User | null, callerId: string): Cart {
-  const { appliedSyncBatchIds: _appliedSyncBatchIds, ...publicCart } = cart;
+  const {
+    appliedSyncBatchIds: _appliedSyncBatchIds,
+    auditDrawCompleted: _auditDrawCompleted,
+    auditSelected: _auditSelected,
+    auditResult: _auditResult,
+    auditMissingCount: _auditMissingCount,
+    auditExtraCount: _auditExtraCount,
+    auditNote: _auditNote,
+    auditRecordedAt: _auditRecordedAt,
+    auditRecordedByStaffId: _auditRecordedByStaffId,
+    auditRecordedByStaffName: _auditRecordedByStaffName,
+    loyaltyHeldPoints: _loyaltyHeldPoints,
+    loyaltyReleasedByUserId: _loyaltyReleasedByUserId,
+    loyaltyHoldStatus: _loyaltyHoldStatus,
+    ...cleanCart
+  } = cart;
+
+  const isPrivilegedStoreStaff =
+    Boolean(user) && (user!.role === 'admin' || user!.role === 'owner' || user!.role === 'staff');
+
+  // Never tell shoppers in advance which carts are audited; only expose neutral held status after till verification
+  const safeBase: Cart = isPrivilegedStoreStaff
+    ? {
+        ...cleanCart,
+        auditDrawCompleted: cart.auditDrawCompleted,
+        auditSelected: cart.auditSelected,
+        auditResult: cart.auditResult,
+        auditMissingCount: cart.auditMissingCount,
+        auditExtraCount: cart.auditExtraCount,
+        auditNote: cart.auditNote,
+        auditRecordedAt: cart.auditRecordedAt,
+        auditRecordedByStaffId: cart.auditRecordedByStaffId,
+        auditRecordedByStaffName: cart.auditRecordedByStaffName,
+        loyaltyHoldStatus: cart.loyaltyHoldStatus,
+        loyaltyHeldPoints: cart.loyaltyHeldPoints,
+        loyaltyReleasedByUserId: cart.loyaltyReleasedByUserId,
+      }
+    : {
+        ...cleanCart,
+        ...(cart.status === 'verified' || cart.status === 'completed'
+          ? { loyaltyHoldStatus: cart.loyaltyHoldStatus === 'held' ? 'held' : 'none' }
+          : {}),
+      };
+
   const isOwner = cart.shopperId === callerId;
   const isMember = Boolean(user && isJoinedSharedMember(cart, user));
   const isSharedCart = Boolean(
@@ -1270,7 +1320,7 @@ function serializeCartForCaller(cart: Cart, user: User | null, callerId: string)
 
   if (isMember && !isOwner) {
     return {
-      ...publicCart,
+      ...safeBase,
       shopperName: getFirstNameOrNickname(cart.shopperName),
       shopperPhone: '',
       sharedInviteCode: null,
@@ -1281,7 +1331,7 @@ function serializeCartForCaller(cart: Cart, user: User | null, callerId: string)
   }
 
   return {
-    ...publicCart,
+    ...safeBase,
     sharedMembers: safeMembers,
     isSharedCart,
     isCartOwner: isOwner,
@@ -3634,6 +3684,54 @@ app.get('/api/branches', (req, res) => {
   res.json(branches);
 });
 
+// Supermarket-scoped branch store info endpoint (returns ONLY branches belonging to that same supermarket)
+app.get('/api/shopper/supermarkets/:supermarketId/branches-info', (req, res) => {
+  const user = getAuthUser(req);
+  const { supermarketId } = req.params;
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === supermarketId);
+  const canViewInactive =
+    user?.role === 'admin' || (user?.role === 'owner' && user.supermarketId === supermarketId);
+  if (!sm || (sm.status !== 'active' && !canViewInactive)) {
+    return res.status(404).json({ error: 'Supermarket not found.' });
+  }
+  const branches = data.branches.filter(
+    (b) => b.supermarketId === sm.id && (b.isActive || canViewInactive)
+  );
+  return res.json({
+    supermarket: sanitizeSupermarketPublic(sm),
+    branches,
+  });
+});
+
+// Single branch info endpoint + sibling branches from the exact same supermarket only
+app.get('/api/branches/:branchId/info', (req, res) => {
+  const user = getAuthUser(req);
+  const data = db.getRaw();
+  const branch = data.branches.find((b) => b.id === req.params.branchId);
+  if (!branch) {
+    return res.status(404).json({ error: 'Branch not found.' });
+  }
+  const sm = data.supermarkets.find((s) => s.id === branch.supermarketId);
+  const canViewInactive =
+    user?.role === 'admin' ||
+    ((user?.role === 'owner' || user?.role === 'staff') && user.supermarketId === branch.supermarketId);
+  if (!sm || (sm.status !== 'active' && !canViewInactive)) {
+    return res.status(404).json({ error: 'Store branch is unavailable.' });
+  }
+  if (!branch.isActive && !canViewInactive) {
+    return res.status(404).json({ error: 'Branch not found.' });
+  }
+  const supermarketBranches = data.branches.filter(
+    (b) => b.supermarketId === branch.supermarketId && (b.isActive || canViewInactive)
+  );
+  return res.json({
+    supermarket: sanitizeSupermarketPublic(sm),
+    branch,
+    supermarketBranches,
+  });
+});
+
 // ==========================================
 // 3. SHOPPER CATALOGUE, AISLE/SHELF & LOOKUP
 // ==========================================
@@ -4124,6 +4222,18 @@ const buildServerCartSummary = (
     supermarketName: sm?.name || '',
     loyaltyEarnedOnCart,
     loyaltyBalance,
+    loyaltyHoldStatus:
+      (cart.status === 'verified' || cart.status === 'completed') && cart.loyaltyHoldStatus === 'held'
+        ? 'held'
+        : 'none',
+    items: cart.items.map((it) => ({
+      id: it.id,
+      name: it.name,
+      quantity: it.quantity,
+      lockedPrice: it.lockedPrice,
+      effectiveTotal: it.effectiveTotal,
+    })),
+    finishedAt: cart.finishedAt || cart.updatedAt,
     isSharedCart,
     memberItemBreakdown,
   };
@@ -5716,8 +5826,24 @@ const buildShopperReceiptSummary = (c: Cart, data: ReturnType<typeof db.getRaw>)
     ? data.users.find((u) => u.id === c.verifiedByStaffId)
     : undefined;
   const itemCount = c.items.reduce((sum, it) => sum + (it.quantity || 1), 0);
+  const {
+    appliedSyncBatchIds: _appliedSyncBatchIds,
+    auditDrawCompleted: _auditDrawCompleted,
+    auditSelected: _auditSelected,
+    auditResult: _auditResult,
+    auditMissingCount: _auditMissingCount,
+    auditExtraCount: _auditExtraCount,
+    auditNote: _auditNote,
+    auditRecordedAt: _auditRecordedAt,
+    auditRecordedByStaffId: _auditRecordedByStaffId,
+    auditRecordedByStaffName: _auditRecordedByStaffName,
+    loyaltyHeldPoints: _loyaltyHeldPoints,
+    loyaltyReleasedByUserId: _loyaltyReleasedByUserId,
+    ...cleanCart
+  } = c;
   return {
-    ...c,
+    ...cleanCart,
+    loyaltyHoldStatus: c.loyaltyHoldStatus === 'held' ? 'held' : 'none',
     supermarketName: sm?.name || 'Supermarket',
     branchName: br?.name || 'Branch',
     branchAddress: br?.address || '',
@@ -5741,6 +5867,71 @@ app.get('/api/shopper/receipts', requireAuth, (req, res) => {
     )
     .map((c) => buildShopperReceiptSummary(c, data));
   res.json({ receipts });
+});
+
+// Server-authoritative receipt data for PDF export on device (strictly owner or shared cart member)
+app.get('/api/shopper/carts/:cartId/receipt', (req, res) => {
+  const user = getAuthUser(req);
+  const callerId = getShopperOrGuestId(req, user);
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === req.params.cartId);
+  if (!cart) {
+    return res.status(404).json({ error: 'Receipt not found.' });
+  }
+
+  const isOwner = cart.shopperId === callerId && callerId !== 'guest';
+  const isSharedMember = Boolean(user && isJoinedSharedMember(cart, user));
+  if (!isOwner && !isSharedMember) {
+    return res.status(403).json({
+      error: 'Forbidden: Only the shopper who owns the cart or a shared cart member can view or export this receipt.',
+    });
+  }
+
+  if (cart.status !== 'locked' && cart.status !== 'verified' && cart.status !== 'completed') {
+    return res.status(400).json({
+      error: 'Finish shopping first before downloading or exporting the cart receipt.',
+    });
+  }
+
+  const sm = data.supermarkets.find((s) => s.id === cart.supermarketId);
+  const br = data.branches.find((b) => b.id === cart.branchId);
+  const promoDiscountKes =
+    typeof cart.promoDiscountTotal === 'number'
+      ? cart.promoDiscountTotal
+      : Math.max(0, cart.totalDiscount - (cart.couponDiscountKes || 0));
+
+  const receiptData: CartReceiptData = {
+    cartId: cart.id,
+    shortCode: cart.shortCode,
+    status: cart.status,
+    storeName: sm?.name || 'Supermarket',
+    branchName: br?.name || 'Branch',
+    branchAddress: br?.streetAddress || br?.address || '',
+    branchCity: br?.city || '',
+    dateIso: cart.verifiedAt || cart.finishedAt || cart.updatedAt || cart.createdAt,
+    items: cart.items.map((it) => ({
+      name: it.name,
+      quantity: it.quantity,
+      unitPriceKes: it.lockedPrice,
+      lineTotalKes: it.effectiveTotal,
+    })),
+    subtotalKes: cart.subtotal,
+    promoDiscountKes,
+    couponCode: cart.appliedCouponCode || null,
+    couponDiscountKes: cart.couponDiscountKes || 0,
+    finalTotalKes: cart.finalTotal,
+    loyaltyPointsEarned: cart.loyaltyPointsEarned || 0,
+    loyaltyHoldStatus:
+      cart.status === 'verified' || cart.status === 'completed'
+        ? cart.loyaltyHoldStatus === 'held'
+          ? 'held'
+          : 'none'
+        : 'none',
+    noPaymentInApp: true,
+    receiptDisclaimer: 'This is not a payment receipt. Pay at the till.',
+  };
+
+  return res.json(receiptData);
 });
 
 // Buy Again from Past Receipt -> uses live server prices/promotions and skips unavailable items
@@ -5895,7 +6086,8 @@ app.get('/api/shopper/past-purchases', (req, res) => {
   const data = db.getRaw();
   const history = data.carts
     .filter((c) => c.shopperId === callerId && (c.status === 'completed' || c.status === 'verified'))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((c) => serializeCartForCaller(c, user, callerId));
   res.json(history);
 });
 
@@ -6605,10 +6797,35 @@ app.get('/api/cashier/lookup/:shortCode', requireAuth, (req, res) => {
   const branch = data.branches.find((b) => b.id === cart.branchId);
   const supermarket = data.supermarkets.find((s) => s.id === cart.supermarketId);
 
+  // Server-side Random Cart Audit draw: runs at most once per cart so repeated lookups do not re-roll
+  if (cart.status !== 'completed' && cart.status !== 'cancelled' && !cart.auditDrawCompleted) {
+    const auditEnabled = Boolean(supermarket?.randomCartAuditEnabled);
+    const rawPct = supermarket?.randomCartAuditPercent;
+    const pct =
+      typeof rawPct === 'number' && Number.isFinite(rawPct)
+        ? Math.max(0, Math.min(50, Math.round(rawPct)))
+        : 10;
+    const isSelected = auditEnabled && pct > 0 ? crypto.randomInt(0, 100) < pct : false;
+    cart.auditDrawCompleted = true;
+    cart.auditSelected = isSelected;
+    if (isSelected) {
+      logAudit(
+        user,
+        'CART_AUDIT_SELECTED',
+        'cart',
+        cart.id,
+        `Cart ${cart.shortCode} selected for random physical audit (${pct}%)`,
+        cart.supermarketId,
+        cart.branchId
+      );
+    }
+    db.save();
+  }
+
   res.json({
     cart,
     branch,
-    supermarket,
+    supermarket: supermarket ? sanitizeSupermarketPublic(supermarket) : undefined,
     isOfflineCreated: Boolean(cart.isOfflineCreated),
     syncedAt: cart.syncedAt,
   });
@@ -6711,6 +6928,93 @@ app.post('/api/cashier/flag', requireAuth, (req, res) => {
   res.json({ success: true, cart, reversedPoints: reversedPts });
 });
 
+app.post('/api/cashier/audit', requireAuth, (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'shopper') {
+    return res.status(403).json({ error: 'Forbidden: Shoppers cannot record till audits.' });
+  }
+  if (user.role === 'staff' && !user.permissions?.verifyCarts) {
+    return res.status(403).json({ error: 'Permission denied: Staff cannot record cart audits.' });
+  }
+
+  const { cartId, result, missingCount, extraCount, note } = req.body || {};
+  if (!cartId || typeof cartId !== 'string') {
+    return res.status(400).json({ error: 'cartId is required.' });
+  }
+  if (result !== 'matches' && result !== 'missing' && result !== 'extra') {
+    return res.status(400).json({ error: 'Audit result must be "matches", "missing", or "extra".' });
+  }
+
+  const data = db.getRaw();
+  const cart = data.carts.find((c) => c.id === cartId);
+  if (!cart) return res.status(404).json({ error: 'Cart not found' });
+
+  if (user.role === 'staff' && cart.branchId !== user.branchId) {
+    return res.status(403).json({ error: 'Forbidden: Cart belongs to another branch.' });
+  }
+  if (user.role === 'owner' && cart.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cart belongs to another supermarket.' });
+  }
+  if (cart.status === 'completed' || cart.status === 'cancelled') {
+    return res.status(400).json({ error: `Cart is already ${cart.status}` });
+  }
+
+  let parsedMissing: number | null = 0;
+  let parsedExtra: number | null = 0;
+
+  if (result === 'missing') {
+    const n = Number(missingCount);
+    if (!Number.isInteger(n) || n < 1 || n > 999) {
+      return res.status(400).json({ error: 'Enter how many items are missing (integer 1 to 999).' });
+    }
+    parsedMissing = n;
+    parsedExtra = 0;
+  } else if (result === 'extra') {
+    const n = Number(extraCount ?? missingCount ?? 1);
+    if (!Number.isInteger(n) || n < 1 || n > 999) {
+      return res.status(400).json({ error: 'Enter how many extra items were found (integer 1 to 999).' });
+    }
+    parsedExtra = n;
+    parsedMissing = 0;
+  }
+
+  const cleanNote = sanitizePlainText(note, 200);
+  const nowIso = new Date().toISOString();
+
+  cart.auditDrawCompleted = true;
+  if (typeof cart.auditSelected !== 'boolean') {
+    cart.auditSelected = true;
+  }
+  cart.auditResult = result;
+  cart.auditMissingCount = parsedMissing;
+  cart.auditExtraCount = parsedExtra;
+  cart.auditNote = cleanNote || null;
+  cart.auditRecordedAt = nowIso;
+  cart.auditRecordedByStaffId = user.id;
+  cart.auditRecordedByStaffName = user.name;
+  cart.updatedAt = nowIso;
+
+  const summaryDesc =
+    result === 'matches'
+      ? 'Matches'
+      : result === 'missing'
+      ? `Items missing (${parsedMissing})`
+      : `Items extra (${parsedExtra})`;
+
+  logAudit(
+    user,
+    'CART_AUDIT_RECORDED',
+    'cart',
+    cart.id,
+    `Audit result for ${cart.shortCode}: ${summaryDesc}${cleanNote ? ` — ${cleanNote}` : ''}`,
+    cart.supermarketId,
+    cart.branchId
+  );
+  db.save();
+
+  return res.json({ success: true, cart });
+});
+
 app.post('/api/cashier/verify', requireAuth, (req, res) => {
   const user = (req as any).user as User;
   if (user.role === 'shopper') {
@@ -6741,6 +7045,12 @@ app.post('/api/cashier/verify', requireAuth, (req, res) => {
     return res.status(400).json({ error: `Cart is already ${cart.status}` });
   }
 
+  if (cart.auditSelected && !cart.auditResult) {
+    return res.status(400).json({
+      error: 'Random cart audit check is required before verification can complete.',
+    });
+  }
+
   cart.status = 'verified';
   cart.verifiedByStaffId = user.id;
   cart.verifiedAt = new Date().toISOString();
@@ -6751,7 +7061,7 @@ app.post('/api/cashier/verify', requireAuth, (req, res) => {
   // Re-evaluate cart totals (keeps applied coupon exact on verification)
   recalculateCart(cart, cart.branchId, data.promotions, data.coupons || []);
 
-  // Award Loyalty Points strictly on cashier verification (idempotent, configurable rates/caps/min spend)
+  // Award Loyalty Points strictly on cashier verification (or hold on audit mismatch until confirmed)
   const pointsEarned = awardPointsForVerifiedCart(data, cart, user);
 
   // Idempotently record coupon redemption stats ONLY once cashier verifies the cart
@@ -6781,13 +7091,20 @@ app.post('/api/cashier/verify', requireAuth, (req, res) => {
     'CART_VERIFIED',
     'cart',
     cart.id,
-    `Cart ${cart.shortCode} verified by ${user.name}${pointsEarned > 0 ? ` (+${pointsEarned} loyalty pts)` : ''}${cart.appliedCouponCode ? ` [Coupon ${cart.appliedCouponCode}]` : ''}`,
+    `Cart ${cart.shortCode} verified by ${user.name}${pointsEarned > 0 ? ` (+${pointsEarned} loyalty pts)` : ''}${
+      cart.loyaltyHoldStatus === 'held' ? ' [loyalty points held pending audit confirmation]' : ''
+    }${cart.appliedCouponCode ? ` [Coupon ${cart.appliedCouponCode}]` : ''}`,
     cart.supermarketId,
     cart.branchId
   );
   db.save();
 
-  res.json({ success: true, cart, loyaltyPointsEarned: pointsEarned });
+  res.json({
+    success: true,
+    cart,
+    loyaltyPointsEarned: pointsEarned,
+    loyaltyHoldStatus: cart.loyaltyHoldStatus || 'none',
+  });
 });
 
 app.post('/api/cashier/complete', requireAuth, (req, res) => {
@@ -6818,6 +7135,11 @@ app.post('/api/cashier/complete', requireAuth, (req, res) => {
   if (cart.status === 'cancelled') {
     return res.status(400).json({ error: 'Cart is cancelled' });
   }
+  if (cart.auditSelected && !cart.auditResult) {
+    return res.status(400).json({
+      error: 'Random cart audit check is required before checkout completion.',
+    });
+  }
   if (cart.status !== 'verified') {
     return res.status(400).json({
       error: 'Unverified carts cannot be completed or earn loyalty points. Verify the cart at the till first.',
@@ -6835,7 +7157,7 @@ app.post('/api/cashier/complete', requireAuth, (req, res) => {
     }
   });
 
-  // Never double-award points on completion; verify already awarded idempotently
+  // Never double-award points on completion; verify already awarded or held idempotently
   const pointsEarned = awardPointsForVerifiedCart(data, cart, user);
 
   logAudit(
@@ -6849,12 +7171,68 @@ app.post('/api/cashier/complete', requireAuth, (req, res) => {
   );
   db.save();
 
-  res.json({ success: true, cart, loyaltyPointsEarned: cart.loyaltyPointsEarned || pointsEarned || 0 });
+  res.json({
+    success: true,
+    cart,
+    loyaltyPointsEarned: cart.loyaltyPointsEarned || pointsEarned || 0,
+    loyaltyHoldStatus: cart.loyaltyHoldStatus || 'none',
+  });
 });
+
+// Cashier or Owner confirms and releases held loyalty points after resolving an audit mismatch
+app.post(
+  ['/api/cashier/cart-audits/:cartId/confirm-loyalty', '/api/owner/cart-audits/:cartId/confirm-loyalty'],
+  requireAuth,
+  (req, res) => {
+    const user = (req as any).user as User;
+    const isOwnerRoute = req.path.includes('/api/owner/');
+    if (user.role === 'shopper') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    if (isOwnerRoute && user.role !== 'owner' && user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden: Only store owner or admin can confirm via owner endpoint.' });
+    }
+    if (user.role === 'staff' && !user.permissions?.verifyCarts) {
+      return res.status(403).json({ error: 'Permission denied: Staff cannot confirm loyalty holds.' });
+    }
+
+    const data = db.getRaw();
+    const cart = data.carts.find((c) => c.id === req.params.cartId);
+    if (!cart) return res.status(404).json({ error: 'Cart not found' });
+
+    if (user.role === 'staff' && cart.branchId !== user.branchId) {
+      return res.status(403).json({ error: 'Forbidden: Cart belongs to another branch.' });
+    }
+    if (user.role === 'owner' && cart.supermarketId !== user.supermarketId) {
+      return res.status(403).json({ error: 'Forbidden: Cart belongs to another supermarket.' });
+    }
+
+    if (cart.loyaltyHoldStatus !== 'held') {
+      return res.status(400).json({ error: 'No held loyalty points pending confirmation on this cart.' });
+    }
+
+    const releasedPoints = releaseHeldLoyaltyPointsForCart(data, cart, user);
+    db.save();
+
+    return res.json({
+      success: true,
+      cart,
+      pointsReleased: releasedPoints,
+      loyaltyHoldStatus: cart.loyaltyHoldStatus,
+    });
+  }
+);
 
 // ==========================================
 // 7. OWNER & STAFF MANAGEMENT & PERMISSIONS
 // ==========================================
+
+function normalizeAuditPercentValue(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(50, Math.round(raw)));
+  }
+  return 10;
+}
 
 app.get('/api/owner/overview', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
   const user = (req as any).user as User;
@@ -6885,6 +7263,10 @@ app.get('/api/owner/overview', requireAuth, requireRole(['owner', 'admin']), (re
 
   res.json({
     supermarket: sanitizeSupermarketPublic(supermarket),
+    auditSettings: {
+      randomCartAuditEnabled: Boolean(supermarket.randomCartAuditEnabled),
+      randomCartAuditPercent: normalizeAuditPercentValue(supermarket.randomCartAuditPercent),
+    },
     branches,
     staff,
     productsCount: products.length,
@@ -6892,6 +7274,348 @@ app.get('/api/owner/overview', requireAuth, requireRole(['owner', 'admin']), (re
     lowStockCount,
     auditLogs,
   });
+});
+
+app.get('/api/owner/audit-settings', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  if (user.role === 'owner' && req.query.supermarketId && req.query.supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const smId = user.role === 'admin' ? String(req.query.supermarketId || '') : user.supermarketId;
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === smId);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+  return res.json({
+    randomCartAuditEnabled: Boolean(sm.randomCartAuditEnabled),
+    randomCartAuditPercent: normalizeAuditPercentValue(sm.randomCartAuditPercent),
+  });
+});
+
+app.put('/api/owner/audit-settings', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const { supermarketId, enabled, percent } = req.body || {};
+  if (user.role === 'owner' && supermarketId && supermarketId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot update audit settings for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? supermarketId : user.supermarketId;
+  if (!targetSmId || !canAccessSupermarket(user, targetSmId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === targetSmId);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  if (typeof enabled !== 'boolean') {
+    return res.status(400).json({ error: 'enabled must be a boolean.' });
+  }
+  const pctNum = Number(percent);
+  if (!Number.isInteger(pctNum) || pctNum < 0 || pctNum > 50) {
+    return res.status(400).json({ error: 'Audit percentage must be an integer between 0 and 50.' });
+  }
+
+  sm.randomCartAuditEnabled = enabled;
+  sm.randomCartAuditPercent = pctNum;
+
+  logAudit(
+    user,
+    'AUDIT_SETTINGS_UPDATED',
+    'supermarket',
+    sm.id,
+    `Updated random cart audit: ${enabled ? 'ON' : 'OFF'} at ${pctNum}%`,
+    sm.id,
+    null
+  );
+  db.save();
+
+  return res.json({
+    randomCartAuditEnabled: sm.randomCartAuditEnabled,
+    randomCartAuditPercent: sm.randomCartAuditPercent,
+  });
+});
+
+function computeOwnerCartAuditReport(
+  data: ReturnType<typeof db.getRaw>,
+  sm: Supermarket,
+  branchIdFilter?: string | null
+): OwnerCartAuditReport {
+  const smBranches = data.branches.filter((b) => b.supermarketId === sm.id);
+  const branchNameById = new Map(smBranches.map((b) => [b.id, b.name]));
+  const auditedCarts = data.carts
+    .filter(
+      (c) =>
+        c.supermarketId === sm.id &&
+        c.auditSelected &&
+        c.auditResult &&
+        (!branchIdFilter || c.branchId === branchIdFilter)
+    )
+    .sort(
+      (a, b) =>
+        new Date(b.auditRecordedAt || b.updatedAt).getTime() -
+        new Date(a.auditRecordedAt || a.updatedAt).getTime()
+    );
+
+  let matchesCount = 0;
+  let missingCount = 0;
+  let extraCount = 0;
+  let heldLoyaltyCount = 0;
+
+  const branchBuckets = new Map<
+    string,
+    { branchId: string; branchName: string; auditedCount: number; matchCount: number; missingCount: number; extraCount: number }
+  >();
+  for (const br of smBranches) {
+    if (!branchIdFilter || br.id === branchIdFilter) {
+      branchBuckets.set(br.id, {
+        branchId: br.id,
+        branchName: br.name,
+        auditedCount: 0,
+        matchCount: 0,
+        missingCount: 0,
+        extraCount: 0,
+      });
+    }
+  }
+
+  const cashierBuckets = new Map<
+    string,
+    { staffId: string; cashierName: string; branchId: string; branchName: string; auditedCount: number; matchCount: number; missingCount: number; extraCount: number }
+  >();
+
+  const dateBuckets = new Map<string, { date: string; auditedCount: number; matchCount: number; mismatchCount: number }>();
+
+  for (const c of auditedCarts) {
+    const isMatch = c.auditResult === 'matches';
+    const isMissing = c.auditResult === 'missing';
+    const isExtra = c.auditResult === 'extra';
+    if (isMatch) matchesCount += 1;
+    if (isMissing) missingCount += 1;
+    if (isExtra) extraCount += 1;
+    if (c.loyaltyHoldStatus === 'held') heldLoyaltyCount += 1;
+
+    const brName = branchNameById.get(c.branchId) || 'Branch';
+    const bBucket = branchBuckets.get(c.branchId) || {
+      branchId: c.branchId,
+      branchName: brName,
+      auditedCount: 0,
+      matchCount: 0,
+      missingCount: 0,
+      extraCount: 0,
+    };
+    bBucket.auditedCount += 1;
+    if (isMatch) bBucket.matchCount += 1;
+    if (isMissing) bBucket.missingCount += 1;
+    if (isExtra) bBucket.extraCount += 1;
+    branchBuckets.set(c.branchId, bBucket);
+
+    const staffId = c.auditRecordedByStaffId || c.verifiedByStaffId || 'unknown';
+    const cashierUser = data.users.find((u) => u.id === staffId);
+    const cashierName = c.auditRecordedByStaffName || cashierUser?.name || 'Cashier';
+    const cashierKey = `${staffId}::${c.branchId}`;
+    const cBucket = cashierBuckets.get(cashierKey) || {
+      staffId,
+      cashierName,
+      branchId: c.branchId,
+      branchName: brName,
+      auditedCount: 0,
+      matchCount: 0,
+      missingCount: 0,
+      extraCount: 0,
+    };
+    cBucket.auditedCount += 1;
+    if (isMatch) cBucket.matchCount += 1;
+    if (isMissing) cBucket.missingCount += 1;
+    if (isExtra) cBucket.extraCount += 1;
+    cashierBuckets.set(cashierKey, cBucket);
+
+    const dayKey = (c.auditRecordedAt || c.updatedAt || c.createdAt).slice(0, 10);
+    const dBucket = dateBuckets.get(dayKey) || {
+      date: dayKey,
+      auditedCount: 0,
+      matchCount: 0,
+      mismatchCount: 0,
+    };
+    dBucket.auditedCount += 1;
+    if (isMatch) dBucket.matchCount += 1;
+    else dBucket.mismatchCount += 1;
+    dateBuckets.set(dayKey, dBucket);
+  }
+
+  const cartsAudited = auditedCarts.length;
+  const mismatchCount = missingCount + extraCount;
+  const matchRatePct = cartsAudited > 0 ? Math.round((matchesCount / cartsAudited) * 1000) / 10 : 0;
+
+  return {
+    settings: {
+      randomCartAuditEnabled: Boolean(sm.randomCartAuditEnabled),
+      randomCartAuditPercent: normalizeAuditPercentValue(sm.randomCartAuditPercent),
+    },
+    kpis: {
+      cartsAudited,
+      matchesCount,
+      missingCount,
+      extraCount,
+      mismatchCount,
+      matchRatePct,
+      heldLoyaltyCount,
+    },
+    perBranch: Array.from(branchBuckets.values()).map((b) => ({
+      ...b,
+      mismatchCount: b.missingCount + b.extraCount,
+      matchRatePct: b.auditedCount > 0 ? Math.round((b.matchCount / b.auditedCount) * 1000) / 10 : 0,
+    })),
+    perCashier: Array.from(cashierBuckets.values()).map((c) => ({
+      ...c,
+      mismatchCount: c.missingCount + c.extraCount,
+    })),
+    trendOverTime: Array.from(dateBuckets.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    recentAudits: auditedCarts.slice(0, 50).map((c) => ({
+      cartId: c.id,
+      shortCode: c.shortCode,
+      branchId: c.branchId,
+      branchName: branchNameById.get(c.branchId) || 'Branch',
+      status: c.status,
+      auditResult: (c.auditResult || 'matches') as 'matches' | 'missing' | 'extra',
+      missingCount: typeof c.auditMissingCount === 'number' ? c.auditMissingCount : null,
+      extraCount: typeof c.auditExtraCount === 'number' ? c.auditExtraCount : null,
+      note: c.auditNote || '',
+      auditedAt: c.auditRecordedAt || c.updatedAt,
+      cashierName: c.auditRecordedByStaffName || 'Cashier',
+      loyaltyHoldStatus: (c.loyaltyHoldStatus || 'none') as 'none' | 'held' | 'released',
+      loyaltyHeldPoints: c.loyaltyHeldPoints || 0,
+    })),
+  };
+}
+
+app.get('/api/owner/cart-audits', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const reqSmId = typeof req.query.supermarketId === 'string' ? req.query.supermarketId : undefined;
+  const branchId = typeof req.query.branchId === 'string' && req.query.branchId ? req.query.branchId : null;
+
+  if (user.role === 'owner' && reqSmId && reqSmId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden: Cannot access audit reports for another supermarket.' });
+  }
+  const targetSmId = user.role === 'admin' ? reqSmId : user.supermarketId;
+  if (!targetSmId) return res.status(400).json({ error: 'supermarketId is required' });
+
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === targetSmId);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  if (branchId) {
+    const branch = data.branches.find((b) => b.id === branchId && b.supermarketId === sm.id);
+    if (!branch) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  return res.json(computeOwnerCartAuditReport(data, sm, branchId));
+});
+
+app.get('/api/owner/cart-audits/csv', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
+  const user = (req as any).user as User;
+  const reqSmId = typeof req.query.supermarketId === 'string' ? req.query.supermarketId : undefined;
+  const branchId = typeof req.query.branchId === 'string' && req.query.branchId ? req.query.branchId : null;
+
+  if (user.role === 'owner' && reqSmId && reqSmId !== user.supermarketId) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const targetSmId = user.role === 'admin' ? reqSmId : user.supermarketId;
+  if (!targetSmId) return res.status(400).json({ error: 'supermarketId is required' });
+
+  const data = db.getRaw();
+  const sm = data.supermarkets.find((s) => s.id === targetSmId);
+  if (!sm) return res.status(404).json({ error: 'Supermarket not found' });
+
+  if (branchId) {
+    const branch = data.branches.find((b) => b.id === branchId && b.supermarketId === sm.id);
+    if (!branch) {
+      return res.status(403).json({ error: 'Forbidden: Branch does not belong to your supermarket.' });
+    }
+  }
+
+  const report = computeOwnerCartAuditReport(data, sm, branchId);
+  const safeCell = (raw: unknown) => {
+    const str = String(raw ?? '');
+    const trimmed = str.trimStart();
+    const guarded =
+      trimmed.startsWith('=') ||
+      trimmed.startsWith('+') ||
+      trimmed.startsWith('-') ||
+      trimmed.startsWith('@') ||
+      trimmed.startsWith('\t') ||
+      trimmed.startsWith('\r')
+        ? `'${str}`
+        : str;
+    return `"${guarded.replace(/"/g, '""')}"`;
+  };
+
+  const lines: string[] = [
+    'section,label,branch,audited_count,matches_count,missing_count,extra_count,mismatch_count,match_rate_pct',
+    [
+      safeCell('summary'),
+      safeCell(sm.name),
+      safeCell(branchId || 'All branches'),
+      report.kpis.cartsAudited,
+      report.kpis.matchesCount,
+      report.kpis.missingCount,
+      report.kpis.extraCount,
+      report.kpis.mismatchCount,
+      report.kpis.matchRatePct,
+    ].join(','),
+  ];
+
+  for (const br of report.perBranch) {
+    lines.push(
+      [
+        safeCell('branch'),
+        safeCell(br.branchName),
+        safeCell(br.branchName),
+        br.auditedCount,
+        br.matchCount,
+        br.missingCount,
+        br.extraCount,
+        br.mismatchCount,
+        br.matchRatePct,
+      ].join(',')
+    );
+  }
+
+  for (const cs of report.perCashier) {
+    lines.push(
+      [
+        safeCell('cashier'),
+        safeCell(cs.cashierName),
+        safeCell(cs.branchName),
+        cs.auditedCount,
+        cs.matchCount,
+        cs.missingCount,
+        cs.extraCount,
+        cs.mismatchCount,
+        cs.auditedCount > 0 ? Math.round((cs.matchCount / cs.auditedCount) * 1000) / 10 : 0,
+      ].join(',')
+    );
+  }
+
+  for (const td of report.trendOverTime) {
+    lines.push(
+      [
+        safeCell('daily_trend'),
+        safeCell(td.date),
+        safeCell(branchId || 'All branches'),
+        td.auditedCount,
+        td.matchCount,
+        0,
+        0,
+        td.mismatchCount,
+        td.auditedCount > 0 ? Math.round((td.matchCount / td.auditedCount) * 1000) / 10 : 0,
+      ].join(',')
+    );
+  }
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="cart_audit_report.csv"');
+  return res.send(lines.join('\n'));
 });
 
 app.post('/api/owner/branches', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
@@ -7000,98 +7724,197 @@ app.post('/api/owner/branches', requireAuth, requireRole(['owner', 'admin']), (r
   res.json(newBranch);
 });
 
-// Owner can update or clear a branch's location within their own supermarket chain (staff cannot edit)
-app.put(['/api/owner/branches/:branchId', '/api/owner/branches/:branchId/location'], requireAuth, requireRole(['owner', 'admin']), (req, res) => {
-  const user = (req as any).user as User;
-  const data = db.getRaw();
-  const branch = data.branches.find((b) => b.id === req.params.branchId);
-  if (!branch) return res.status(404).json({ error: 'Branch not found' });
+// Owner can update branch location and full branch Store Info within their own supermarket chain (staff cannot edit)
+app.put(
+  ['/api/owner/branches/:branchId', '/api/owner/branches/:branchId/location', '/api/owner/branches/:branchId/info'],
+  requireAuth,
+  requireRole(['owner', 'admin']),
+  (req, res) => {
+    const user = (req as any).user as User;
+    const data = db.getRaw();
+    const branch = data.branches.find((b) => b.id === req.params.branchId);
+    if (!branch) return res.status(404).json({ error: 'Branch not found' });
 
-  if (!canAccessSupermarket(user, branch.supermarketId)) {
-    return res.status(403).json({ error: 'Forbidden: Cannot edit branches for another supermarket.' });
-  }
-
-  const {
-    name,
-    address,
-    streetAddress,
-    city,
-    phone,
-    clearLocation,
-    latitude,
-    longitude,
-    accuracy,
-    locationAccuracyM,
-    locationSource,
-    locationCapturedAt,
-  } = req.body || {};
-
-  if (clearLocation === true) {
-    branch.latitude = null;
-    branch.longitude = null;
-    branch.locationAccuracyM = null;
-    branch.locationSource = null;
-    branch.locationCapturedAt = null;
-    branch.locationVerified = false;
-  } else {
-    const hasLat = latitude !== undefined && latitude !== null && latitude !== '';
-    const hasLng = longitude !== undefined && longitude !== null && longitude !== '';
-    if (hasLat || hasLng) {
-      if (!hasLat || !hasLng) {
-        return res.status(400).json({ error: 'Both latitude and longitude are required when updating location.' });
-      }
-      const geoRes = validateGeoCoordinatesInput({
-        latitude,
-        longitude,
-        accuracy: locationAccuracyM ?? accuracy,
-        source: locationSource,
-        timestamp: locationCapturedAt,
-      });
-      if (!geoRes.valid) {
-        return res.status(400).json({ error: (geoRes as { valid: false; error: string }).error });
-      }
-      branch.latitude = geoRes.latitude;
-      branch.longitude = geoRes.longitude;
-      branch.locationAccuracyM = geoRes.accuracy;
-      branch.locationSource = geoRes.source;
-      branch.locationCapturedAt = geoRes.timestamp;
-      branch.locationVerified = true;
+    if (!canAccessSupermarket(user, branch.supermarketId)) {
+      return res.status(403).json({ error: 'Forbidden: Cannot edit branches for another supermarket.' });
     }
-  }
 
-  if (typeof name === 'string' && name.trim()) {
-    branch.name = sanitizePlainText(name, 120);
-  }
-  if (typeof city === 'string' && city.trim()) {
-    branch.city = sanitizePlainText(city, 100);
-  }
-  if (typeof streetAddress === 'string') {
-    branch.streetAddress = sanitizePlainText(streetAddress, 180) || undefined;
-  }
-  if (typeof address === 'string' && address.trim()) {
-    branch.address = sanitizePlainText(address, 180);
-  } else if (branch.streetAddress || branch.city) {
-    branch.address = [branch.streetAddress, branch.city].filter(Boolean).join(', ') || branch.address;
-  }
-  if (typeof phone === 'string' && phone.trim()) {
-    branch.phone = sanitizePlainText(phone, 30);
-  }
+    const {
+      name,
+      address,
+      streetAddress,
+      city,
+      phone,
+      clearLocation,
+      latitude,
+      longitude,
+      accuracy,
+      locationAccuracyM,
+      locationSource,
+      locationCapturedAt,
+      openingHours,
+      holidayClosures,
+      services,
+      noticeEn,
+      noticeSw,
+    } = req.body || {};
 
-  logAudit(
-    user,
-    'BRANCH_LOCATION_UPDATED',
-    'branch',
-    branch.id,
-    branch.locationVerified
-      ? `Updated location for branch ${branch.name} (${branch.latitude}, ${branch.longitude}, source=${branch.locationSource})`
-      : `Cleared GPS location for branch ${branch.name}`,
-    branch.supermarketId,
-    branch.id
-  );
-  db.save();
+    if (clearLocation === true) {
+      branch.latitude = null;
+      branch.longitude = null;
+      branch.locationAccuracyM = null;
+      branch.locationSource = null;
+      branch.locationCapturedAt = null;
+      branch.locationVerified = false;
+    } else {
+      const hasLat = latitude !== undefined && latitude !== null && latitude !== '';
+      const hasLng = longitude !== undefined && longitude !== null && longitude !== '';
+      if (hasLat || hasLng) {
+        if (!hasLat || !hasLng) {
+          return res.status(400).json({ error: 'Both latitude and longitude are required when updating location.' });
+        }
+        const geoRes = validateGeoCoordinatesInput({
+          latitude,
+          longitude,
+          accuracy: locationAccuracyM ?? accuracy,
+          source: locationSource,
+          timestamp: locationCapturedAt,
+        });
+        if (!geoRes.valid) {
+          return res.status(400).json({ error: (geoRes as { valid: false; error: string }).error });
+        }
+        branch.latitude = geoRes.latitude;
+        branch.longitude = geoRes.longitude;
+        branch.locationAccuracyM = geoRes.accuracy;
+        branch.locationSource = geoRes.source;
+        branch.locationCapturedAt = geoRes.timestamp;
+        branch.locationVerified = true;
+      }
+    }
 
-  res.json(branch);
-});
+    if (openingHours !== undefined) {
+      if (!openingHours || typeof openingHours !== 'object' || Array.isArray(openingHours)) {
+        return res.status(400).json({ error: 'openingHours must be a weekday schedule object.' });
+      }
+      const nextHours: BranchOpeningHours = {};
+      for (const day of WEEKDAY_ORDER) {
+        const entry = (openingHours as Record<string, any>)[day];
+        if (!entry) continue;
+        if (typeof entry !== 'object') {
+          return res.status(400).json({ error: `Invalid opening hours entry for ${day}.` });
+        }
+        const closed = Boolean(entry.closed);
+        const open = sanitizePlainText(entry.open, 10) || '08:00';
+        const close = sanitizePlainText(entry.close, 10) || '21:00';
+        if (!closed && (!isValidTime24h(open) || !isValidTime24h(close))) {
+          return res.status(400).json({
+            error: `Invalid opening or closing time for ${day}. Use 24-hour HH:MM format.`,
+          });
+        }
+        nextHours[day as WeekdayKey] = { open, close, closed };
+      }
+      branch.openingHours = nextHours;
+    }
+
+    if (holidayClosures !== undefined) {
+      if (!Array.isArray(holidayClosures)) {
+        return res.status(400).json({ error: 'holidayClosures must be an array.' });
+      }
+      if (holidayClosures.length > 30) {
+        return res.status(400).json({ error: 'Too many holiday closure entries (max 30).' });
+      }
+      const nextHolidays: BranchHolidayClosure[] = [];
+      for (const h of holidayClosures) {
+        if (!h || typeof h !== 'object') {
+          return res.status(400).json({ error: 'Invalid holiday closure item.' });
+        }
+        const dateStr = sanitizePlainText(h.date, 20);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          return res.status(400).json({ error: 'Holiday closure date must use YYYY-MM-DD format.' });
+        }
+        const parsed = new Date(`${dateStr}T00:00:00Z`);
+        if (Number.isNaN(parsed.getTime())) {
+          return res.status(400).json({ error: `Invalid holiday date: ${dateStr}` });
+        }
+        const cleanLabel = sanitizePlainText(h.label, 60);
+        nextHolidays.push(cleanLabel ? { date: dateStr, label: cleanLabel } : { date: dateStr });
+      }
+      branch.holidayClosures = nextHolidays;
+    }
+
+    if (services !== undefined) {
+      if (!Array.isArray(services)) {
+        return res.status(400).json({ error: 'services must be an array of service names.' });
+      }
+      const uniqueServices: string[] = [];
+      for (const s of services.slice(0, 15)) {
+        const clean = sanitizePlainText(s, 36);
+        if (clean && !uniqueServices.includes(clean)) {
+          uniqueServices.push(clean);
+        }
+      }
+      branch.services = uniqueServices;
+    }
+
+    if (noticeEn !== undefined) {
+      const strippedFull = typeof noticeEn === 'string'
+        ? noticeEn.replace(/<[^>]*>/g, ' ').replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim()
+        : '';
+      if (strippedFull.length > 140) {
+        return res.status(400).json({ error: 'English branch notice must be 140 characters or fewer.' });
+      }
+      branch.noticeEn = sanitizePlainText(strippedFull, 140);
+    }
+
+    if (noticeSw !== undefined) {
+      const strippedFull = typeof noticeSw === 'string'
+        ? noticeSw.replace(/<[^>]*>/g, ' ').replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim()
+        : '';
+      if (strippedFull.length > 140) {
+        return res.status(400).json({ error: 'Swahili branch notice must be 140 characters or fewer.' });
+      }
+      branch.noticeSw = sanitizePlainText(strippedFull, 140);
+    }
+
+    if (typeof name === 'string' && name.trim()) {
+      branch.name = sanitizePlainText(name, 120);
+    }
+    if (typeof city === 'string' && city.trim()) {
+      branch.city = sanitizePlainText(city, 100);
+    }
+    if (typeof streetAddress === 'string') {
+      branch.streetAddress = sanitizePlainText(streetAddress, 180) || undefined;
+    }
+    if (typeof address === 'string' && address.trim()) {
+      branch.address = sanitizePlainText(address, 180);
+    } else if (branch.streetAddress || branch.city) {
+      branch.address = [branch.streetAddress, branch.city].filter(Boolean).join(', ') || branch.address;
+    }
+    if (typeof phone === 'string' && phone.trim()) {
+      branch.phone = sanitizePlainText(phone, 30);
+    }
+
+    branch.infoUpdatedAt = new Date().toISOString();
+
+    const isInfoRoute = req.path.endsWith('/info') || openingHours !== undefined || noticeEn !== undefined || noticeSw !== undefined || services !== undefined || holidayClosures !== undefined;
+    logAudit(
+      user,
+      isInfoRoute ? 'BRANCH_INFO_UPDATED' : 'BRANCH_LOCATION_UPDATED',
+      'branch',
+      branch.id,
+      isInfoRoute
+        ? `Updated store info for branch ${branch.name}`
+        : branch.locationVerified
+        ? `Updated location for branch ${branch.name} (${branch.latitude}, ${branch.longitude}, source=${branch.locationSource})`
+        : `Cleared GPS location for branch ${branch.name}`,
+      branch.supermarketId,
+      branch.id
+    );
+    db.save();
+
+    res.json(branch);
+  }
+);
 
 // Create Staff Member with Preset or Custom Permissions
 app.post('/api/owner/staff', requireAuth, requireRole(['owner', 'admin']), (req, res) => {
@@ -9331,6 +10154,34 @@ app.get('/api/owner/analytics/csv', ownerAnalyticsRateLimiter, requireAuth, requ
 // 9. SYSTEM ADMIN ENDPOINTS & ANNOUNCEMENTS & SUPPORT
 // ==========================================
 
+function computeAdminCartAuditSummary(data: ReturnType<typeof db.getRaw>): AdminCartAuditSummary {
+  const audited = data.carts.filter((c) => c.auditSelected && c.auditResult);
+  const totalAuditedCarts = audited.length;
+  const totalMatches = audited.filter((c) => c.auditResult === 'matches').length;
+  const totalMissingMismatches = audited.filter((c) => c.auditResult === 'missing').length;
+  const totalExtraMismatches = audited.filter((c) => c.auditResult === 'extra').length;
+  const totalMismatches = totalMissingMismatches + totalExtraMismatches;
+  const matchRatePct =
+    totalAuditedCarts > 0 ? Math.round((totalMatches / totalAuditedCarts) * 1000) / 10 : 0;
+  const heldLoyaltyCount = data.carts.filter((c) => c.loyaltyHoldStatus === 'held').length;
+  const enabledSupermarketsCount = data.supermarkets.filter((s) => Boolean(s.randomCartAuditEnabled)).length;
+  return {
+    totalAuditedCarts,
+    totalMatches,
+    totalMissingMismatches,
+    totalExtraMismatches,
+    totalMismatches,
+    matchRatePct,
+    heldLoyaltyCount,
+    enabledSupermarketsCount,
+  };
+}
+
+app.get('/api/admin/audit-summary', requireAuth, requireRole(['admin']), (_req, res) => {
+  const data = db.getRaw();
+  return res.json(computeAdminCartAuditSummary(data));
+});
+
 app.get('/api/admin/metrics', requireAuth, requireRole(['admin']), (req, res) => {
   const data = db.getRaw();
   const coupons = data.coupons || [];
@@ -9352,6 +10203,7 @@ app.get('/api/admin/metrics', requireAuth, requireRole(['admin']), (req, res) =>
     totalCouponUses: coupons.reduce((sum, c) => sum + (c.usedCount || 0), 0),
     totalCouponSavingsKes: coupons.reduce((sum, c) => sum + (c.totalSavingKes || 0), 0),
     totalCouponBonusPointsGiven: coupons.reduce((sum, c) => sum + (c.totalBonusPointsGiven || 0), 0),
+    cartAuditSummary: computeAdminCartAuditSummary(data),
   });
 });
 
@@ -10921,6 +11773,28 @@ function awardPointsForVerifiedCart(
   const monthlyRemaining = Math.max(0, settings.monthlyCapPoints - earnedThisMonth);
   const awardedPoints = Math.max(0, Math.min(rawPoints, dailyRemaining, monthlyRemaining));
 
+  // If cart was selected for audit and cashier recorded a mismatch, hold loyalty points until cashier or owner confirms
+  if (
+    cart.auditSelected &&
+    (cart.auditResult === 'missing' || cart.auditResult === 'extra') &&
+    cart.loyaltyHoldStatus !== 'released'
+  ) {
+    cart.loyaltyHoldStatus = 'held';
+    cart.loyaltyHeldPoints = awardedPoints;
+    cart.loyaltyPointsEarned = 0;
+
+    logAudit(
+      verifierUser,
+      'LOYALTY_POINTS_HELD',
+      'loyalty',
+      cart.id,
+      `Held ${awardedPoints} loyalty pts for cart ${cart.shortCode} pending audit confirmation (${cart.auditResult})`,
+      cart.supermarketId,
+      cart.branchId
+    );
+    return 0;
+  }
+
   if (awardedPoints <= 0) {
     cart.loyaltyPointsEarned = 0;
     return 0;
@@ -10961,6 +11835,9 @@ function awardPointsForVerifiedCart(
   });
 
   cart.loyaltyPointsEarned = awardedPoints;
+  if (!cart.loyaltyHoldStatus) {
+    cart.loyaltyHoldStatus = 'none';
+  }
 
   logAudit(
     verifierUser,
@@ -10973,6 +11850,102 @@ function awardPointsForVerifiedCart(
   );
 
   return awardedPoints;
+}
+
+function releaseHeldLoyaltyPointsForCart(
+  data: ReturnType<typeof db.getRaw>,
+  cart: Cart,
+  actorUser: User
+): number {
+  ensureLoyaltyContainers(data);
+  if (cart.loyaltyHoldStatus !== 'held') {
+    return 0;
+  }
+  const nowIso = new Date().toISOString();
+  cart.loyaltyHoldStatus = 'released';
+  cart.loyaltyReleasedAt = nowIso;
+  cart.loyaltyReleasedByUserId = actorUser.id;
+  cart.updatedAt = nowIso;
+
+  // Idempotency guard: if earn entry already exists on ledger, do not double-award
+  if (
+    data.loyaltyLedger.some((e) => e.cartId === cart.id && e.type === 'earn') ||
+    data.loyaltyTransactions.some((tx) => tx.cartId === cart.id)
+  ) {
+    return 0;
+  }
+
+  const shopperUser = data.users.find((u) => u.id === cart.shopperId);
+  const heldPts = Math.max(0, Number(cart.loyaltyHeldPoints) || 0);
+  if (!shopperUser || shopperUser.role !== 'shopper' || shopperUser.status !== 'active' || heldPts <= 0) {
+    cart.loyaltyPointsEarned = 0;
+    logAudit(
+      actorUser,
+      'LOYALTY_HOLD_RELEASED',
+      'loyalty',
+      cart.id,
+      `Confirmed audit hold resolution for cart ${cart.shortCode} (0 pts released)`,
+      cart.supermarketId,
+      cart.branchId
+    );
+    return 0;
+  }
+
+  const settings = data.loyaltySettings;
+  const { earnedToday, earnedThisMonth } = getEarnedWindowTotals(data, shopperUser.id);
+  const dailyRemaining = Math.max(0, settings.dailyCapPoints - earnedToday);
+  const monthlyRemaining = Math.max(0, settings.monthlyCapPoints - earnedThisMonth);
+  const pointsToAward = Math.max(0, Math.min(heldPts, dailyRemaining, monthlyRemaining));
+
+  if (pointsToAward > 0) {
+    const sm = data.supermarkets.find((s) => s.id === cart.supermarketId);
+    const br = data.branches.find((b) => b.id === cart.branchId);
+    appendLedgerEntry(data, {
+      userId: shopperUser.id,
+      type: 'earn',
+      amount: pointsToAward,
+      reason: `Confirmed loyalty for cart ${cart.shortCode} at ${br?.name || 'branch'} (KES ${cart.finalTotal.toLocaleString()})`,
+      cartId: cart.id,
+      cartShortCode: cart.shortCode,
+      supermarketId: cart.supermarketId,
+      supermarketName: sm?.name || 'Supermarket',
+      branchId: cart.branchId,
+      branchName: br?.name || 'Branch',
+      amountSpent: cart.finalTotal,
+      createdByUserId: actorUser.id,
+    });
+
+    data.loyaltyTransactions.unshift({
+      id: `lpt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      ownerKey: shopperUser.id,
+      userId: shopperUser.id,
+      supermarketId: cart.supermarketId,
+      supermarketName: sm?.name || 'Supermarket',
+      branchId: cart.branchId,
+      branchName: br?.name || 'Branch',
+      cartId: cart.id,
+      cartShortCode: cart.shortCode,
+      amountSpent: cart.finalTotal,
+      pointsEarned: pointsToAward,
+      createdAt: nowIso,
+    });
+
+    cart.loyaltyPointsEarned = pointsToAward;
+  } else {
+    cart.loyaltyPointsEarned = 0;
+  }
+
+  logAudit(
+    actorUser,
+    'LOYALTY_HOLD_RELEASED',
+    'loyalty',
+    cart.id,
+    `Confirmed & released ${pointsToAward} held loyalty pts for cart ${cart.shortCode} (${shopperUser.email})`,
+    cart.supermarketId,
+    cart.branchId
+  );
+
+  return pointsToAward;
 }
 
 function reverseCouponRedemptionForCart(

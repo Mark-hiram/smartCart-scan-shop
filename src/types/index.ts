@@ -186,6 +186,8 @@ export interface Supermarket {
   adminNotes?: string | null;
   sensitiveDataPurgedAt?: string | null;
   duplicateFlagCount?: number;
+  randomCartAuditEnabled?: boolean;
+  randomCartAuditPercent?: number;
   createdAt: string;
 }
 
@@ -202,6 +204,21 @@ export interface AiUsageRecord {
   language: 'en' | 'sw';
   hasCoords: boolean;
   createdAt: number;
+}
+
+export type WeekdayKey = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export interface BranchOpeningHoursEntry {
+  open: string;
+  close: string;
+  closed?: boolean;
+}
+
+export type BranchOpeningHours = Partial<Record<WeekdayKey, BranchOpeningHoursEntry>>;
+
+export interface BranchHolidayClosure {
+  date: string;
+  label?: string;
 }
 
 export interface Branch {
@@ -221,6 +238,12 @@ export interface Branch {
   phone: string;
   isActive: boolean;
   distanceKm?: number;
+  openingHours?: BranchOpeningHours;
+  holidayClosures?: BranchHolidayClosure[];
+  services?: string[];
+  noticeEn?: string;
+  noticeSw?: string;
+  infoUpdatedAt?: string | null;
 }
 
 export type BarcodeFormat = 'EAN_13' | 'EAN_8' | 'UPC_A' | 'UPC_E' | 'CODE_128';
@@ -601,6 +624,19 @@ export interface Cart {
   sharedEndedAt?: string | null;
   isSharedCart?: boolean;
   isCartOwner?: boolean;
+  auditDrawCompleted?: boolean;
+  auditSelected?: boolean;
+  auditResult?: 'matches' | 'missing' | 'extra' | null;
+  auditMissingCount?: number | null;
+  auditExtraCount?: number | null;
+  auditNote?: string | null;
+  auditRecordedAt?: string | null;
+  auditRecordedByStaffId?: string | null;
+  auditRecordedByStaffName?: string | null;
+  loyaltyHoldStatus?: 'none' | 'held' | 'released' | null;
+  loyaltyHeldPoints?: number | null;
+  loyaltyReleasedAt?: string | null;
+  loyaltyReleasedByUserId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -623,6 +659,15 @@ export interface GoodbyeSummaryData {
   supermarketName?: string;
   loyaltyEarnedOnCart: number | null;
   loyaltyBalance: number | null;
+  loyaltyHoldStatus?: 'none' | 'held' | 'released' | null;
+  items?: Array<{
+    id: string;
+    name: string;
+    quantity: number;
+    lockedPrice: number;
+    effectiveTotal: number;
+  }>;
+  finishedAt?: string;
   pendingOfflineFinish?: boolean;
   signedOutAfterShopping?: boolean;
   source?: 'finish_button' | 'sign_out';
@@ -638,6 +683,101 @@ export interface TransactionReceipt extends Cart {
   verifiedByName?: string;
   itemCount: number;
   noPaymentInApp?: boolean;
+}
+
+export interface CartReceiptData {
+  cartId: string;
+  shortCode: string;
+  status: CartStatus;
+  storeName: string;
+  branchName: string;
+  branchAddress?: string;
+  branchCity?: string;
+  dateIso: string;
+  items: Array<{
+    name: string;
+    quantity: number;
+    unitPriceKes: number;
+    lineTotalKes: number;
+  }>;
+  subtotalKes: number;
+  promoDiscountKes: number;
+  couponCode?: string | null;
+  couponDiscountKes: number;
+  finalTotalKes: number;
+  loyaltyPointsEarned: number;
+  loyaltyHoldStatus?: 'none' | 'held' | 'released' | null;
+  noPaymentInApp: true;
+  receiptDisclaimer: string;
+}
+
+export interface OwnerCartAuditReport {
+  settings: {
+    randomCartAuditEnabled: boolean;
+    randomCartAuditPercent: number;
+  };
+  kpis: {
+    cartsAudited: number;
+    matchesCount: number;
+    missingCount: number;
+    extraCount: number;
+    mismatchCount: number;
+    matchRatePct: number;
+    heldLoyaltyCount: number;
+  };
+  perBranch: Array<{
+    branchId: string;
+    branchName: string;
+    auditedCount: number;
+    matchCount: number;
+    missingCount: number;
+    extraCount: number;
+    mismatchCount: number;
+    matchRatePct: number;
+  }>;
+  perCashier: Array<{
+    staffId: string;
+    cashierName: string;
+    branchId: string;
+    branchName: string;
+    auditedCount: number;
+    matchCount: number;
+    missingCount: number;
+    extraCount: number;
+    mismatchCount: number;
+  }>;
+  trendOverTime: Array<{
+    date: string;
+    auditedCount: number;
+    matchCount: number;
+    mismatchCount: number;
+  }>;
+  recentAudits: Array<{
+    cartId: string;
+    shortCode: string;
+    branchId: string;
+    branchName: string;
+    status: CartStatus;
+    auditResult: 'matches' | 'missing' | 'extra';
+    missingCount: number | null;
+    extraCount: number | null;
+    note: string;
+    auditedAt: string;
+    cashierName: string;
+    loyaltyHoldStatus: 'none' | 'held' | 'released';
+    loyaltyHeldPoints: number;
+  }>;
+}
+
+export interface AdminCartAuditSummary {
+  totalAuditedCarts: number;
+  totalMatches: number;
+  totalMissingMismatches: number;
+  totalExtraMismatches: number;
+  totalMismatches: number;
+  matchRatePct: number;
+  heldLoyaltyCount: number;
+  enabledSupermarketsCount: number;
 }
 
 export interface AuditLog {

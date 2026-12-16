@@ -6,6 +6,10 @@ import { useTranslation } from '../utils/i18n';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
 import {
   Branch,
+  BranchOpeningHours,
+  BranchHolidayClosure,
+  OwnerCartAuditReport,
+  WeekdayKey,
   User,
   Promotion,
   AuditLog,
@@ -51,11 +55,18 @@ import {
   Trash2,
   Pause,
   Play,
+  Clock,
+  Sliders,
 } from 'lucide-react';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { OwnerAnalyticsSection } from '../components/OwnerAnalyticsSection';
 import { BranchLocationPicker, BranchLocationValue } from '../components/BranchLocationPicker';
 import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
+import {
+  WEEKDAY_ORDER,
+  BRANCH_SERVICE_PRESETS,
+  createDefaultOpeningHours,
+} from '../utils/storeHours';
 
 export const OwnerView: React.FC = () => {
   const { user, supermarket, token } = useAuth();
@@ -142,6 +153,40 @@ export const OwnerView: React.FC = () => {
   const [editBranchLocError, setEditBranchLocError] = useState<string | null>(null);
   const [isSavingBranchLoc, setIsSavingBranchLoc] = useState(false);
 
+  // Random Cart Audit Settings & Report state
+  const [auditSettingsEnabled, setAuditSettingsEnabled] = useState(false);
+  const [auditSettingsPercent, setAuditSettingsPercent] = useState<string>('10');
+  const [savingAuditSettings, setSavingAuditSettings] = useState(false);
+  const [auditSettingsFeedback, setAuditSettingsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [cartAuditReport, setCartAuditReport] = useState<OwnerCartAuditReport | null>(null);
+  const [cartAuditLoading, setCartAuditLoading] = useState(false);
+  const [cartAuditError, setCartAuditError] = useState<string | null>(null);
+  const [releasingLoyaltyCartId, setReleasingLoyaltyCartId] = useState<string | null>(null);
+
+  // Branch Store Info Editor modal state
+  const [editingBranchInfo, setEditingBranchInfo] = useState<Branch | null>(null);
+  const [branchInfoHours, setBranchInfoHours] = useState<BranchOpeningHours>(() =>
+    createDefaultOpeningHours()
+  );
+  const [branchInfoHolidays, setBranchInfoHolidays] = useState<BranchHolidayClosure[]>([]);
+  const [newHolidayDate, setNewHolidayDate] = useState('');
+  const [newHolidayLabel, setNewHolidayLabel] = useState('');
+  const [branchInfoPhone, setBranchInfoPhone] = useState('');
+  const [branchInfoStreet, setBranchInfoStreet] = useState('');
+  const [branchInfoCity, setBranchInfoCity] = useState('');
+  const [branchInfoServices, setBranchInfoServices] = useState<string[]>([]);
+  const [customServiceInput, setCustomServiceInput] = useState('');
+  const [branchInfoNoticeEn, setBranchInfoNoticeEn] = useState('');
+  const [branchInfoNoticeSw, setBranchInfoNoticeSw] = useState('');
+  const [branchInfoFeedback, setBranchInfoFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [isSavingBranchInfo, setIsSavingBranchInfo] = useState(false);
+
   // Coupons & Promo Codes state (Owner/Admin only)
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [showCouponModal, setShowCouponModal] = useState(false);
@@ -184,6 +229,7 @@ export const OwnerView: React.FC = () => {
   useBodyScrollLock(
     showAddBranchModal ||
       Boolean(editingBranchLocation) ||
+      Boolean(editingBranchInfo) ||
       showAddStaffModal ||
       Boolean(editingStaffMember) ||
       Boolean(showEditPriceStockModal) ||
@@ -320,6 +366,10 @@ export const OwnerView: React.FC = () => {
         setStaff(data.staff || []);
         setAuditLogs(data.auditLogs || []);
         setLowStockCount(data.lowStockCount || 0);
+        if (data.auditSettings) {
+          setAuditSettingsEnabled(Boolean(data.auditSettings.randomCartAuditEnabled));
+          setAuditSettingsPercent(String(data.auditSettings.randomCartAuditPercent ?? 10));
+        }
         if (data.branches?.length > 0 && !selectedBranchId) {
           setSelectedBranchId(data.branches[0].id);
         }
@@ -375,6 +425,181 @@ export const OwnerView: React.FC = () => {
     }
   };
 
+  const loadCartAudits = async () => {
+    if (!token) return;
+    setCartAuditLoading(true);
+    setCartAuditError(null);
+    try {
+      const qs = reportBranchFilter ? `?branchId=${encodeURIComponent(reportBranchFilter)}` : '';
+      const res = await fetch(`/api/owner/cart-audits${qs}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        setCartAuditReport(data);
+        if (data.settings) {
+          setAuditSettingsEnabled(Boolean(data.settings.randomCartAuditEnabled));
+          setAuditSettingsPercent(String(data.settings.randomCartAuditPercent ?? 10));
+        }
+      } else {
+        setCartAuditError(data?.error || 'Could not load cart audit report.');
+      }
+    } catch {
+      setCartAuditError('Network error loading cart audit report.');
+    } finally {
+      setCartAuditLoading(false);
+    }
+  };
+
+  const handleSaveAuditSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setAuditSettingsFeedback(null);
+    const pctNum = parseInt(auditSettingsPercent, 10);
+    if (!Number.isInteger(pctNum) || pctNum < 0 || pctNum > 50) {
+      setAuditSettingsFeedback({
+        type: 'error',
+        text: t.randomAuditPercentHint,
+      });
+      return;
+    }
+    setSavingAuditSettings(true);
+    try {
+      const res = await fetch('/api/owner/audit-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          enabled: auditSettingsEnabled,
+          percent: pctNum,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setAuditSettingsFeedback({
+          type: 'error',
+          text: data?.error || 'Could not save audit settings.',
+        });
+      } else {
+        setAuditSettingsEnabled(Boolean(data.randomCartAuditEnabled));
+        setAuditSettingsPercent(String(data.randomCartAuditPercent ?? pctNum));
+        setAuditSettingsFeedback({ type: 'success', text: t.auditSettingsSavedMsg });
+        await loadCartAudits();
+      }
+    } catch {
+      setAuditSettingsFeedback({ type: 'error', text: 'Network error saving audit settings.' });
+    } finally {
+      setSavingAuditSettings(false);
+    }
+  };
+
+  const handleExportCartAuditsCsv = async () => {
+    if (!token) return;
+    try {
+      const qs = reportBranchFilter ? `?branchId=${encodeURIComponent(reportBranchFilter)}` : '';
+      const res = await fetch(`/api/owner/cart-audits/csv${qs}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'smartcart_cart_audit_report.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(blobUrl);
+    } catch (e) {
+      console.error('Cart audit CSV export failed:', e);
+    }
+  };
+
+  const handleReleaseHeldLoyalty = async (cartId: string) => {
+    if (!token) return;
+    setReleasingLoyaltyCartId(cartId);
+    setCartAuditError(null);
+    try {
+      const res = await fetch(`/api/owner/cart-audits/${cartId}/confirm-loyalty`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCartAuditError(data?.error || 'Could not release held loyalty points.');
+      } else {
+        await loadCartAudits();
+      }
+    } catch {
+      setCartAuditError('Network error releasing loyalty points.');
+    } finally {
+      setReleasingLoyaltyCartId(null);
+    }
+  };
+
+  const openEditBranchInfoModal = (b: Branch) => {
+    setEditingBranchInfo(b);
+    setBranchInfoFeedback(null);
+    const defaults = createDefaultOpeningHours();
+    const mergedHours: BranchOpeningHours = { ...defaults };
+    if (b.openingHours) {
+      for (const day of WEEKDAY_ORDER) {
+        if (b.openingHours[day]) {
+          mergedHours[day] = {
+            open: b.openingHours[day]?.open || defaults[day]!.open,
+            close: b.openingHours[day]?.close || defaults[day]!.close,
+            closed: Boolean(b.openingHours[day]?.closed),
+          };
+        }
+      }
+    }
+    setBranchInfoHours(mergedHours);
+    setBranchInfoHolidays(Array.isArray(b.holidayClosures) ? b.holidayClosures : []);
+    setNewHolidayDate('');
+    setNewHolidayLabel('');
+    setBranchInfoPhone(b.phone || '');
+    setBranchInfoStreet(b.streetAddress || b.address || '');
+    setBranchInfoCity(b.city || 'Nairobi');
+    setBranchInfoServices(Array.isArray(b.services) ? b.services : []);
+    setCustomServiceInput('');
+    setBranchInfoNoticeEn(b.noticeEn || '');
+    setBranchInfoNoticeSw(b.noticeSw || '');
+  };
+
+  const handleSaveBranchInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBranchInfo || !token) return;
+    setBranchInfoFeedback(null);
+    setIsSavingBranchInfo(true);
+    try {
+      const res = await fetch(`/api/owner/branches/${editingBranchInfo.id}/info`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          openingHours: branchInfoHours,
+          holidayClosures: branchInfoHolidays,
+          services: branchInfoServices,
+          noticeEn: branchInfoNoticeEn.trim(),
+          noticeSw: branchInfoNoticeSw.trim(),
+          phone: branchInfoPhone.trim(),
+          streetAddress: branchInfoStreet.trim(),
+          city: branchInfoCity.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setBranchInfoFeedback({ type: 'error', text: data?.error || 'Could not save store info.' });
+      } else {
+        setBranchInfoFeedback({ type: 'success', text: t.storeInfoSavedMsg });
+        setEditingBranchInfo(null);
+        await loadData();
+      }
+    } catch {
+      setBranchInfoFeedback({ type: 'error', text: 'Network error saving store info.' });
+    } finally {
+      setIsSavingBranchInfo(false);
+    }
+  };
+
   // Load products for catalogue view
   const loadCatalogue = async () => {
     if (!selectedBranchId && branches.length > 0) return;
@@ -415,6 +640,7 @@ export const OwnerView: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'reports') {
       loadReports();
+      loadCartAudits();
     }
   }, [activeTab, reportBranchFilter, reportDateRange]);
 
@@ -1263,17 +1489,27 @@ export const OwnerView: React.FC = () => {
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openEditBranchLocationModal(b)}
-                    className="min-h-10 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
-                  >
-                    <Edit3 className="w-3 h-3" />
-                    <span>{t.editLocationBtn}</span>
-                  </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openEditBranchInfoModal(b)}
+                        className="min-h-[44px] px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 inline-flex items-center gap-1"
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>{t.editStoreInfoBtn}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditBranchLocationModal(b)}
+                        className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>{t.editLocationBtn}</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
           </div>
         </div>
       )}
@@ -2268,6 +2504,308 @@ export const OwnerView: React.FC = () => {
               </div>
             </>
           )}
+
+          {/* 5. Random Cart Audit Settings & Report (Per-Supermarket & Branch Scoped) */}
+          <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Sliders className="w-4 h-4 text-emerald-600" />
+                    <span>{t.randomAuditTitle}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{t.randomAuditSubtitle}</p>
+                </div>
+                <span
+                  className={`self-start px-2.5 py-1 rounded-full text-[11px] font-bold uppercase ${
+                    auditSettingsEnabled
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {auditSettingsEnabled ? 'ON' : 'OFF'} · {auditSettingsPercent}%
+                </span>
+              </div>
+
+              <form onSubmit={handleSaveAuditSettings} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <label className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 cursor-pointer text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={auditSettingsEnabled}
+                    onChange={(e) => setAuditSettingsEnabled(e.target.checked)}
+                    className="w-4 h-4 rounded text-emerald-600"
+                  />
+                  <span>{t.randomAuditEnableLabel}</span>
+                </label>
+
+                <div>
+                  <label className="text-xs font-semibold block mb-1 text-slate-700 dark:text-slate-300">
+                    {t.randomAuditPercentLabel}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={auditSettingsPercent}
+                    onChange={(e) => setAuditSettingsPercent(e.target.value)}
+                    aria-label={t.randomAuditPercentLabel}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono tabular-nums"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingAuditSettings}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition"
+                >
+                  {savingAuditSettings ? '...' : t.saveAuditSettingsBtn}
+                </button>
+              </form>
+              <p className="text-[11px] text-slate-500">{t.randomAuditPercentHint}</p>
+
+              {auditSettingsFeedback && (
+                <div
+                  role="status"
+                  className={`p-3 rounded-xl text-xs font-semibold border ${
+                    auditSettingsFeedback.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {auditSettingsFeedback.text}
+                </div>
+              )}
+            </div>
+
+            {/* Random Cart Audit Report */}
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-emerald-600" />
+                    <span>{t.auditReportTitle}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{t.auditReportSubtitle}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportCartAuditsCsv}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-700/60"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.auditExportCsvBtn}</span>
+                </button>
+              </div>
+
+              {cartAuditError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {cartAuditError}
+                </div>
+              )}
+
+              {cartAuditLoading && !cartAuditReport ? (
+                <p className="text-xs text-slate-400 py-4 text-center">Loading audit report...</p>
+              ) : cartAuditReport ? (
+                <div className="space-y-5">
+                  {/* KPI Cards */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-medium text-slate-500">{t.auditCartsAudited}</span>
+                      <p className="text-xl font-black text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                        {cartAuditReport.kpis.cartsAudited}
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-medium text-slate-500">{t.auditMatchRate}</span>
+                      <p className="text-xl font-black text-emerald-600 mt-0.5 tabular-nums">
+                        {cartAuditReport.kpis.matchRatePct}%
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-medium text-slate-500">{t.auditMismatchCount}</span>
+                      <p className="text-xl font-black text-amber-600 mt-0.5 tabular-nums">
+                        {cartAuditReport.kpis.mismatchCount}{' '}
+                        <span className="text-[11px] font-normal text-slate-500">
+                          ({cartAuditReport.kpis.missingCount} / {cartAuditReport.kpis.extraCount})
+                        </span>
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-medium text-slate-500">{t.auditHeldLoyaltyCount}</span>
+                      <p className="text-xl font-black text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                        {cartAuditReport.kpis.heldLoyaltyCount}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Per Branch & Per Cashier Counts */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">{t.auditPerBranchTitle}</h4>
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 font-semibold">
+                            <tr>
+                              <th className="p-2.5">Branch</th>
+                              <th className="p-2.5 text-right">Audited</th>
+                              <th className="p-2.5 text-right">Matches</th>
+                              <th className="p-2.5 text-right">Mismatches</th>
+                              <th className="p-2.5 text-right">Match %</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {cartAuditReport.perBranch.length === 0 ? (
+                              <tr>
+                                <td colSpan={5} className="p-3 text-center text-slate-400">
+                                  No branch audit counts yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              cartAuditReport.perBranch.map((br) => (
+                                <tr key={br.branchId}>
+                                  <td className="p-2.5 font-semibold text-slate-800 dark:text-slate-200">{br.branchName}</td>
+                                  <td className="p-2.5 text-right font-mono tabular-nums">{br.auditedCount}</td>
+                                  <td className="p-2.5 text-right font-mono text-emerald-600 tabular-nums">{br.matchCount}</td>
+                                  <td className="p-2.5 text-right font-mono text-amber-600 tabular-nums">{br.mismatchCount}</td>
+                                  <td className="p-2.5 text-right font-mono tabular-nums">{br.matchRatePct}%</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">{t.auditPerCashierTitle}</h4>
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 font-semibold">
+                            <tr>
+                              <th className="p-2.5">Cashier</th>
+                              <th className="p-2.5">Branch</th>
+                              <th className="p-2.5 text-right">Audited</th>
+                              <th className="p-2.5 text-right">Matches</th>
+                              <th className="p-2.5 text-right">Mismatches</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {cartAuditReport.perCashier.length === 0 ? (
+                              <tr>
+                                <td colSpan={5} className="p-3 text-center text-slate-400">
+                                  No cashier audit counts yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              cartAuditReport.perCashier.map((cs) => (
+                                <tr key={`${cs.staffId}_${cs.branchId}`}>
+                                  <td className="p-2.5 font-semibold text-slate-800 dark:text-slate-200">{cs.cashierName}</td>
+                                  <td className="p-2.5 text-slate-500">{cs.branchName}</td>
+                                  <td className="p-2.5 text-right font-mono tabular-nums">{cs.auditedCount}</td>
+                                  <td className="p-2.5 text-right font-mono text-emerald-600 tabular-nums">{cs.matchCount}</td>
+                                  <td className="p-2.5 text-right font-mono text-amber-600 tabular-nums">{cs.mismatchCount}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Audits Over Time */}
+                  {cartAuditReport.trendOverTime.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">{t.auditTrendTitle}</h4>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2">
+                        {cartAuditReport.trendOverTime.slice(-14).map((td) => (
+                          <div
+                            key={td.date}
+                            className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-[11px]"
+                          >
+                            <p className="font-mono text-slate-500">{td.date}</p>
+                            <p className="font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                              {td.auditedCount} checked
+                            </p>
+                            <p className="text-[10px] text-emerald-600 font-semibold tabular-nums">
+                              {td.matchCount} match · {td.mismatchCount} diff
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Recent Audited Carts + Loyalty Hold Release */}
+                  {cartAuditReport.recentAudits.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">{t.auditRecentTitle}</h4>
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800">
+                        {cartAuditReport.recentAudits.slice(0, 15).map((item) => (
+                          <div
+                            key={item.cartId}
+                            className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-bold text-slate-900 dark:text-white">
+                                  {item.shortCode}
+                                </span>
+                                <span className="text-slate-500">{item.branchName}</span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    item.auditResult === 'matches'
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {item.auditResult === 'matches'
+                                    ? t.cashierAuditMatches
+                                    : item.auditResult === 'missing'
+                                    ? `${t.cashierAuditMissing} (${item.missingCount ?? 0})`
+                                    : `${t.cashierAuditExtra} (${item.extraCount ?? 0})`}
+                                </span>
+                                {item.loyaltyHoldStatus === 'held' && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                    Loyalty held ({item.loyaltyHeldPoints} pts)
+                                  </span>
+                                )}
+                                {item.loyaltyHoldStatus === 'released' && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                    {t.loyaltyReleasedBadge}
+                                  </span>
+                                )}
+                              </div>
+                              {item.note && (
+                                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                  {item.note}
+                                </p>
+                              )}
+                              <p className="text-[11px] text-slate-400 font-mono">
+                                {item.cashierName} · {new Date(item.auditedAt).toLocaleString()}
+                              </p>
+                            </div>
+
+                            {item.loyaltyHoldStatus === 'held' && (
+                              <button
+                                type="button"
+                                disabled={releasingLoyaltyCartId === item.cartId}
+                                onClick={() => void handleReleaseHeldLoyalty(item.cartId)}
+                                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shrink-0"
+                              >
+                                {releasingLoyaltyCartId === item.cartId ? '...' : t.confirmReleaseLoyaltyBtn}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </div>
         </div>
       )}
 
@@ -3839,6 +4377,362 @@ export const OwnerView: React.FC = () => {
                     className="min-h-[44px] flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
                   >
                     {isSavingCoupon ? 'Saving...' : editingCoupon ? t.updateCouponBtn : t.createCouponBtn}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Edit Branch Store Info (Owner Only) */}
+      {editingBranchInfo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in motion-reduce:animate-none">
+          <div className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 max-h-[92dvh] flex flex-col overflow-hidden">
+            <div className="p-5 pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                  {t.editStoreInfoBtn}: {editingBranchInfo.name}
+                </h3>
+                <p className="text-[11px] text-slate-500 font-mono">{editingBranchInfo.code}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingBranchInfo(null)}
+                aria-label="Close"
+                className="min-w-[44px] min-h-[44px] p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 pt-4 overflow-y-auto overscroll-y-contain flex-1 min-h-0">
+              <form onSubmit={handleSaveBranchInfo} className="space-y-4 text-xs">
+                {branchInfoFeedback && (
+                  <div
+                    role="alert"
+                    className={`p-3 rounded-xl border font-semibold ${
+                      branchInfoFeedback.type === 'error'
+                        ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                        : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {branchInfoFeedback.text}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="font-semibold block mb-1">Phone</label>
+                    <input
+                      type="tel"
+                      value={branchInfoPhone}
+                      onChange={(e) => setBranchInfoPhone(e.target.value)}
+                      placeholder="+2547..."
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">Street / Address</label>
+                    <input
+                      type="text"
+                      value={branchInfoStreet}
+                      onChange={(e) => setBranchInfoStreet(e.target.value)}
+                      placeholder="e.g. Waiyaki Way"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold block mb-1">City / Town</label>
+                    <input
+                      type="text"
+                      value={branchInfoCity}
+                      onChange={(e) => setBranchInfoCity(e.target.value)}
+                      placeholder="e.g. Nairobi"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+
+                {/* Weekday Opening Hours (Mon-Sun) */}
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-900 dark:text-white">{t.storeWeeklyHours}</span>
+                    <span className="text-[11px] text-slate-500">East Africa Time (EAT)</span>
+                  </div>
+                  <div className="space-y-2">
+                    {WEEKDAY_ORDER.map((day) => {
+                      const labelKey =
+                        day === 'mon'
+                          ? t.weekdayMon
+                          : day === 'tue'
+                          ? t.weekdayTue
+                          : day === 'wed'
+                          ? t.weekdayWed
+                          : day === 'thu'
+                          ? t.weekdayThu
+                          : day === 'fri'
+                          ? t.weekdayFri
+                          : day === 'sat'
+                          ? t.weekdaySat
+                          : t.weekdaySun;
+                      const entry = branchInfoHours[day] || { open: '08:00', close: '21:00', closed: false };
+                      return (
+                        <div key={day} className="grid grid-cols-12 items-center gap-2">
+                          <span className="col-span-4 sm:col-span-3 font-semibold text-slate-700 dark:text-slate-200">
+                            {labelKey}
+                          </span>
+                          <label className="col-span-3 sm:col-span-3 flex items-center gap-1.5 cursor-pointer min-h-[44px]">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(entry.closed)}
+                              onChange={(e) =>
+                                setBranchInfoHours((prev) => ({
+                                  ...prev,
+                                  [day]: { ...entry, closed: e.target.checked },
+                                }))
+                              }
+                              className="rounded text-emerald-600"
+                            />
+                            <span>{t.storeClosedAllDay}</span>
+                          </label>
+                          <div className="col-span-5 sm:col-span-6 flex items-center gap-1.5">
+                            <input
+                              type="time"
+                              disabled={Boolean(entry.closed)}
+                              value={entry.open}
+                              aria-label={`${labelKey} open`}
+                              onChange={(e) =>
+                                setBranchInfoHours((prev) => ({
+                                  ...prev,
+                                  [day]: { ...entry, open: e.target.value },
+                                }))
+                              }
+                              className="flex-1 h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40 font-mono"
+                            />
+                            <span className="text-slate-400">–</span>
+                            <input
+                              type="time"
+                              disabled={Boolean(entry.closed)}
+                              value={entry.close}
+                              aria-label={`${labelKey} close`}
+                              onChange={(e) =>
+                                setBranchInfoHours((prev) => ({
+                                  ...prev,
+                                  [day]: { ...entry, close: e.target.value },
+                                }))
+                              }
+                              className="flex-1 h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40 font-mono"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Holiday Closures */}
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <span className="font-bold text-slate-900 dark:text-white block">{t.storeHolidaysTitle}</span>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="date"
+                      value={newHolidayDate}
+                      onChange={(e) => setNewHolidayDate(e.target.value)}
+                      aria-label={t.storeHolidayDateLabel}
+                      className="h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={newHolidayLabel}
+                      onChange={(e) => setNewHolidayLabel(e.target.value)}
+                      placeholder={t.storeHolidayNameLabel}
+                      aria-label={t.storeHolidayNameLabel}
+                      className="flex-1 min-w-[140px] h-11 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!/^\d{4}-\d{2}-\d{2}$/.test(newHolidayDate)) return;
+                        if (branchInfoHolidays.some((h) => h.date === newHolidayDate)) return;
+                        setBranchInfoHolidays((prev) => [
+                          ...prev,
+                          newHolidayLabel.trim()
+                            ? { date: newHolidayDate, label: newHolidayLabel.trim() }
+                            : { date: newHolidayDate },
+                        ]);
+                        setNewHolidayDate('');
+                        setNewHolidayLabel('');
+                      }}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 text-white font-semibold"
+                    >
+                      {t.storeAddHolidayBtn}
+                    </button>
+                  </div>
+                  {branchInfoHolidays.length > 0 && (
+                    <div className="space-y-1.5">
+                      {branchInfoHolidays.map((h) => (
+                        <div
+                          key={h.date}
+                          className="flex items-center justify-between px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                        >
+                          <span>
+                            <strong className="font-mono">{h.date}</strong>
+                            {h.label ? ` · ${h.label}` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBranchInfoHolidays((prev) => prev.filter((item) => item.date !== h.date))
+                            }
+                            className="min-h-[36px] px-2 text-rose-600 font-semibold hover:underline"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Branch Services */}
+                <div className="space-y-2">
+                  <span className="font-bold text-slate-900 dark:text-white block">
+                    {t.storeServicesInputLabel}
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {BRANCH_SERVICE_PRESETS.map((svc) => {
+                      const label =
+                        svc === 'parking'
+                          ? t.serviceParking
+                          : svc === 'bakery'
+                          ? t.serviceBakery
+                          : svc === 'pharmacy'
+                          ? t.servicePharmacy
+                          : svc === 'butchery'
+                          ? t.serviceButchery
+                          : svc === 'fresh_produce'
+                          ? t.serviceFreshProduce
+                          : svc === 'deli'
+                          ? t.serviceDeli
+                          : svc === 'atm'
+                          ? t.serviceAtm
+                          : t.serviceWheelchairAccess;
+                      const checked = branchInfoServices.includes(svc);
+                      return (
+                        <label
+                          key={svc}
+                          className="min-h-[44px] flex items-center gap-2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setBranchInfoServices((prev) =>
+                                checked ? prev.filter((s) => s !== svc) : [...prev, svc]
+                              )
+                            }
+                            className="rounded text-emerald-600"
+                          />
+                          <span className="truncate">{label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      maxLength={36}
+                      value={customServiceInput}
+                      onChange={(e) => setCustomServiceInput(e.target.value)}
+                      placeholder="Add custom service (e.g. EV Charging)"
+                      className="flex-1 h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = customServiceInput.trim();
+                        if (!clean || branchInfoServices.includes(clean)) return;
+                        setBranchInfoServices((prev) => [...prev, clean]);
+                        setCustomServiceInput('');
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 font-semibold"
+                    >
+                      + Add
+                    </button>
+                  </div>
+                  {branchInfoServices.some(
+                    (s) => !(BRANCH_SERVICE_PRESETS as readonly string[]).includes(s)
+                  ) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {branchInfoServices
+                        .filter((s) => !(BRANCH_SERVICE_PRESETS as readonly string[]).includes(s))
+                        .map((s) => (
+                          <button
+                            key={s}
+                            type="button"
+                            onClick={() =>
+                              setBranchInfoServices((prev) => prev.filter((x) => x !== s))
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300"
+                          >
+                            {s} ×
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Short Bilingual Notice (max 140 chars each) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <label className="font-semibold">{t.storeNoticeEnLabel}</label>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {branchInfoNoticeEn.length}/140
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      maxLength={140}
+                      value={branchInfoNoticeEn}
+                      onChange={(e) => setBranchInfoNoticeEn(e.target.value)}
+                      placeholder="e.g. Closed Monday for stocktake"
+                      className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <label className="font-semibold">{t.storeNoticeSwLabel}</label>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {branchInfoNoticeSw.length}/140
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      maxLength={140}
+                      value={branchInfoNoticeSw}
+                      onChange={(e) => setBranchInfoNoticeSw(e.target.value)}
+                      placeholder="k.m. Imefungwa Jumatatu kwa hesabu ya bidhaa"
+                      className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBranchInfo(null)}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 font-semibold"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingBranchInfo}
+                    className="min-h-[44px] flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold"
+                  >
+                    {isSavingBranchInfo ? '...' : t.saveStoreInfoBtn}
                   </button>
                 </div>
               </form>

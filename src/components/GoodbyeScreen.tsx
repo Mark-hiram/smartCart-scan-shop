@@ -1,6 +1,6 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ShoppingBag,
   Award,
@@ -12,16 +12,26 @@ import {
   ReceiptText,
   Tag,
   Users,
+  Share2,
+  FileDown,
+  ExternalLink,
 } from 'lucide-react';
-import { GoodbyeSummaryData } from '../types';
+import { CartReceiptData, GoodbyeSummaryData } from '../types';
 import { useTranslation } from '../utils/i18n';
 import { SmartCartLogo } from './SmartCartLogo';
 import { PortalBackgroundImage, usePreloadPortalSignInImage } from './PortalBackgroundImage';
 import { CopyrightBadge } from './CopyrightBadge';
+import {
+  buildCartShareText,
+  buildWhatsAppShareUrl,
+  shareTextViaWebShare,
+} from '../utils/shareUtils';
+import { downloadReceiptPdfFile, OFFICIAL_RECEIPT_DISCLAIMER } from '../utils/receiptPdf';
 
 interface GoodbyeScreenProps {
   summary: GoodbyeSummaryData;
   isSignedIn: boolean;
+  authHeaders?: Record<string, string>;
   onStartNewCart: () => Promise<void> | void;
   onViewRewards: () => void;
   onSignOutOrSignIn: () => void;
@@ -32,6 +42,7 @@ interface GoodbyeScreenProps {
 export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
   summary,
   isSignedIn,
+  authHeaders,
   onStartNewCart,
   onViewRewards,
   onSignOutOrSignIn,
@@ -42,11 +53,120 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
 
   usePreloadPortalSignInImage('shopper');
 
+  // Default OFF: never expose cart code in WhatsApp share unless shopper opts in
+  const [includeCartCodeInShare, setIncludeCartCodeInShare] = useState(false);
+  const [showWhatsAppFallbackLink, setShowWhatsAppFallbackLink] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+
   const hasEarnedPoints =
     typeof summary.loyaltyEarnedOnCart === 'number' && summary.loyaltyEarnedOnCart > 0;
   const hasRealBalance =
     typeof summary.loyaltyBalance === 'number' &&
     (summary.loyaltyBalance > 0 || hasEarnedPoints);
+  const isLoyaltyHeld = summary.loyaltyHoldStatus === 'held';
+
+  const whatsAppShareText = useMemo(
+    () =>
+      buildCartShareText(
+        {
+          shortCode: summary.shortCode,
+          branchName: summary.branchName,
+          finalTotal: summary.finalTotal,
+          items: (summary.items || []).map((it) => ({
+            name: it.name,
+            quantity: it.quantity,
+          })),
+        },
+        {
+          includeCartCode: includeCartCodeInShare,
+          branchLabel: t.activeStore,
+          totalLabel: t.goodbyeFinalTotalLabel,
+          cartCodeLabel: t.cartCodeLabel,
+          noPaymentNote: t.receiptPdfDisclaimer,
+        }
+      ),
+    [summary, includeCartCodeInShare, t]
+  );
+
+  const whatsAppHref = useMemo(
+    () => buildWhatsAppShareUrl(whatsAppShareText),
+    [whatsAppShareText]
+  );
+
+  const handleShareOnWhatsApp = async () => {
+    const result = await shareTextViaWebShare(
+      summary.branchName ? `Smart Cart - ${summary.branchName}` : 'Smart Cart',
+      whatsAppShareText
+    );
+    if (result === 'fallback') {
+      setShowWhatsAppFallbackLink(true);
+    }
+  };
+
+  const buildLocalReceiptFallback = (): CartReceiptData => ({
+    cartId: summary.cartId,
+    shortCode: summary.shortCode,
+    status: summary.status,
+    storeName: summary.supermarketName || 'Supermarket',
+    branchName: summary.branchName || 'Branch',
+    branchAddress: '',
+    branchCity: '',
+    dateIso: summary.finishedAt || new Date().toISOString(),
+    items: (summary.items || []).map((it) => ({
+      name: it.name,
+      quantity: it.quantity,
+      unitPriceKes: it.lockedPrice,
+      lineTotalKes: it.effectiveTotal,
+    })),
+    subtotalKes: summary.subtotal,
+    promoDiscountKes:
+      typeof summary.promoDiscountTotal === 'number'
+        ? summary.promoDiscountTotal
+        : Math.max(0, summary.totalDiscount - (summary.couponDiscountKes || 0)),
+    couponCode: summary.appliedCouponCode || null,
+    couponDiscountKes: summary.couponDiscountKes || 0,
+    finalTotalKes: summary.finalTotal,
+    loyaltyPointsEarned: summary.loyaltyEarnedOnCart || 0,
+    loyaltyHoldStatus: isLoyaltyHeld ? 'held' : 'none',
+    noPaymentInApp: true,
+    receiptDisclaimer: OFFICIAL_RECEIPT_DISCLAIMER,
+  });
+
+  const handleSaveReceiptPdf = async () => {
+    setIsDownloadingPdf(true);
+    setPdfNotice(null);
+    let receiptData: CartReceiptData | null = null;
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine &&
+      !summary.cartId.startsWith('offline-cart-')
+    ) {
+      try {
+        const res = await fetch(
+          `/api/shopper/carts/${encodeURIComponent(summary.cartId)}/receipt`,
+          { headers: authHeaders || undefined }
+        );
+        if (res.ok) {
+          receiptData = (await res.json()) as CartReceiptData;
+        }
+      } catch {
+        // Offline or network interruption: seamlessly fall back to on-device cart snapshot
+      }
+    }
+
+    if (!receiptData) {
+      receiptData = buildLocalReceiptFallback();
+    }
+
+    try {
+      downloadReceiptPdfFile(receiptData);
+      setPdfNotice(t.receiptPdfSavedMsg);
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
 
   return (
     <section
@@ -175,7 +295,7 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
               </div>
             )}
 
-            {/* Cart Code & Cashier Instruction */}
+            {/* Cart Code & Cashier Instruction (neutral message only) */}
             <div className="rounded-xl border border-emerald-400/30 bg-emerald-950/45 px-4 py-3 text-center space-y-1.5">
               <span className="block text-[10px] uppercase tracking-widest text-emerald-200 font-bold">
                 {t.goodbyeCartCodeLabel}
@@ -189,32 +309,96 @@ export const GoodbyeScreen: React.FC<GoodbyeScreenProps> = ({
             </div>
 
             {/* Loyalty Summary — strictly real values from server, zero invented numbers */}
-            {(hasEarnedPoints || hasRealBalance) && (
+            {(hasEarnedPoints || hasRealBalance || isLoyaltyHeld) && (
               <div className="rounded-xl border border-amber-300/30 bg-amber-500/12 px-4 py-3 flex items-start gap-3">
                 <span className="w-8 h-8 rounded-lg bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
                   <Award className="w-4 h-4" aria-hidden="true" />
                 </span>
                 <div className="min-w-0 text-xs space-y-0.5">
-                  {hasEarnedPoints && (
-                    <p className="font-bold text-white tabular-nums">
-                      {t.goodbyeEarnedPrefix} {summary.loyaltyEarnedOnCart!.toLocaleString()}{' '}
-                      {t.loyaltyPointsUnit}
+                  {isLoyaltyHeld ? (
+                    <p className="text-[11px] text-amber-100 font-semibold leading-relaxed">
+                      {t.neutralLoyaltyPendingMsg}
                     </p>
-                  )}
-                  {hasRealBalance && summary.loyaltyBalance !== null && (
-                    <p className="text-amber-100 font-semibold tabular-nums">
-                      {hasEarnedPoints ? t.goodbyeNewBalanceLabel : t.goodbyePointsBalanceLabel}:{' '}
-                      {summary.loyaltyBalance.toLocaleString()} {t.loyaltyPointsUnit}
-                    </p>
-                  )}
-                  {!hasEarnedPoints && (
-                    <p className="text-[11px] text-slate-300">
-                      {t.goodbyePointsPendingTill}
-                    </p>
+                  ) : (
+                    <>
+                      {hasEarnedPoints && (
+                        <p className="font-bold text-white tabular-nums">
+                          {t.goodbyeEarnedPrefix} {summary.loyaltyEarnedOnCart!.toLocaleString()}{' '}
+                          {t.loyaltyPointsUnit}
+                        </p>
+                      )}
+                      {hasRealBalance && summary.loyaltyBalance !== null && (
+                        <p className="text-amber-100 font-semibold tabular-nums">
+                          {hasEarnedPoints ? t.goodbyeNewBalanceLabel : t.goodbyePointsBalanceLabel}:{' '}
+                          {summary.loyaltyBalance.toLocaleString()} {t.loyaltyPointsUnit}
+                        </p>
+                      )}
+                      {!hasEarnedPoints && (
+                        <p className="text-[11px] text-slate-300">
+                          {t.goodbyePointsPendingTill}
+                        </p>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
             )}
+
+            {/* Share on WhatsApp + Save Receipt as PDF */}
+            <div className="rounded-xl border border-white/12 bg-white/5 p-3.5 space-y-2.5">
+              <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer min-h-[28px]">
+                <input
+                  type="checkbox"
+                  checked={includeCartCodeInShare}
+                  onChange={(e) => setIncludeCartCodeInShare(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-500"
+                />
+                <span>{t.shareIncludeCartCodeLabel}</span>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleShareOnWhatsApp()}
+                  className="min-h-[44px] px-3 py-2 rounded-xl border border-emerald-400/40 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <Share2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{t.shareWhatsAppBtn}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isDownloadingPdf}
+                  onClick={() => void handleSaveReceiptPdf()}
+                  className="min-h-[44px] px-3 py-2 rounded-xl border border-white/25 bg-white/12 hover:bg-white/20 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <FileDown className="w-4 h-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                  <span>{isDownloadingPdf ? t.receiptPdfDownloading : t.saveReceiptPdfBtn}</span>
+                </button>
+              </div>
+
+              {showWhatsAppFallbackLink && (
+                <a
+                  href={whatsAppHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{t.shareWhatsAppBtn}</span>
+                </a>
+              )}
+
+              <p className="text-[10px] text-slate-300 leading-relaxed">
+                {t.shareWhatsAppPrivacyHint}
+              </p>
+              <p className="text-[10px] font-semibold text-amber-200">
+                {t.receiptPdfDisclaimer}
+              </p>
+              {pdfNotice && (
+                <p className="text-[11px] font-bold text-emerald-300">{pdfNotice}</p>
+              )}
+            </div>
           </div>
 
           {/* Primary & Secondary Action Buttons */}

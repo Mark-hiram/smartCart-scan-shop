@@ -1,12 +1,13 @@
 // Copyright (c) 2026 SmartCart Owner. All rights reserved.
 
 import React, { useState, useEffect } from 'react';
-import { X, MapPin, Navigation, Store, Check, Compass, Search, ExternalLink, Sparkles, Lock } from 'lucide-react';
+import { X, MapPin, Navigation, Store, Check, Compass, Search, ExternalLink, Sparkles, Lock, Clock } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { Supermarket, Branch } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import { StoreInfoModal } from './StoreInfoModal';
 
 interface MapsPlaceResult {
   title: string;
@@ -37,6 +38,7 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
   const [mapsText, setMapsText] = useState<string | null>(null);
   const [mapsPlaces, setMapsPlaces] = useState<MapsPlaceResult[]>([]);
   const [mapsError, setMapsError] = useState<string | null>(null);
+  const [infoModalBranch, setInfoModalBranch] = useState<Branch | null>(null);
 
   // Fetch supermarkets on mount
   useEffect(() => {
@@ -275,21 +277,36 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
                       </p>
                     </div>
 
-                    <div className="text-right shrink-0">
-                      {hasDist ? (
-                        <span className="text-xs font-mono font-bold text-emerald-600 tabular-nums">
-                          {b.distanceKm} {t.distanceAway}
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-slate-400 font-mono">
-                          {b.code}
-                        </span>
-                      )}
-                      {isCurrent && (
-                        <div className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center ml-auto mt-1">
-                          <Check className="w-3 h-3" />
-                        </div>
-                      )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInfoModalBranch(b);
+                        }}
+                        aria-label={`${t.storeInfoBtn} — ${b.name}`}
+                        className="min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1 transition"
+                      >
+                        <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>{t.storeInfoBtn}</span>
+                      </button>
+
+                      <div className="text-right shrink-0">
+                        {hasDist ? (
+                          <span className="text-xs font-mono font-bold text-emerald-600 tabular-nums">
+                            {b.distanceKm} {t.distanceAway}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {b.code}
+                          </span>
+                        )}
+                        {isCurrent && (
+                          <div className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center ml-auto mt-1">
+                            <Check className="w-3 h-3" />
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -374,6 +391,21 @@ export const StoreModal: React.FC<StoreModalProps> = ({ isOpen, onClose }) => {
           </div>
         </div>
       </div>
+
+      <StoreInfoModal
+        isOpen={Boolean(infoModalBranch)}
+        onClose={() => setInfoModalBranch(null)}
+        initialBranch={infoModalBranch}
+        supermarketName={
+          supermarkets.find((sm) => sm.id === infoModalBranch?.supermarketId)?.name
+        }
+        branchesSameSupermarket={branches}
+        authHeaders={token ? { Authorization: `Bearer ${token}` } : undefined}
+        onSelectBranch={(selected) => {
+          setInfoModalBranch(null);
+          handleSelectBranch(selected);
+        }}
+      />
     </div>
   );
 };
