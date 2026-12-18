@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer as createViteServer } from 'vite';
 import { calculateEAN13CheckDigit } from '../src/utils/barcode';
 import { LEGAL_CONFIG, LEGAL_DOCUMENTS_LAST_UPDATED, LEGAL_DOCUMENTS_VERSION } from '../src/config/legal';
+import { readTestDb } from './test-db-helper';
 
 const TEST_PORT = 4750 + crypto.randomInt(0, 300);
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
@@ -467,7 +468,7 @@ async function runTests() {
       assert.equal(loginPhone.status, 401);
 
       // Verify DB scrubbed PII, anonymised cart & ticket, and logged audit action
-      const dbAfter = JSON.parse(fs.readFileSync(TEST_DB_PATH, 'utf-8'));
+      const dbAfter = readTestDb(TEST_DB_PATH);
       assert.equal(dbAfter.users.some((u: any) => u.id === shopperAId), false);
       assert.equal(dbAfter.passwords[shopperAId], undefined);
       const anonCart = dbAfter.carts.find((c: any) => c.id === cartA.data.id);

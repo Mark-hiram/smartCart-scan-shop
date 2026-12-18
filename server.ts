@@ -168,21 +168,39 @@ const PORTAL_BY_ROLE: Record<string, string> = {
 export const app = express();
 app.use(
   helmet({
-    // Keep iframe preview compatibility and camera/WebAssembly support while enforcing CSP & core headers
+    // Keep iframe preview compatibility, Google Sign-In popups, and camera/WebAssembly support
+    // while enforcing CSP & core security headers (X-Content-Type-Options, HSTS, Referrer-Policy, etc.)
     frameguard: false,
     crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'", 'https://accounts.google.com', 'https://cdn.jsdelivr.net'],
+        scriptSrc: [
+          "'self'",
+          "'unsafe-inline'",
+          "'wasm-unsafe-eval'",
+          'https://accounts.google.com',
+          'https://cdn.jsdelivr.net',
+        ],
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
         imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
         mediaSrc: ["'self'", 'blob:'],
-        connectSrc: ["'self'", 'https:', 'wss:'],
+        connectSrc: ["'self'", 'https:', 'wss:', 'ws:'],
         workerSrc: ["'self'", 'blob:'],
+        frameSrc: ["'self'", 'https://accounts.google.com'],
+        frameAncestors: [
+          "'self'",
+          'https://aistudio.google.com',
+          'https://*.google.com',
+          'https://*.googleusercontent.com',
+          'https://*.run.app',
+        ],
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
+        upgradeInsecureRequests: process.env.NODE_ENV === 'production' ? [] : null,
       },
     },
   })

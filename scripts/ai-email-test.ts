@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { readTestDb, readTestDbRawText } from './test-db-helper';
 
 interface CapturedEmail {
   authorization: string;
@@ -306,7 +307,7 @@ async function runTests() {
       });
       assert.equal(mapsRes.status, 503);
 
-      const rawDb1 = JSON.parse(fs.readFileSync(db1, 'utf-8'));
+      const rawDb1 = readTestDb(db1);
       assert.equal((rawDb1.aiUsageLogs || []).length, 0);
     });
 
@@ -502,7 +503,7 @@ async function runTests() {
       assert.equal(u3r1.status, 429);
       assert.match(String(u3r1.data?.error || ''), /Daily platform AI usage capacity/i);
 
-      const rawDb2 = JSON.parse(fs.readFileSync(db2, 'utf-8'));
+      const rawDb2 = readTestDb(db2);
       assert.equal(rawDb2.aiUsageLogs.length, 4);
     });
 
@@ -536,7 +537,7 @@ async function runTests() {
       const otpCode = otpMatch[1];
 
       // Raw DB must contain hashed OTP only, never plaintext OTP, with ~10 min expiry
-      const rawDb1 = JSON.parse(fs.readFileSync(db1, 'utf-8'));
+      const rawDb1 = readTestDb(db1);
       const rawDbJson = JSON.stringify(rawDb1);
       assert.equal(rawDbJson.includes(otpCode), false, 'Plaintext OTP must never be stored in DB');
       assert.ok(rawDb1.resetCodes[shopperEmail]?.codeHash);
@@ -565,7 +566,7 @@ async function runTests() {
       const previousOtp = capturedEmails[0].text.match(/\b(\d{6})\b/)![1];
       const invalidatedTry = await api(srv1.url, '/api/auth/reset-password', {
         method: 'POST',
-        headers: { 'x-forwarded-for': '198.51.100.31' },
+        headers: { 'x-forwarded-for': '198.51.100.36' },
         body: JSON.stringify({ identifier: shopperEmail, code: previousOtp, newPassword: 'NewValidPassword!1' }),
       });
       assert.equal(invalidatedTry.status, 400);
@@ -631,7 +632,7 @@ async function runTests() {
       const rawToken = match[1];
 
       // Raw token must NOT appear in DB or server logs
-      const rawDb1Text = fs.readFileSync(db1, 'utf-8');
+      const rawDb1Text = readTestDbRawText(db1);
       assert.equal(rawDb1Text.includes(rawToken), false, 'Raw admin resetToken must never be persisted');
       assert.equal(srv1.getLogs().includes(rawToken), false, 'Raw admin resetToken must never be logged');
 

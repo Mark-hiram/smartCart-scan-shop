@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import { readTestDb, readTestDbRawText, writeTestDb } from './test-db-helper';
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'smartcart-support-reset-test-'));
 const ADMIN_SETUP_KEY = `TestAdminSetupKey_${crypto.randomBytes(12).toString('hex')}`;
@@ -356,8 +357,8 @@ async function runTests() {
       adminProbeTicketId = adminTicket.id;
     });
 
-    // TEST 2: Per-identifier (max 3/hr) and per-IP (max 3/hr) rate limits
-    await check('Per-identifier & per-IP rate limits (3/hr)', async () => {
+    // TEST 2: Per-identifier (max 3/hr) and composite per-IP (max 10/hr) rate limits
+    await check('Per-identifier (3/hr) & composite per-IP (10/hr) rate limits', async () => {
       const targetId = 'ratelimit.target@example.com';
       for (let i = 1; i <= 3; i++) {
         const okRes = await api(baseUrl, '/api/auth/password-reset-request', {
@@ -375,7 +376,7 @@ async function runTests() {
       assert.equal(idBlocked.status, 429);
 
       const sharedIp = '10.30.1.50';
-      for (let i = 1; i <= 3; i++) {
+      for (let i = 1; i <= 10; i++) {
         const okRes = await api(baseUrl, '/api/auth/password-reset-request', {
           method: 'POST',
           headers: { 'X-Forwarded-For': sharedIp },
@@ -386,7 +387,7 @@ async function runTests() {
       const ipBlocked = await api(baseUrl, '/api/auth/password-reset-request', {
         method: 'POST',
         headers: { 'X-Forwarded-For': sharedIp },
-        body: JSON.stringify({ identifier: 'iptest4@example.com', fullName: 'IP Test', portal: 'shopper' }),
+        body: JSON.stringify({ identifier: 'iptest11@example.com', fullName: 'IP Test', portal: 'shopper' }),
       });
       assert.equal(ipBlocked.status, 429);
     });
@@ -590,11 +591,11 @@ async function runTests() {
       killProc(proc);
       proc = null;
 
-      const raw = JSON.parse(fs.readFileSync(dbPath, 'utf-8'));
+      const raw = readTestDb(dbPath);
       const staffUser = raw.users.find((u: any) => u.id === staffAId);
       assert.ok(staffUser, 'Expected staff user in DB');
       staffUser.tempPasswordExpiresAt = Date.now() - 60_000;
-      fs.writeFileSync(dbPath, JSON.stringify(raw, null, 2));
+      writeTestDb(dbPath, raw);
 
       proc = startServer(port, dbPath, logs);
       await waitForServer(baseUrl);
@@ -622,7 +623,7 @@ async function runTests() {
       assert.ok(resetAudit && resetAudit.details.includes('System Admin One'), 'Audit log missing admin identity/when');
       assert.ok(staffAudit && staffAudit.details.includes('Alpha Owner'), 'Audit log missing owner identity/when');
 
-      const dbText = fs.readFileSync(dbPath, 'utf-8');
+      const dbText = readTestDbRawText(dbPath);
       const auditJson = JSON.stringify(auditRes.data);
       for (const secret of generatedPlaintextPasswords) {
         assert.ok(!dbText.includes(secret), 'Plaintext temp password leaked into DB file');

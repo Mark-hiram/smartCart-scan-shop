@@ -458,6 +458,10 @@ describe('Phase 3: Helmet CSP, Zod Validation, Pino Redaction & SQLite Backup/Re
     expect(res.status).toBe(200);
     expect(res.headers['content-security-policy']).toContain("default-src 'self'");
     expect(res.headers['content-security-policy']).toContain("media-src 'self' blob:");
+    expect(res.headers['content-security-policy']).toContain('frame-ancestors');
+    expect(res.headers['content-security-policy']).toContain('https://aistudio.google.com');
+    expect(res.headers['cross-origin-opener-policy']).toBe('same-origin-allow-popups');
+    expect(res.headers['cross-origin-resource-policy']).toBe('cross-origin');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 

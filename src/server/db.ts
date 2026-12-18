@@ -637,7 +637,9 @@ function writeFullSchemaToSqlite(
   runAtomic();
 }
 
-function readFullSchemaFromSqlite(sqlite: BetterSqlite3.Database): DatabaseSchema | null {
+function readFullSchemaFromSqlite(
+  sqlite: BetterSqlite3.Database
+): { schema: DatabaseSchema; changed: boolean } | null {
   const rows = sqlite
     .prepare('SELECT collection_name, payload FROM store_collections')
     .all() as Array<{ collection_name: string; payload: string }>;
@@ -650,7 +652,7 @@ function readFullSchemaFromSqlite(sqlite: BetterSqlite3.Database): DatabaseSchem
   for (const row of rows) {
     assembled[row.collection_name] = JSON.parse(row.payload);
   }
-  return normalizeAndSanitizeSchema(assembled).schema;
+  return normalizeAndSanitizeSchema(assembled);
 }
 
 /**
@@ -770,11 +772,10 @@ export class Database {
 
       const existing = readFullSchemaFromSqlite(sqlite);
       if (existing) {
-        const { schema, changed } = normalizeAndSanitizeSchema(existing);
-        if (changed) {
-          writeFullSchemaToSqlite(sqlite, schema);
+        if (existing.changed) {
+          writeFullSchemaToSqlite(sqlite, existing.schema);
         }
-        return { sqlite, data: schema };
+        return { sqlite, data: existing.schema };
       }
 
       // First-run SQLite initialization: check for one-time migration from legacy JSON file

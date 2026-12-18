@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { readTestDb, readTestDbRawText } from './test-db-helper';
 
 const TEST_PORT = 4120 + crypto.randomInt(0, 120);
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
@@ -439,7 +440,7 @@ async function runTests() {
       verifiedSmId = res.data.supermarket.id;
 
       // DB file on disk must NOT store plaintext National ID '31415678'
-      const rawDbText = fs.readFileSync(TEST_DB_PATH, 'utf8');
+      const rawDbText = readTestDbRawText(TEST_DB_PATH);
       assert.equal(rawDbText.includes('31415678'), false);
 
       // Single confirmation email sent containing single-use token link
@@ -585,7 +586,7 @@ async function runTests() {
       assert.equal(detailRes.data.applicationDocuments[0].storedFilename, undefined);
 
       // Stored filename in DB exists inside private_app_docs, not public static
-      const rawDbParsed = JSON.parse(fs.readFileSync(TEST_DB_PATH, 'utf8'));
+      const rawDbParsed = readTestDb(TEST_DB_PATH);
       const savedSmRecord = rawDbParsed.supermarkets.find((s: any) => s.id === verifiedSmId);
       const storedFilename = savedSmRecord?.applicationDocuments?.[0]?.storedFilename;
       assert.ok(storedFilename);

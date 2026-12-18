@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 
 import { isVoiceUnlockAllowedForPortalClient } from '../src/utils/quickUnlock';
 import { validateVoicePassphrase } from '../src/server/unlockAuth';
+import { readTestDb, writeTestDb } from './test-db-helper';
 
 const TEST_PORT = 3850 + crypto.randomInt(0, 140);
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
@@ -912,7 +913,7 @@ async function runTests() {
         const hash = crypto.scryptSync(phrase, salt, 64).toString('hex');
         return { hash, salt };
       };
-      const rawDb = JSON.parse(fs.readFileSync(TEST_DB_PATH, 'utf8'));
+      const rawDb = readTestDb(TEST_DB_PATH);
       rawDb.voiceUnlockProfiles = rawDb.voiceUnlockProfiles || {};
       const legacyAdminHash = makeLegacyVoiceHash('legacy admin secret phrase');
       const legacyOwnerHash = makeLegacyVoiceHash('legacy owner secret phrase');
@@ -934,7 +935,7 @@ async function runTests() {
         failedAttempts: 0,
         lockedUntil: null,
       };
-      fs.writeFileSync(TEST_DB_PATH, JSON.stringify(rawDb, null, 2), 'utf8');
+      writeTestDb(TEST_DB_PATH, rawDb);
 
       // Restart server on a fresh port reading the DB with legacy admin/owner voice profiles
       const restartPort = TEST_PORT + 1;
@@ -945,7 +946,7 @@ async function runTests() {
       await waitForServer(restartBaseUrl);
 
       // Verify persisted DB on disk purged admin & owner profiles while keeping staff profile
-      const purgedDb = JSON.parse(fs.readFileSync(TEST_DB_PATH, 'utf8'));
+      const purgedDb = readTestDb(TEST_DB_PATH);
       assert.equal(Boolean(purgedDb.voiceUnlockProfiles?.[adminUserId]), false);
       assert.equal(Boolean(purgedDb.voiceUnlockProfiles?.[ownerUserId]), false);
 
