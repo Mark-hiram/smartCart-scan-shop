@@ -11,9 +11,9 @@ import { AccessibilityModal } from './components/AccessibilityModal';
 import { FeedbackModal } from './components/FeedbackModal';
 import { LegalFooter } from './components/LegalFooter';
 import { ShopperView } from './views/ShopperView';
-import { CashierView } from './views/CashierView';
-import { OwnerView } from './views/OwnerView';
-import { AdminView } from './views/AdminView';
+import { CashierView, CashierTab } from './views/CashierView';
+import { OwnerView, OwnerTab } from './views/OwnerView';
+import { AdminView, AdminTab } from './views/AdminView';
 import { AboutView } from './views/AboutView';
 import { LegalDocumentView } from './views/LegalDocumentView';
 import { AdminLoginView } from './components/AdminLoginView';
@@ -27,6 +27,8 @@ import { UnlockSettingsModal } from './components/UnlockSettingsModal';
 import { QuickLockOverlay, LockedAccountContext } from './components/QuickLockOverlay';
 import { PWAInstallBanner } from './components/PWAInstallBanner';
 import { SmartCartLogo } from './components/SmartCartLogo';
+import { GestureConsentModal } from './components/GestureConsentModal';
+import { GestureMenuOverlay } from './components/GestureMenuOverlay';
 import { ShopperTab } from './components/BottomNav';
 import {
   readWelcomeDismissed,
@@ -34,6 +36,16 @@ import {
   shouldShowWelcomeScreen,
 } from './utils/welcomeState';
 import { upsertOfflineFinishedReceipt } from './utils/offlineQueue';
+import {
+  DEFAULT_GESTURE_PREFERENCES,
+  GestureMenuItem,
+  GestureUserPreferences,
+  buildGestureMenuForUser,
+  detectGestureDeviceCapability,
+  loadGesturePreferences,
+  saveGesturePreferences,
+} from './utils/gestureMenuConfig';
+import { ClapMicController } from './utils/clapDetector';
 import { Cart, GoodbyeSummaryData, PortalType } from './types';
 
 function AppContent() {
@@ -76,10 +88,225 @@ function AppContent() {
   const [goodbyeData, setGoodbyeData] = useState<GoodbyeSummaryData | null>(null);
   const [isStartingNewCart, setIsStartingNewCart] = useState<boolean>(false);
   const [shopperTabRequest, setShopperTabRequest] = useState<{ tab: ShopperTab; nonce: number } | null>(null);
+  const [cashierTabRequest, setCashierTabRequest] = useState<{ tab: CashierTab; nonce: number } | null>(null);
+  const [ownerTabRequest, setOwnerTabRequest] = useState<{ tab: OwnerTab; nonce: number } | null>(null);
+  const [adminTabRequest, setAdminTabRequest] = useState<{ tab: AdminTab; nonce: number } | null>(null);
   const [newCartNonce, setNewCartNonce] = useState<number>(0);
   const shopperActivityRef = useRef<{ cart: Cart | null; lastClosedCartId: string | null }>({
     cart: null,
     lastClosedCartId: null,
+  });
+
+  // Hand-Gesture Hologram Menu & Clap-to-Deploy state (off by default, remembered per user)
+  const [gesturePrefs, setGesturePrefs] = useState<GestureUserPreferences>({ ...DEFAULT_GESTURE_PREFERENCES });
+  const [isGestureConsentOpen, setIsGestureConsentOpen] = useState(false);
+  const [isGestureOverlayOpen, setIsGestureOverlayOpen] = useState(false);
+  const [gestureDeployedByClap, setGestureDeployedByClap] = useState(false);
+  const [showGestureButton, setShowGestureButton] = useState(false);
+  const [clapListening, setClapListening] = useState(false);
+  const [clapToastMessage, setClapToastMessage] = useState<string | null>(null);
+  const clapControllerRef = useRef<ClapMicController | null>(null);
+  const clapToastTimerRef = useRef<number | null>(null);
+
+  const showTransientClapToast = (msg: string, durationMs = 2200) => {
+    setClapToastMessage(msg);
+    if (clapToastTimerRef.current !== null) {
+      window.clearTimeout(clapToastTimerRef.current);
+    }
+    clapToastTimerRef.current = window.setTimeout(() => {
+      setClapToastMessage(null);
+      clapToastTimerRef.current = null;
+    }, durationMs);
+  };
+
+  // Load per-user gesture preferences and immediately close overlay / stop clap mic on sign-out
+  useEffect(() => {
+    if (!user || user.mustChangePassword) {
+      setGesturePrefs({ ...DEFAULT_GESTURE_PREFERENCES });
+      setIsGestureOverlayOpen(false);
+      setIsGestureConsentOpen(false);
+      setGestureDeployedByClap(false);
+      clapControllerRef.current?.stop();
+      setClapListening(false);
+      return;
+    }
+    setGesturePrefs(loadGesturePreferences(user.id));
+  }, [user?.id, user?.mustChangePassword]);
+
+  // Check camera availability & viewport capability (hidden on phones unless front camera exists)
+  useEffect(() => {
+    let active = true;
+    const evaluate = () => {
+      detectGestureDeviceCapability(
+        typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined,
+        typeof window !== 'undefined' ? window.innerWidth : 1280
+      )
+        .then((cap) => {
+          if (active) setShowGestureButton(cap.showTriggerButton);
+        })
+        .catch(() => {
+          if (active) setShowGestureButton(false);
+        });
+    };
+    evaluate();
+    window.addEventListener('resize', evaluate);
+    return () => {
+      active = false;
+      window.removeEventListener('resize', evaluate);
+    };
+  }, []);
+
+  // Clap-to-Deploy on-device microphone lifecycle: active ONLY when opted-in, armed, signed-in, visible, and overlay closed
+  useEffect(() => {
+    const shouldListen =
+      Boolean(user) &&
+      !user?.mustChangePassword &&
+      gesturePrefs.consentAccepted &&
+      gesturePrefs.enabled &&
+      gesturePrefs.clapToDeploy &&
+      !isGestureOverlayOpen &&
+      !isGestureConsentOpen &&
+      !lockedAccount &&
+      !goodbyeData;
+
+    if (!shouldListen) {
+      clapControllerRef.current?.stop();
+      setClapListening(false);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new ClapMicController({ requiredClaps: gesturePrefs.clapCount });
+    clapControllerRef.current = controller;
+
+    const startIfVisible = async () => {
+      if (cancelled || document.hidden) return;
+      const started = await controller.start({
+        onFirstClap: () => {
+          if (!cancelled) {
+            showTransientClapToast(t.gestureClapOnceMoreToast, 1400);
+          }
+        },
+        onDeploy: () => {
+          if (cancelled) return;
+          controller.stop();
+          setClapListening(false);
+          setClapToastMessage(null);
+          setGestureDeployedByClap(true);
+          setIsGestureOverlayOpen(true);
+        },
+        onError: (code) => {
+          if (cancelled) return;
+          setClapListening(false);
+          if (code === 'denied') {
+            showTransientClapToast(t.gestureClapMicDeniedToast, 4000);
+            if (user?.id) {
+              const updated: GestureUserPreferences = { ...gesturePrefs, clapToDeploy: false };
+              setGesturePrefs(updated);
+              saveGesturePreferences(user.id, updated);
+            }
+          }
+        },
+      });
+      if (!cancelled) {
+        setClapListening(started);
+      } else {
+        controller.stop();
+      }
+    };
+
+    void startIfVisible();
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        controller.stop();
+        setClapListening(false);
+      } else if (!cancelled) {
+        void startIfVisible();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      controller.stop();
+      setClapListening(false);
+    };
+  }, [
+    user?.id,
+    user?.mustChangePassword,
+    gesturePrefs.consentAccepted,
+    gesturePrefs.enabled,
+    gesturePrefs.clapToDeploy,
+    gesturePrefs.clapCount,
+    isGestureOverlayOpen,
+    isGestureConsentOpen,
+    lockedAccount,
+    goodbyeData,
+  ]);
+
+  const handleUpdateGesturePrefs = (patch: Partial<GestureUserPreferences>) => {
+    if (!user?.id) return;
+    setGesturePrefs((prev) => {
+      const next: GestureUserPreferences = { ...prev, ...patch };
+      saveGesturePreferences(user.id, next);
+      return next;
+    });
+  };
+
+  const handleRequestOpenGestureMenu = () => {
+    if (!user || user.mustChangePassword) return;
+    if (!gesturePrefs.consentAccepted) {
+      setIsGestureConsentOpen(true);
+      return;
+    }
+    if (!gesturePrefs.enabled) {
+      handleUpdateGesturePrefs({ enabled: true });
+    }
+    setGestureDeployedByClap(false);
+    setIsGestureOverlayOpen(true);
+  };
+
+  const handleSelectGestureMenuItem = (item: GestureMenuItem) => {
+    setIsGestureOverlayOpen(false);
+    setGestureDeployedByClap(false);
+
+    if (item.kind === 'exit') return;
+    if (item.kind === 'settings') {
+      setIsAccessibilityModalOpen(true);
+      return;
+    }
+    if (item.kind !== 'section' || !item.targetTab || !user) return;
+
+    const nonce = Date.now();
+    if (user.role === 'shopper') {
+      setActivePortal('shopper');
+      navigateTo('/');
+      setShopperTabRequest({ tab: item.targetTab as ShopperTab, nonce });
+    } else if (user.role === 'staff') {
+      setActivePortal('staff');
+      navigateTo('/staff');
+      setCashierTabRequest({ tab: item.targetTab as CashierTab, nonce });
+    } else if (user.role === 'owner') {
+      setActivePortal('management');
+      navigateTo('/store');
+      setOwnerTabRequest({ tab: item.targetTab as OwnerTab, nonce });
+    } else if (user.role === 'admin') {
+      navigateTo('/admin/dashboard');
+      setAdminTabRequest({ tab: item.targetTab as AdminTab, nonce });
+    }
+  };
+
+  const gestureMenuItems = buildGestureMenuForUser(user, activePortal, {
+    navScan: t.navScan,
+    navCart: t.navCart,
+    shoppingLists: t.shoppingLists,
+    navPriceCheck: t.navPriceCheck,
+    navRewards: t.navRewards,
+    navReceipts: t.navReceipts,
+    settings: t.gestureMenuSettingsLabel,
+    exit: t.gestureMenuExitLabel,
   });
 
   const navigateTo = (path: string) => {
@@ -542,6 +769,9 @@ function AppContent() {
         onOpenAccessibilityModal={() => setIsAccessibilityModalOpen(true)}
         onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
         onOpenUnlockModal={() => setIsUnlockModalOpen(true)}
+        showGestureMenuButton={showGestureButton}
+        clapListening={clapListening}
+        onOpenGestureMenu={handleRequestOpenGestureMenu}
         isDarkMode={isDarkMode}
         onToggleDarkMode={() => setIsDarkMode((prev) => !prev)}
       />
@@ -598,7 +828,7 @@ function AppContent() {
           />
         ) : isAdminRoute ? (
           user?.role === 'admin' && !user.mustChangePassword ? (
-            <AdminView />
+            <AdminView requestedTabNonce={adminTabRequest} />
           ) : (
             <AdminLoginView
               onSuccess={() => {
@@ -654,7 +884,7 @@ function AppContent() {
               />
             ) : activePortal === 'staff' ? (
               user?.role === 'staff' ? (
-                <CashierView />
+                <CashierView requestedTabNonce={cashierTabRequest} />
               ) : (
                 <PortalLoginView
                   portal="staff"
@@ -676,9 +906,9 @@ function AppContent() {
               )
             ) : activePortal === 'management' ? (
               user?.role === 'admin' ? (
-                <AdminView />
+                <AdminView requestedTabNonce={adminTabRequest} />
               ) : user?.role === 'owner' ? (
-                <OwnerView />
+                <OwnerView requestedTabNonce={ownerTabRequest} />
               ) : (
                 <PortalLoginView
                   portal="management"
@@ -731,11 +961,71 @@ function AppContent() {
       {/* Forced Password Change for Shopper / Staff / Owner signing in with a temporary password */}
       <ForcePasswordChangeModal />
 
-      {/* Device Accessibility Modal (Text size + High contrast) */}
+      {/* Device Accessibility & Hands-Free Gesture Settings Modal */}
       <AccessibilityModal
         isOpen={isAccessibilityModalOpen}
         onClose={() => setIsAccessibilityModalOpen(false)}
+        showGestureSettings={Boolean(user && !user.mustChangePassword && showGestureButton)}
+        gesturePrefs={gesturePrefs}
+        clapListening={clapListening}
+        onUpdateGesturePrefs={(patch) => {
+          if (!gesturePrefs.consentAccepted && patch.enabled) {
+            setIsAccessibilityModalOpen(false);
+            setIsGestureConsentOpen(true);
+            return;
+          }
+          handleUpdateGesturePrefs(patch);
+        }}
+        onOpenGestureMenu={handleRequestOpenGestureMenu}
       />
+
+      {/* First-Use Privacy Consent Dialog for Hand-Gesture Menu & Clap-to-Deploy */}
+      <GestureConsentModal
+        isOpen={isGestureConsentOpen}
+        defaultClapEnabled={true}
+        defaultClapCount={gesturePrefs.clapCount}
+        onCancel={() => setIsGestureConsentOpen(false)}
+        onAccept={({ enableClapToDeploy, clapCount, openOverlayNow }) => {
+          if (user?.id) {
+            const next: GestureUserPreferences = {
+              consentAccepted: true,
+              enabled: true,
+              clapToDeploy: enableClapToDeploy,
+              clapCount,
+            };
+            setGesturePrefs(next);
+            saveGesturePreferences(user.id, next);
+          }
+          setIsGestureConsentOpen(false);
+          if (openOverlayNow) {
+            setGestureDeployedByClap(false);
+            setIsGestureOverlayOpen(true);
+          }
+        }}
+      />
+
+      {/* Full-Screen Hologram Hand-Gesture Navigation Overlay (lazy-loads MediaPipe on open) */}
+      <GestureMenuOverlay
+        isOpen={isGestureOverlayOpen}
+        items={gestureMenuItems}
+        deployedByClap={gestureDeployedByClap}
+        onSelectItem={handleSelectGestureMenuItem}
+        onClose={() => {
+          setIsGestureOverlayOpen(false);
+          setGestureDeployedByClap(false);
+        }}
+      />
+
+      {/* Transient Clap Feedback Toast */}
+      {clapToastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#071a2f] border border-teal-400/60 text-teal-100 text-xs font-bold shadow-xl"
+        >
+          {clapToastMessage}
+        </div>
+      )}
 
       {/* User Feedback Modal */}
       <FeedbackModal

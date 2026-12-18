@@ -19,6 +19,8 @@ services:
         value: "1"
       - key: SESSION_HOURS
         value: "12"
+      - key: DATA_DIR
+        value: /var/data
       - key: DB_PATH
         value: /var/data/smartcart-db.json
       - key: BACKUP_INTERVAL_HOURS

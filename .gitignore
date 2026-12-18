@@ -6,9 +6,14 @@ coverage/
 *.log
 .env*
 !.env.example
+smartcart.json
 smartcart_db.json
 *.db.json
 *.db.json.*.tmp
 smartcart_db.json.*.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.migrated.bak
 data/
 .data/

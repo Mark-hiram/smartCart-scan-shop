@@ -94,6 +94,8 @@ interface CartSnapshotRecord {
 interface ProductCacheRecord {
   branchId: string;
   products: EnrichedProduct[];
+  catalogVersion?: string;
+  catalogUpdatedAt?: string;
   updatedAt: string;
 }
 
@@ -1160,17 +1162,30 @@ export async function upsertOfflineFinishedReceipt(
 
 export async function saveOfflineBranchProducts(
   branchId: string,
-  products: EnrichedProduct[]
+  products: EnrichedProduct[],
+  meta?: { catalogVersion?: string; catalogUpdatedAt?: string }
 ): Promise<void> {
   const record: ProductCacheRecord = {
     branchId,
     products,
+    catalogVersion: meta?.catalogVersion,
+    catalogUpdatedAt: meta?.catalogUpdatedAt,
     updatedAt: new Date().toISOString(),
   };
 
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(`offline_products_${branchId}`, JSON.stringify(products));
+      if (meta?.catalogVersion || meta?.catalogUpdatedAt) {
+        localStorage.setItem(
+          `offline_products_meta_${branchId}`,
+          JSON.stringify({
+            catalogVersion: meta.catalogVersion || null,
+            catalogUpdatedAt: meta.catalogUpdatedAt || record.updatedAt,
+            updatedAt: record.updatedAt,
+          })
+        );
+      }
     }
   } catch {
     // Ignore localStorage quota failures; IndexedDB is primary
@@ -1192,9 +1207,9 @@ export async function saveOfflineBranchProducts(
   }
 }
 
-export async function loadOfflineBranchProducts(
+export async function loadOfflineBranchProductsWithMeta(
   branchId: string
-): Promise<EnrichedProduct[] | null> {
+): Promise<{ products: EnrichedProduct[]; catalogVersion?: string; catalogUpdatedAt?: string; updatedAt: string } | null> {
   try {
     const db = await openOfflineDB();
     const record = await new Promise<ProductCacheRecord | undefined>((resolve, reject) => {
@@ -1204,22 +1219,53 @@ export async function loadOfflineBranchProducts(
       req.onerror = () => reject(req.error);
     });
     db.close();
-    if (record?.products) return record.products;
+    if (record?.products) {
+      return {
+        products: record.products,
+        catalogVersion: record.catalogVersion,
+        catalogUpdatedAt: record.catalogUpdatedAt,
+        updatedAt: record.updatedAt,
+      };
+    }
   } catch {
     const map = readFallbackJson<Record<string, ProductCacheRecord>>(FALLBACK_PRODUCTS_KEY, {});
-    if (map[branchId]?.products) return map[branchId].products;
+    if (map[branchId]?.products) {
+      return {
+        products: map[branchId].products,
+        catalogVersion: map[branchId].catalogVersion,
+        catalogUpdatedAt: map[branchId].catalogUpdatedAt,
+        updatedAt: map[branchId].updatedAt,
+      };
+    }
   }
 
   try {
     if (typeof localStorage !== 'undefined') {
       const legacyRaw = localStorage.getItem(`offline_products_${branchId}`);
-      if (legacyRaw) return JSON.parse(legacyRaw) as EnrichedProduct[];
+      if (legacyRaw) {
+        const products = JSON.parse(legacyRaw) as EnrichedProduct[];
+        const metaRaw = localStorage.getItem(`offline_products_meta_${branchId}`);
+        const meta = metaRaw ? JSON.parse(metaRaw) : null;
+        return {
+          products,
+          catalogVersion: meta?.catalogVersion || undefined,
+          catalogUpdatedAt: meta?.catalogUpdatedAt || undefined,
+          updatedAt: meta?.updatedAt || new Date().toISOString(),
+        };
+      }
     }
   } catch {
     // Ignore parse errors
   }
 
   return null;
+}
+
+export async function loadOfflineBranchProducts(
+  branchId: string
+): Promise<EnrichedProduct[] | null> {
+  const result = await loadOfflineBranchProductsWithMeta(branchId);
+  return result?.products ?? null;
 }
 
 export async function saveOfflineShoppingLists(

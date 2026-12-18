@@ -37,7 +37,13 @@ import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { triggerScanSuccessHaptic } from '../utils/haptics';
 import { buildOpenStreetMapUrl } from '../utils/supermarketValidation';
 
-export const CashierView: React.FC = () => {
+export type CashierTab = 'till' | 'stock' | 'promotions' | 'reports';
+
+interface CashierViewProps {
+  requestedTabNonce?: { tab: CashierTab; nonce: number } | null;
+}
+
+export const CashierView: React.FC<CashierViewProps> = ({ requestedTabNonce }) => {
   const { user, branch, token } = useAuth();
   const { t } = useTranslation();
 
@@ -52,7 +58,7 @@ export const CashierView: React.FC = () => {
   };
 
   // Determine initial active tab based on staff permissions
-  const initialTab = permissions.verifyCarts
+  const initialTab: CashierTab = permissions.verifyCarts
     ? 'till'
     : permissions.viewStock
     ? 'stock'
@@ -60,7 +66,16 @@ export const CashierView: React.FC = () => {
     ? 'reports'
     : 'till';
 
-  const [activeTab, setActiveTab] = useState<'till' | 'stock' | 'promotions' | 'reports'>(initialTab);
+  const [activeTab, setActiveTab] = useState<CashierTab>(initialTab);
+
+  useEffect(() => {
+    if (!requestedTabNonce) return;
+    const target = requestedTabNonce.tab;
+    if (target === 'till' && permissions.verifyCarts) setActiveTab('till');
+    else if (target === 'stock' && permissions.viewStock) setActiveTab('stock');
+    else if (target === 'promotions' && permissions.managePromotions) setActiveTab('promotions');
+    else if (target === 'reports' && permissions.viewReports) setActiveTab('reports');
+  }, [requestedTabNonce, permissions.verifyCarts, permissions.viewStock, permissions.managePromotions, permissions.viewReports]);
 
   // Till Station State
   const [quickScanMode, setQuickScanMode] = useState(false);

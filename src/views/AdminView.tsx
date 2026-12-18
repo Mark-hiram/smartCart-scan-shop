@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
+import { PilotInsightsPanel } from '../components/PilotInsightsPanel';
 import {
   Supermarket,
   User,
@@ -115,15 +116,37 @@ function getDateRangeBounds(range: AnalyticsRange): { startDate: string; endDate
   };
 }
 
-export const AdminView: React.FC = () => {
+export type AdminTab =
+  | 'analytics'
+  | 'metrics'
+  | 'reports'
+  | 'supermarkets'
+  | 'users'
+  | 'rewards'
+  | 'loyalty_settings'
+  | 'announcements'
+  | 'support'
+  | 'health'
+  | 'backups'
+  | 'audit';
+
+interface AdminViewProps {
+  requestedTabNonce?: { tab: AdminTab; nonce: number } | null;
+}
+
+export const AdminView: React.FC<AdminViewProps> = ({ requestedTabNonce }) => {
   const { token, user, reloadUser } = useAuth();
   const { t, language } = useTranslation();
 
   const reducedMotion = usePrefersReducedMotion();
 
-  const [activeTab, setActiveTab] = useState<
-    'analytics' | 'metrics' | 'reports' | 'supermarkets' | 'users' | 'rewards' | 'loyalty_settings' | 'announcements' | 'support' | 'health' | 'backups' | 'audit'
-  >('analytics');
+  const [activeTab, setActiveTab] = useState<AdminTab>('analytics');
+
+  useEffect(() => {
+    if (requestedTabNonce) {
+      setActiveTab(requestedTabNonce.tab);
+    }
+  }, [requestedTabNonce]);
 
   const [dateRange, setDateRange] = useState<AnalyticsRange>('30d');
   const [isRangeLoading, setIsRangeLoading] = useState(false);
@@ -1974,6 +1997,8 @@ export const AdminView: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {token && <PilotInsightsPanel token={token} scope="admin" />}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Hourly cart activity Recharts AreaChart */}

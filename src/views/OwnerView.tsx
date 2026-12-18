@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useTranslation } from '../utils/i18n';
 import { PortalBackgroundImage } from '../components/PortalBackgroundImage';
+import { PilotInsightsPanel } from '../components/PilotInsightsPanel';
 import {
   Branch,
   BranchOpeningHours,
@@ -68,13 +69,31 @@ import {
   createDefaultOpeningHours,
 } from '../utils/storeHours';
 
-export const OwnerView: React.FC = () => {
+export type OwnerTab =
+  | 'branches'
+  | 'staff'
+  | 'catalogue'
+  | 'issues'
+  | 'promotions'
+  | 'analytics'
+  | 'reports'
+  | 'audit';
+
+interface OwnerViewProps {
+  requestedTabNonce?: { tab: OwnerTab; nonce: number } | null;
+}
+
+export const OwnerView: React.FC<OwnerViewProps> = ({ requestedTabNonce }) => {
   const { user, supermarket, token } = useAuth();
   const { t, language } = useTranslation();
 
-  const [activeTab, setActiveTab] = useState<
-    'branches' | 'staff' | 'catalogue' | 'issues' | 'promotions' | 'analytics' | 'reports' | 'audit'
-  >('branches');
+  const [activeTab, setActiveTab] = useState<OwnerTab>('branches');
+
+  useEffect(() => {
+    if (requestedTabNonce) {
+      setActiveTab(requestedTabNonce.tab);
+    }
+  }, [requestedTabNonce]);
 
   const [branches, setBranches] = useState<Branch[]>([]);
   const [staff, setStaff] = useState<User[]>([]);
@@ -2339,6 +2358,14 @@ export const OwnerView: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              {token && (
+                <PilotInsightsPanel
+                  token={token}
+                  scope="owner"
+                  branchId={reportBranchFilter || undefined}
+                />
+              )}
 
               {/* Busiest Hours & Days Charts */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

@@ -18,6 +18,8 @@ import {
   Eye,
   MessageSquarePlus,
   Fingerprint,
+  Hand,
+  Mic,
 } from 'lucide-react';
 import { PortalType } from '../types';
 
@@ -32,6 +34,9 @@ interface HeaderProps {
   onOpenFeedbackModal?: () => void;
   onOpenUnlockModal?: () => void;
   onLogoutRequest?: () => void;
+  showGestureMenuButton?: boolean;
+  clapListening?: boolean;
+  onOpenGestureMenu?: () => void;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
 }
@@ -47,6 +52,9 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenFeedbackModal,
   onOpenUnlockModal,
   onLogoutRequest,
+  showGestureMenuButton = false,
+  clapListening = false,
+  onOpenGestureMenu,
   isDarkMode = false,
   onToggleDarkMode,
 }) => {
@@ -172,6 +180,30 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {/* PWA Install Button */}
           <PWAInstallButton />
+
+          {/* Hands-Free Gesture Menu & Clap-to-Deploy Button (signed-in desktop/tablet or front-camera phone) */}
+          {showGestureMenuButton && onOpenGestureMenu && user && !user.mustChangePassword && (
+            <button
+              type="button"
+              onClick={onOpenGestureMenu}
+              className={`flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold active:scale-95 transition whitespace-nowrap shrink-0 ${
+                clapListening
+                  ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/70 text-teal-900 dark:text-teal-200 hover:border-teal-400'
+                  : 'border-slate-200 dark:border-slate-700 hover:border-teal-400 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+              title={clapListening ? t.gestureClapArmedTitle : t.gestureMenuButton}
+              aria-label={t.gestureMenuButtonAria}
+            >
+              {clapListening ? (
+                <Mic className="w-4 h-4 text-teal-600 dark:text-teal-300 shrink-0" aria-hidden="true" />
+              ) : (
+                <Hand className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden lg:inline">
+                {clapListening ? t.gestureClapArmedLabel : t.gestureMenuButton}
+              </span>
+            </button>
+          )}
 
           {/* Device Accessibility Settings (Shopper/Public) */}
           {onOpenAccessibilityModal && (

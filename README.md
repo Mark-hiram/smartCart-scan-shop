@@ -17,7 +17,7 @@ Mobile-first, bilingual (English & Swahili) multi-chain supermarket scan-as-you-
 - **Cashier & Store Management:**
   - Cashier cart inspection checklist, mismatch flagging, idempotent till completion (stock deducted and loyalty points credited once), granular staff permissions, branch GPS location capture, branch price/stock overrides, CSV catalog import/export, promotions, and analytics.
 - **Bilingual Legal & Verification Safeguards:**
-  - Full English & Swahili UI, Data Protection Act (Kenya 2019) privacy export/delete rights, encrypted storage of supermarket applicant National ID/passport numbers (`ID_ENCRYPTION_KEY`), and automated JSON database backups.
+  - Full English & Swahili UI, Data Protection Act (Kenya 2019) privacy export/delete rights, encrypted storage of supermarket applicant National ID/passport numbers (`ID_ENCRYPTION_KEY`), SQLite (`better-sqlite3`) ACID persistence with transactional checkout, and automated database backups.
 
 ---
 
@@ -38,7 +38,7 @@ For production build + preview locally:
 
 ```bash
 npm run build
-NODE_ENV=production ADMIN_SETUP_KEY="$(openssl rand -hex 24)" ID_ENCRYPTION_KEY="$(openssl rand -hex 32)" DB_PATH="./data/smartcart-db.json" TRUST_PROXY=1 DEMO_MODE=false npm start
+NODE_ENV=production ADMIN_SETUP_KEY="$(openssl rand -hex 24)" ID_ENCRYPTION_KEY="$(openssl rand -hex 32)" DATA_DIR="./data" TRUST_PROXY=1 DEMO_MODE=false npm start
 ```
 
 ---
@@ -57,7 +57,8 @@ NODE_ENV=production ADMIN_SETUP_KEY="$(openssl rand -hex 24)" ID_ENCRYPTION_KEY=
 | `ADMIN_EMAIL` | Optional bootstrap email to auto-create the single admin at startup | Optional | `admin@yourdomain.co.ke` | Server config / PII |
 | `ADMIN_PASSWORD` | Optional bootstrap password (>= 8 chars) paired with `ADMIN_EMAIL` | Optional | `<strong password>` | **Server Secret** |
 | `ADMIN_NAME` | Display name used during env admin bootstrap (default `System Administrator`) | Optional | `System Administrator` | Server config |
-| `DB_PATH` | Path to JSON database file (must be under `/var/data` on Render) | **Required in Prod** | `/var/data/smartcart-db.json` | Server config |
+| `DATA_DIR` | Directory for persistent SQLite storage (`smartcart.sqlite`) and backups (set `/var/data` on Render) | **Required in Prod (or `DB_PATH`)** | `/var/data` | Server config |
+| `DB_PATH` | Optional explicit database file path (legacy `.json` paths automatically migrate once to `.sqlite`) | Optional if `DATA_DIR` is set | `/var/data/smartcart-db.json` | Server config |
 | `TRUST_PROXY` | Set `"1"` or `"true"` behind Render / proxies so `X-Forwarded-For` drives IP rate limits | **Required in Prod** | `1` | Server config |
 | `SESSION_HOURS` | Sliding inactivity lifetime in hours for shopper/staff/owner sessions (admin fixed at 2h) | Optional (default `12`) | `12` | Server config |
 | `BACKUP_INTERVAL_HOURS` | Hours between automatic JSON database backups (`0` disables timer) | Optional (default `24`) | `24` | Server config |
@@ -88,7 +89,7 @@ The repository includes a ready-to-use **`render.yaml`** Blueprint defining the 
    - **Build Command:** `npm install && npm run build`
    - **Start Command:** `npm start`
    - **Health Check Path:** `/healthz`
-   - **Persistent Disk:** `smartcart-data` mounted at **`/var/data`** (`1 GB`), paired with `DB_PATH=/var/data/smartcart-db.json`.
+   - **Persistent Disk:** `smartcart-data` mounted at **`/var/data`** (`1 GB`), paired with `DATA_DIR=/var/data` and `DB_PATH=/var/data/smartcart-db.json` (stored in SQLite WAL mode with automatic one-time migration from any existing legacy JSON store).
 3. In the Render Environment UI (all `sync: false` keys in `render.yaml` have **no values checked into git**):
    - Set **`ADMIN_SETUP_KEY`** to a freshly generated random secret of at least 24 characters (`openssl rand -hex 24`).
    - Set **`ID_ENCRYPTION_KEY`** to a freshly generated random secret of at least 32 characters (`openssl rand -hex 32`).
@@ -115,15 +116,57 @@ Smart Cart enforces a strict **single system administrator** invariant across bo
 
 Automated backups run every `BACKUP_INTERVAL_HOURS` (24h by default) and store up to `BACKUP_KEEP` (7 by default) snapshots in `<dirname(DB_PATH)>/backups` (on Render: `/var/data/backups`).
 
-### Creating & Downloading a Backup
+### SQLite CLI Backup & Restore Scripts
+Consistent online SQLite backups use `better-sqlite3`'s `.backup()` API (safe under WAL mode) and verify `PRAGMA integrity_check`:
+
+```bash
+# Create a timestamped, integrity-checked SQLite backup in <DATA_DIR>/backups
+npm run db:backup
+
+# Restore from a verified SQLite backup (automatically writes a pre-restore safety copy first)
+npm run db:restore -- ./data/backups/smartcart-YYYY-MM-DDTHH-MM-SS-SSSZ.sqlite
+```
+
+### Creating & Downloading a Backup via Admin UI
 1. Sign in as System Admin (`/admin/login`) -> open the **Health & Backups** tab.
 2. Click **Create Backup Now** (`POST /api/admin/backups`) to capture a fresh snapshot.
 3. Click **Download** on any snapshot (`GET /api/admin/backups/:filename/download`) and store an encrypted offline copy outside Render.
 
-### Restoring a Backup
+### Restoring a Backup via Admin UI
 1. Open **Health & Backups** -> upload/select a valid Smart Cart backup JSON file (`POST /api/admin/backups/restore`).
 2. Enter your **current System Admin password** to authorize the restore.
 3. Before overwriting `DB_PATH`, the server automatically writes a **pre-restore safety backup**, verifies the backup respects the single-admin rule, atomically swaps the database file, and **revokes all active sessions** so every user re-authenticates cleanly.
+
+---
+
+## Staging Environment & Production Promotion Checklist
+
+Always test changes on a separate staging service before promoting to production:
+
+1. **Provision `smartcart-staging` on Render:**
+   - Create a second Web Service pointing to your `staging` (or pre-release) branch with its **own** persistent disk (`/var/data`), its **own** `ADMIN_SETUP_KEY` and `ID_ENCRYPTION_KEY`, `APP_URL=https://smartcart-staging.onrender.com`, and `EMAIL_PROVIDER=none` (so staging never emails real shoppers).
+2. **Pre-Promotion Checklist:**
+   - [ ] `npm run lint`, `npm test`, and `npm run build` pass locally and in CI.
+   - [ ] Staging `/healthz` returns `200 OK` with `"storageWritable": true`.
+   - [ ] Barcode scanning, manual entry fallback, offline queue sync, and cashier cart verification tested on a real Android device against staging.
+   - [ ] Fresh production backup taken (`npm run db:backup`) immediately prior to merging/deploying to production.
+   - [ ] Production `/healthz` and structured JSON logs verified after deploy; rollback steps ready in **[docs/RUNBOOK.md](./docs/RUNBOOK.md)**.
+
+---
+
+## Personal Data Inventory & Retention Policy
+
+Smart Cart minimizes personal data collected and never stores payment card or M-Pesa PIN details. Automated daily cleanup runs on startup and every 24 hours (`CART_RETENTION_DAYS`, default `90`; `RECEIPT_RETENTION_DAYS`, default `365`):
+
+| Data Category | Fields Stored | Purpose | Retention / Deletion |
+| --- | --- | --- | --- |
+| Shopper Accounts | Name, email, phone (optional), salted password hash, language/budget prefs | Account login, cart ownership, loyalty balance | Deleted immediately on `DELETE /api/shopper/account`; exportable via `GET /api/shopper/account/export` |
+| Active / Abandoned Carts | Branch ID, scanned items, locked prices, shopper ID | Live scan-as-you-shop basket | Pruned automatically after `CART_RETENTION_DAYS` (90 days) |
+| Completed Cart Receipts | Store/branch ID, items, server-calculated totals, shopper ID | Receipts & store sales reporting | Shopper identifiers anonymized after `RECEIPT_RETENTION_DAYS` (365 days) or immediately upon account deletion; aggregate store totals preserved |
+| Staff & Owner Accounts | Name, email, phone, `supermarketId`, `branchId`, role permissions | Store portal access & audit attribution | Retained while active; disabled/deleted by store owner or admin |
+| Supermarket Applications | Business name, KRA PIN, permits, encrypted National ID (`ID_ENCRYPTION_KEY`) | Merchant verification | Encrypted at rest (AES-256-GCM); decrypted only for authorized admin review |
+| Pilot Event Counters (`pilot_events`) | `supermarket_id`, `branch_id`, `event_type`, `duration_ms`, timestamp | Pilot adoption & reliability metrics | Contains **zero PII** (no user IDs, emails, names, or IPs) |
+| Password Reset Codes & Sessions | Hashed reset code, expiry timestamp, opaque session token | Account recovery & session auth | Automatically purged immediately after expiry |
 
 ---
 
@@ -138,7 +181,7 @@ Automated backups run every `BACKUP_INTERVAL_HOURS` (24h by default) and store u
 - `ID_ENCRYPTION_KEY` provides the AES-256-GCM encryption key (`nationalIdEncrypted`) and HMAC-SHA256 key (`nationalIdHash`) used in `src/server/supermarketVerification.ts` for supermarket applicant ID/passport records.
 - **Warning:** Changing `ID_ENCRYPTION_KEY` directly in place without migrating existing records will make previously stored `nationalIdEncrypted` values unreadable with the new key and prevent `nationalIdHash` duplicate checks from matching older applications.
 - **Safe rotation procedure:**
-  1. Take a fresh backup from **Admin -> Health & Backups** and download it locally.
+  1. Take a fresh backup from **Admin -> Health & Backups** (or `npm run db:backup`) and download it locally.
   2. Generate the new key (`openssl rand -hex 32`).
   3. On a maintenance window (with no concurrent submissions), decrypt any existing non-archived `nationalIdEncrypted` values with the old key, re-encrypt and re-HMAC them with the new key into `DB_PATH`, or purge/anonymize expired already-reviewed ID fields per your retention policy.
   4. Update `ID_ENCRYPTION_KEY` in Render Environment and trigger a service restart/redeploy.
@@ -146,9 +189,12 @@ Automated backups run every `BACKUP_INTERVAL_HOURS` (24h by default) and store u
 
 ---
 
-## Endpoint Inventory & Launch Checklist
+## Operational Docs, Legal Drafts & Launch Checklist
 
+- Incident response & recovery runbook: **[docs/RUNBOOK.md](./docs/RUNBOOK.md)**
 - Full endpoint inventory, portal/role rules, and unauthenticated/unthrottled route flags: **[docs/ENDPOINTS.md](./docs/ENDPOINTS.md)**
+- Plain-language Privacy Policy draft (requires legal review before launch): **[PRIVACY.md](./PRIVACY.md)**
+- Plain-language Terms of Use draft (requires legal review before launch): **[TERMS.md](./TERMS.md)**
 - Pre-launch operational, legal, and pilot sign-off checklist: **[LAUNCH_CHECKLIST.md](./LAUNCH_CHECKLIST.md)**
 
 ---
@@ -160,7 +206,11 @@ Automated backups run every `BACKUP_INTERVAL_HOURS` (24h by default) and store u
 npm run lint
 npm run build
 
-# Automated test suites (each prints PASS / FAIL)
+# Vitest + Supertest security, tenant isolation, SQLite & gesture unit tests
+npm test
+npm run test:unit
+
+# End-to-end verification suites (each prints PASS / FAIL)
 npm run test:launch
 npm run test:security
 npm run test:ai-email

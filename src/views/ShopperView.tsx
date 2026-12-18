@@ -30,7 +30,7 @@ import {
   saveOfflineCartSnapshot,
   loadOfflineCartSnapshot,
   saveOfflineBranchProducts,
-  loadOfflineBranchProducts,
+  loadOfflineBranchProductsWithMeta,
   saveOfflineShoppingLists,
   loadOfflineShoppingLists,
   saveOfflineFinishedReceipts,
@@ -298,12 +298,12 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
     setTimeout(() => setScanErrorNotice(null), 4000);
   };
 
-  // Fetch branch products catalogue (with IndexedDB caching for offline capability)
+  // Fetch branch products catalogue (with IndexedDB caching + version/updated_at check)
   const loadBranchProducts = async () => {
     if (!branch) return;
-    const cachedProducts = await loadOfflineBranchProducts(branch.id);
-    if (cachedProducts && cachedProducts.length > 0) {
-      setProducts((prev) => (prev.length === 0 ? cachedProducts : prev));
+    const cached = await loadOfflineBranchProductsWithMeta(branch.id);
+    if (cached && cached.products.length > 0) {
+      setProducts((prev) => (prev.length === 0 ? cached.products : prev));
     }
     if (!navigator.onLine) return;
 
@@ -313,12 +313,22 @@ export const ShopperView: React.FC<ShopperViewProps> = ({
         const data = await res.json();
         const nextProducts: EnrichedProduct[] = data.products || [];
         setProducts(nextProducts);
-        await saveOfflineBranchProducts(branch.id, nextProducts);
-      } else if (cachedProducts) {
-        setProducts(cachedProducts);
+        const unchanged =
+          cached &&
+          data.catalogVersion &&
+          cached.catalogVersion === data.catalogVersion &&
+          cached.products.length === nextProducts.length;
+        if (!unchanged) {
+          await saveOfflineBranchProducts(branch.id, nextProducts, {
+            catalogVersion: data.catalogVersion,
+            catalogUpdatedAt: data.catalogUpdatedAt,
+          });
+        }
+      } else if (cached?.products) {
+        setProducts(cached.products);
       }
     } catch {
-      if (cachedProducts) setProducts(cachedProducts);
+      if (cached?.products) setProducts(cached.products);
     }
   };
 

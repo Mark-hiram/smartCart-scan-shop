@@ -117,24 +117,54 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     }, 280);
   };
 
-  // Start camera stream
+  // Start camera stream with low-end Android fallback and explicit error classification
   const startCamera = async () => {
     setCameraError(null);
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (typeof window !== 'undefined' && window.isSecureContext === false) {
         setHasCamera(false);
-        setCameraError('Camera API is not supported in this browser environment.');
+        setCameraError(
+          'Camera scanning requires a secure HTTPS connection. Please open Smart Cart over HTTPS or enter the barcode manually below.'
+        );
         return;
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
-        audio: false,
-      });
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setHasCamera(false);
+        setCameraError(
+          'Camera scanning is not supported in this browser. You can type the barcode manually below.'
+        );
+        return;
+      }
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch (primaryErr: any) {
+        // Low-end Android devices may reject 720p or ideal facingMode; retry with modest constraints
+        if (
+          primaryErr?.name === 'OverconstrainedError' ||
+          primaryErr?.name === 'ConstraintNotSatisfiedError'
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: 'environment',
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+            },
+            audio: false,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
 
       streamRef.current = stream;
       if (videoRef.current) {
@@ -159,11 +189,26 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     } catch (err: any) {
       console.warn('Camera access issue:', err);
       setHasCamera(false);
-      setCameraError(
-        err.name === 'NotAllowedError'
-          ? 'Camera permission was denied. Please allow camera permissions to scan, or use manual entry below.'
-          : 'Unable to start camera preview. You can enter or tap barcodes below.'
-      );
+      const errName = String(err?.name || '');
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setCameraError(
+          'Camera permission was denied. Please allow camera access in browser settings or type the barcode manually below.'
+        );
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setCameraError(
+          'No camera was detected on this device. You can type the barcode manually below.'
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setCameraError(
+          'Your camera is currently in use by another app. Close other camera apps and tap Retry, or type the barcode below.'
+        );
+      } else if (errName === 'SecurityError') {
+        setCameraError(
+          'Camera access is blocked in this context. Open Smart Cart over HTTPS or type the barcode manually below.'
+        );
+      } else {
+        setCameraError('Unable to start camera preview. You can enter or tap barcodes below.');
+      }
     }
   };
 
